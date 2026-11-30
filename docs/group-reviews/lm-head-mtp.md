@@ -1,6 +1,6 @@
 # LM-head and MTP loss group review
 
-Updated 26 November 2026. The current production recipe enables the five
+Updated 1 December 2026. The current production recipe enables the five
 changes described below. The final fused CE acceptance is recorded separately
 in this review. The historical measurements used an eight-layer crop on eight
 H100s with local B2/S4096, hidden width 4096, vocabulary 128256, MTP1 and two
@@ -188,64 +188,24 @@ Trace in `attention-res-perf` at
 GIFT revision `bc71fd7f4fee8ff27393edf03eb8e94888634119`.
 SHA-256 `5228b8a61e3adfa45dc9427da68c4420cde61f7d8d1c9d310218339a241c9f38`.
 
-**Integrate softcap into `cuda-13`.** Pass `logit_softcap` from the head
-configuration through the CE wrapper to the CUDA launcher. Dispatch once
-per call to the existing cap-zero kernel or a specialization for positive
-caps. On the fused loss path, let the wrapped `Unembedding` return raw BF16
-logits `Z` so its sharding hooks still run and softcap is applied once.
-Ordinary calls to `Unembedding` still return capped logits.
-
-Within CE, compute `t = tanh(Z / cap)` in FP32 and use
-`BF16(cap * t)` for the row maximum, softmax statistics, and target logit.
-In the gradient phase, use the main or MTP scale and preserve the BF16
-rounding of the gradient from CE before multiplying by `1 - t * t`.
-Reuse the staged raw logits to recompute the derivative, and write the final
-BF16 `dLogits` over the raw logits allocation. This design avoids a separate
-softcap launch and full-size capped-logits and gradient allocations. Keep
-the existing projection and gradient GEMMs. Extend and verify the direct
-FP32 `dW` path for `Unembedding`, since its selector currently requires
-the exact `Linear` type. Check that evaluation and MTP acceptance counters
-still observe capped logits where required.
-[CUDA CE](https://github.com/vValkroVv/optimization-task/blob/3783bf33e/gift/torchtitan/ops/csrc/exact_folded_ce/exact.cuh) ·
-[Direct `dW` selector](https://github.com/vValkroVv/optimization-task/blob/3783bf33e/gift/torchtitan/distributed/gfsdp/_staged_head_dw.py#L198) ·
-[Current head](../../gift/torchtitan/models/common/embeddings/token_debeddings.py#L41)
-
-**Isolated prototype.** The experiment launcher accepts
-`Launcher("cuda-13", cap=30.0)` on raw BF16 logits with vocabulary 128256.
-The positive-cap kernel accepts equal-sized row groups and one FP32 scale
-per group. Its CUDA blocks reuse raw shared-memory logits across the
-maximum, sum, and gradient phases and recompute the pointwise transform
-in those phases. It writes row losses in FP32 and the raw-logit gradient
-over the original BF16 allocation. The default uses the previous launcher
-and original cap-zero library interface. CUDA build, numerical comparison,
-and latency and memory measurements on H100 remain open, along with GIFT 4
-loss and GFSDP integration. To build on the existing CUDA 13.2 H100 stack, run
-the commands from the experiment directory.
+**Initial isolated prototype.** The 30 November kernel staged raw BF16
+logits in shared memory and evaluated softcap during the maximum, sum, and
+gradient phases. It accepted equal-sized row groups with an FP32 scale per
+group, returned FP32 row losses, and overwrote the logits with BF16
+`dLogits`. On Deep32 C8, its principal kernel took 12.203 ms of a 12.303 ms
+CE call. To build and check the experiment on the CUDA 13.2 H100 stack, run
+these commands from the experiment directory.
 
 ```sh
 nvcc -O3 -shared -Xcompiler=-fPIC -arch=sm_90a --fmad=false --cudart=static centered.cu -o centered.so
 python check_softcap.py
 ```
 
-[Experiment source](../../runs/head-frontier-nov/fused-ce/centered.cu) ·
-[Isolated comparison](../../runs/head-frontier-nov/fused-ce/check_softcap.py)
+[Isolated precision check](../../runs/head-frontier-nov/fused-ce/check_softcap.py)
 
-**Benchmark at `cap=30.0`.** Compare compiled GIFT 4 with separate softcap
-and CE, Mikhail Kindulov's pointwise softcap and fused Triton CE paths,
-Artyom Eliseev's opt-in Triton CE, the compiled head from GIFT !252, and
-`cuda-13` with softcap. The two
-Triton CE versions have identical kernel source at the inspected revisions.
-Include both integrations and record whether their wrappers select the same
-route. Use matched GIFT 4 inputs, shapes, chunk counts, and precision. Measure
-both raw logits through per-head losses and `dLogits`, and the full isolated
-LM head with projection, gradient GEMMs, and GFSDP. Report latency and peak
-GIFT total GiB per GPU. Hold the GEMM and GFSDP paths fixed where supported
-and report their effect separately if they differ. Verify main and MTP
-losses, `dLogits`, `dHidden`, and `dW`, including saturated logits, ignored
-targets, and the cap-zero regression against the current `cuda-13`.
-[Kindulov's pinned implementation](../../references/kindulov/source/docs/softcap_memory.md) ·
-[Eliseev's 26 October commit](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/commit/1049012b3dd1e921d13c3e51f30c203b5e8ceae6) ·
-[GIFT !252](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/merge_requests/252)
+The initial SR008 measurements and profile are in
+`/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/softcap-h100-1130/`,
+under `followup/report.md` and `profile-deep32.json`.
 
 **GIFT !252 compiles the bound loss head.** Lilia Kurchenko opened the MR
 on 30 November at 01:11 MSK. The diff compiles the bound `lm_head` in
@@ -262,13 +222,76 @@ measured step. Ordinary head/loss time fell from 7.122 s to 5.506 s
 (22.68%) and the worst sampled device peak across ordinary and monitored
 steps fell from 20.992 GB to 20.193 GB. Monitored-step time was 12.571 s
 versus 12.608 s. These figures use the MR's timing scope and NVML memory
-sampling. Recheck them with the matched GIFT total measurement above.
+sampling. The separate SR008 native !252 A/B uses GIFT total memory and
+retains !252's own loss normalization and MTP targets.
 On 30 November the MR was open, with merge blocked pending a successful
 pipeline. GitLab showed pipeline 681039 for
 `2ca27f03dce96a596116daac278ec510049945ef` with the validate stage failed.
 [MR description and reported results](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/merge_requests/252) ·
 [Loss diff](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/merge_requests/252/diffs#ce04f936f329693596aa8ad94f181758daa94245) ·
 [Pipeline 681039](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/pipelines/681039)
+
+##### Tuned `cuda-13` with softcap, 1 December
+
+The tuned positive-cap kernel reduces packed raw BF16 values to a tile
+maximum before applying softcap once to that maximum. The transform and BF16
+rounding are monotone, so the kernel obtains the capped maximum without
+evaluating `tanh` for each logit in that pass. The host precomputes the FP32
+reciprocal for the normal positive-cap path. The kernel uses division when
+the reciprocal is outside the normal FP32 range. It preserves the reduction
+order, FP32 row losses, BF16 rounding of capped logits and of the scaled CE
+gradient before the FP32 softcap derivative, and the in-place BF16 `dLogits`
+write. [CUDA launcher](../../runs/head-frontier-nov/fused-ce/centered.cu) ·
+[CUDA kernel](../../runs/head-frontier-nov/fused-ce/exact.cuh)
+
+The matched `cap=30` replay used vocabulary 128,256 and sequence length 4,096.
+C4 used local batch 2, hidden width 7,168, and main plus MTP1. Deep32 C8 used
+local batch 10, hidden width 1,408, and main plus MTP1 and MTP2. The CE replay
+on one H100 timed raw synthetic BF16 logits through per-head losses and
+weighted BF16 `dLogits`, using packed `data-002` targets. It used synchronized
+wall timing with 10 warmups and 30 rotated repeats per route. The isolated
+head replay on eight H100s used matched synthetic BF16 activations and weights
+with the same packed targets, BF16 weight all-gather, BF16 projection and
+`dHidden` GEMMs, direct FP32 `dW` via `cublasGemmEx`, and FP32 SUM
+reduce-scatter. It used five warmups and 15 rotated repeats, taking the median
+of the slowest rank per repeat. Each cell reports median latency in ms and
+peak GIFT total memory in GiB per GPU.
+
+| Route | C4 CE | Deep32 C8 CE | C4 head | Deep32 C8 head |
+|---|---:|---:|---:|---:|
+| Initial CUDA softcap | 3.391 / 2.581 | 12.406 / 7.952 | 163.22 / 8.84 | 301.92 / 7.35 |
+| **Tuned `cuda-13`** | **1.516 / 2.581** | **5.415 / 7.952** | **154.50 / 8.84** | **248.32 / 7.35** |
+| Kindulov fused Triton CE | 2.598 / 4.534 | 8.960 / 15.296 | 158.12 / 10.73 | 270.49 / 14.64 |
+| Eliseev fused Triton CE | 2.580 / 4.534 | 8.911 / 15.296 | 157.84 / 10.73 | 273.39 / 14.64 |
+| Separate compiled softcap and CE | 3.240 / 5.511 | 11.688 / 18.968 | 162.31 / 11.71 | 308.51 / 18.31 |
+| Kindulov pointwise softcap | 3.764 / 5.511 | 13.602 / 18.968 | 164.33 / 11.71 | 325.58 / 18.31 |
+
+The cap-zero loss vectors, per-head sums, and `dLogits` were bitwise equal
+to the initial CUDA version on both shapes. Cap-zero CE times were
+0.893 to 0.886 ms at C4 and 3.137 to 3.127 ms at Deep32 C8. The `cap=30`
+whole-head losses were bitwise equal to the initial CUDA version. The
+largest relative L2 differences were `3.73e-6` for `dHidden` and `4.49e-8`
+for `dW`.
+[Matched measurements and numerical results](../../runs/head-frontier-nov/fused-ce/raw/softcap-cuda-1201-summary.json) ·
+[Kindulov's pinned implementation](../../references/kindulov/source/docs/softcap_memory.md) ·
+[Eliseev's 26 October commit](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/commit/1049012b3dd1e921d13c3e51f30c203b5e8ceae6)
+
+The SR008 report with the full setup and results is at
+`/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/softcap-cuda-1201/report.md`.
+
+**GIFT integration remains open.** Port the tuned `cuda-13` kernel together
+with softcap support. Pass `logit_softcap` through the native loss wrapper
+to the CUDA launcher and dispatch once per call to the cap-zero kernel or
+the tuned positive-cap specialization. Request raw BF16 logits from the
+wrapped `Unembedding` only on the fused loss route so its sharding hooks
+still run. Preserve capped logits for ordinary calls, evaluation, MTP
+acceptance counters, and the reference loss route. Extend the direct FP32
+`dW` selector to `Unembedding` and preserve GFSDP slot ownership, accumulation,
+and reduction. Verify native compiled GIFT 4 loss and gradients, cap-zero
+regression, and whole-head latency and peak memory through GFSDP.
+[Native CUDA CE](https://github.com/vValkroVv/optimization-task/blob/3783bf33e/gift/torchtitan/ops/csrc/exact_folded_ce/exact.cuh) ·
+[Direct `dW` selector](https://github.com/vValkroVv/optimization-task/blob/3783bf33e/gift/torchtitan/distributed/gfsdp/_staged_head_dw.py#L198) ·
+[GIFT head](../../gift/torchtitan/models/common/embeddings/token_debeddings.py#L41)
 
 #### Standardize cuBLASLt plan selection
 

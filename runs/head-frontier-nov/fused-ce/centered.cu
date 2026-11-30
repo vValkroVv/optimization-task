@@ -5,6 +5,7 @@
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <limits>
 #include <math_constants.h>
 
 namespace cg = cooperative_groups;
@@ -178,13 +179,14 @@ __global__ __launch_bounds__(threads) void centered_ce(
 #include "exact.cuh"
 
 template <int ctas, int threads, bool shared_input, bool exact = false, int optimization = 0,
-          bool softcap = false>
+          bool softcap = false, bool reciprocal = false>
 cudaError_t launch(
     void* logits, const void* labels, void* loss, const void* scales,
-    int rows, cudaStream_t stream, int rows_per_head = 0, float cap = 0.0f
+    int rows, cudaStream_t stream, int rows_per_head = 0, float cap = 0.0f,
+    float inv_cap = 0.0f
 ) {
     constexpr auto kernel = []{
-        if constexpr (exact) return exact_ce<ctas, threads, optimization, softcap>;
+        if constexpr (exact) return exact_ce<ctas, threads, optimization, softcap, reciprocal>;
         else return centered_ce<ctas, threads, shared_input>;
     }();
     constexpr int shared_bytes = shared_input ? padded_vocab / ctas * 2 : 0;
@@ -213,7 +215,7 @@ cudaError_t launch(
     auto* head_scales = static_cast<const float*>(scales);
     if constexpr (!softcap) rows_per_head = rows / 2;
     if constexpr (exact) {
-        return cudaLaunchKernelEx(&config, kernel, x, y, output, head_scales, rows_per_head, cap);
+        return cudaLaunchKernelEx(&config, kernel, x, y, output, head_scales, rows_per_head, cap, inv_cap);
     } else {
         return cudaLaunchKernelEx(&config, kernel, x, y, output, head_scales, rows_per_head);
     }
@@ -265,6 +267,15 @@ extern "C" int centered_ce_launch_softcap_v1(
     if (cap == 0.0f) {
         if (heads != 2) return cudaErrorInvalidValue;
         return centered_ce_launch(logits, labels, loss, scales, rows, stream, 13);
+    }
+    const double inv_cap = 1.0 / static_cast<double>(cap);
+    // PyTorch eager CUDA uses an FP32 reciprocal for scalar division.
+    // Keep strict division for extreme caps outside the normal reciprocal range.
+    if (inv_cap >= std::numeric_limits<float>::min() && inv_cap <= std::numeric_limits<float>::max()) {
+        return launch<ctas, 256, true, true, 0, true, true>(
+            logits, labels, loss, scales, rows, static_cast<cudaStream_t>(stream),
+            rows / heads, cap, static_cast<float>(inv_cap)
+        );
     }
     return launch<ctas, 256, true, true, 0, true>(
         logits, labels, loss, scales, rows, static_cast<cudaStream_t>(stream), rows / heads, cap

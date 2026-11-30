@@ -19,18 +19,29 @@ __device__ __forceinline__ unsigned int replace_bf16(unsigned int pair, float va
                          : (pair & 0x0000ffffU) | (replacement << 16);
 }
 
-__device__ __forceinline__ unsigned int softcap_pair(unsigned int pair, float cap) {
-    return pack(cap * tanhf(unpack(pair, 0) / cap), cap * tanhf(unpack(pair, 1) / cap));
+template <bool reciprocal>
+__device__ __forceinline__ float divide_by_cap(float value, float cap, float inv_cap) {
+    if constexpr (reciprocal) return value * inv_cap;
+    return value / cap;
 }
 
-__device__ __forceinline__ float softcap_backward(float grad, float tanh_value, float cap) {
-    return ((grad * cap) * (1.0f - tanh_value * tanh_value)) / cap;
+template <bool reciprocal>
+__device__ __forceinline__ unsigned int softcap_pair(unsigned int pair, float cap, float inv_cap) {
+    const float low = tanhf(divide_by_cap<reciprocal>(unpack(pair, 0), cap, inv_cap));
+    const float high = tanhf(divide_by_cap<reciprocal>(unpack(pair, 1), cap, inv_cap));
+    return pack(cap * low, cap * high);
 }
 
-template <int ctas, int threads, int optimization = 0, bool softcap = false>
+template <bool reciprocal>
+__device__ __forceinline__ float softcap_backward(float grad, float tangent, float cap, float inv_cap) {
+    return divide_by_cap<reciprocal>((grad * cap) * (1.0f - tangent * tangent), cap, inv_cap);
+}
+
+template <int ctas, int threads, int optimization = 0, bool softcap = false,
+          bool reciprocal = false>
 __global__ __launch_bounds__(threads) void exact_ce(
     uint4* logits, const int64_t* target, float* loss,
-    const float* scales, int rows_per_head, float cap
+    const float* scales, int rows_per_head, float cap, float inv_cap
 ) {
     constexpr int tiles = tiles_per_row / ctas;
     constexpr int part = tiles * tile_width;
@@ -38,6 +49,7 @@ __global__ __launch_bounds__(threads) void exact_ce(
     constexpr int warps_per_tile = (threads / 32) / tiles;
     static_assert(4 % warps_per_tile == 0);
     static_assert(!softcap || optimization == 0);
+    static_assert(!reciprocal || softcap);
     const auto cluster = cg::this_cluster();
     const int rank = cluster.block_rank();
     const int row = blockIdx.x / ctas;
@@ -84,15 +96,15 @@ __global__ __launch_bounds__(threads) void exact_ce(
         #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             unsigned int value = pairs[pair];
-            if constexpr (softcap) {
+            if constexpr (softcap && !reciprocal) {
                 // Padding must stay at -infinity, outside the softcap.
-                if (valid) value = softcap_pair(value, cap);
+                if (valid) value = softcap_pair<reciprocal>(value, cap, inv_cap);
             }
-            if constexpr (optimization > 0) packed_max = bf16_pair_max(packed_max, value);
+            if constexpr (optimization > 0 || reciprocal) packed_max = bf16_pair_max(packed_max, value);
             else local_max = fmaxf(local_max, fmaxf(unpack(value, 0), unpack(value, 1)));
         }
     }
-    if constexpr (optimization > 0) {
+    if constexpr (optimization > 0 || reciprocal) {
         local_max = fmaxf(unpack(packed_max, 0), unpack(packed_max, 1));
     }
     #pragma unroll
@@ -106,6 +118,11 @@ __global__ __launch_bounds__(threads) void exact_ce(
         #pragma unroll
         for (int i = 1; i < warps_per_tile; ++i) {
             local_max = fmaxf(local_max, warp_data[tile][i]);
+        }
+        if constexpr (reciprocal) {
+            // Softcap and the BF16 conversion are monotone. Each physical
+            // tile has valid values, so raw -inf padding cannot raise its max.
+            local_max = __bfloat162float(__float2bfloat16_rn(cap * tanhf(local_max * inv_cap)));
         }
         tile_max[tile] = local_max;
     }
@@ -141,7 +158,7 @@ __global__ __launch_bounds__(threads) void exact_ce(
             #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
                 unsigned int value = pairs[pair];
-                if constexpr (softcap) value = softcap_pair(value, cap);
+                if constexpr (softcap) value = softcap_pair<reciprocal>(value, cap, inv_cap);
                 const float low = centered_exp(unpack(value, 0) - center);
                 const float high = centered_exp(unpack(value, 1) - center);
                 pair_sum[pair] = low + high;
@@ -183,7 +200,7 @@ __global__ __launch_bounds__(threads) void exact_ce(
         const unsigned int pairs[] = {values.x, values.y, values.z, values.w};
         float chosen = unpack(pairs[(label / 2) % 4], label % 2);
         if constexpr (softcap) {
-            chosen = __bfloat162float(__float2bfloat16_rn(cap * tanhf(chosen / cap)));
+            chosen = __bfloat162float(__float2bfloat16_rn(cap * tanhf(divide_by_cap<reciprocal>(chosen, cap, inv_cap))));
         }
         loss[row] = -((chosen - maximum) - logsum);
     }
@@ -202,8 +219,8 @@ __global__ __launch_bounds__(threads) void exact_ce(
                 unsigned int value = pairs[pair];
                 float tanh_low, tanh_high;
                 if constexpr (softcap) {
-                    tanh_low = tanhf(unpack(value, 0) / cap);
-                    tanh_high = tanhf(unpack(value, 1) / cap);
+                    tanh_low = tanhf(divide_by_cap<reciprocal>(unpack(value, 0), cap, inv_cap));
+                    tanh_high = tanhf(divide_by_cap<reciprocal>(unpack(value, 1), cap, inv_cap));
                     value = pack(cap * tanh_low, cap * tanh_high);
                 }
                 const float low = centered_exp((unpack(value, 0) - maximum) - logsum);
@@ -219,8 +236,8 @@ __global__ __launch_bounds__(threads) void exact_ce(
                         // Cross entropy returns BF16 before the FP32 softcap VJP.
                         const unsigned int grad = output[pair];
                         output[pair] = pack(
-                            softcap_backward(unpack(grad, 0), tanh_low, cap),
-                            softcap_backward(unpack(grad, 1), tanh_high, cap)
+                            softcap_backward<reciprocal>(unpack(grad, 0), tanh_low, cap, inv_cap),
+                            softcap_backward<reciprocal>(unpack(grad, 1), tanh_high, cap, inv_cap)
                         );
                     }
                 }
