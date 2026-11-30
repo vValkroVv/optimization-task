@@ -19,16 +19,25 @@ __device__ __forceinline__ unsigned int replace_bf16(unsigned int pair, float va
                          : (pair & 0x0000ffffU) | (replacement << 16);
 }
 
-template <int ctas, int threads, int optimization = 0>
+__device__ __forceinline__ unsigned int softcap_pair(unsigned int pair, float cap) {
+    return pack(cap * tanhf(unpack(pair, 0) / cap), cap * tanhf(unpack(pair, 1) / cap));
+}
+
+__device__ __forceinline__ float softcap_backward(float grad, float tanh_value, float cap) {
+    return ((grad * cap) * (1.0f - tanh_value * tanh_value)) / cap;
+}
+
+template <int ctas, int threads, int optimization = 0, bool softcap = false>
 __global__ __launch_bounds__(threads) void exact_ce(
     uint4* logits, const int64_t* target, float* loss,
-    const float* scales, int rows_per_head
+    const float* scales, int rows_per_head, float cap
 ) {
     constexpr int tiles = tiles_per_row / ctas;
     constexpr int part = tiles * tile_width;
     constexpr int vector_tile = tile_width / vector_width;
     constexpr int warps_per_tile = (threads / 32) / tiles;
     static_assert(4 % warps_per_tile == 0);
+    static_assert(!softcap || optimization == 0);
     const auto cluster = cg::this_cluster();
     const int rank = cluster.block_rank();
     const int row = blockIdx.x / ctas;
@@ -74,8 +83,13 @@ __global__ __launch_bounds__(threads) void exact_ce(
         const unsigned int pairs[] = {values.x, values.y, values.z, values.w};
         #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
-            if constexpr (optimization > 0) packed_max = bf16_pair_max(packed_max, pairs[pair]);
-            else local_max = fmaxf(local_max, fmaxf(unpack(pairs[pair], 0), unpack(pairs[pair], 1)));
+            unsigned int value = pairs[pair];
+            if constexpr (softcap) {
+                // Padding must stay at -infinity, outside the softcap.
+                if (valid) value = softcap_pair(value, cap);
+            }
+            if constexpr (optimization > 0) packed_max = bf16_pair_max(packed_max, value);
+            else local_max = fmaxf(local_max, fmaxf(unpack(value, 0), unpack(value, 1)));
         }
     }
     if constexpr (optimization > 0) {
@@ -114,13 +128,22 @@ __global__ __launch_bounds__(threads) void exact_ce(
         float stripe_sum[4];
         #pragma unroll
         for (int stripe = 0; stripe < 4; ++stripe) {
-            const auto values = tile_staged[(stripe * 4 + logical_warp) * 32 + lane];
+            const int vector = (stripe * 4 + logical_warp) * 32 + lane;
+            if constexpr (softcap) {
+                if (tile_base + vector * vector_width >= vocab) {
+                    stripe_sum[stripe] = 0.0f;
+                    continue;
+                }
+            }
+            const auto values = tile_staged[vector];
             const unsigned int pairs[] = {values.x, values.y, values.z, values.w};
             float pair_sum[4];
             #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
-                const float low = centered_exp(unpack(pairs[pair], 0) - center);
-                const float high = centered_exp(unpack(pairs[pair], 1) - center);
+                unsigned int value = pairs[pair];
+                if constexpr (softcap) value = softcap_pair(value, cap);
+                const float low = centered_exp(unpack(value, 0) - center);
+                const float high = centered_exp(unpack(value, 1) - center);
                 pair_sum[pair] = low + high;
             }
             stripe_sum[stripe] = (pair_sum[0] + pair_sum[1]) + (pair_sum[2] + pair_sum[3]);
@@ -158,10 +181,13 @@ __global__ __launch_bounds__(threads) void exact_ce(
     if (rank == label / part && threadIdx.x == 0) {
         uint4 values = staged[(label - base) / vector_width];
         const unsigned int pairs[] = {values.x, values.y, values.z, values.w};
-        const float chosen = unpack(pairs[(label / 2) % 4], label % 2);
+        float chosen = unpack(pairs[(label / 2) % 4], label % 2);
+        if constexpr (softcap) {
+            chosen = __bfloat162float(__float2bfloat16_rn(cap * tanhf(chosen / cap)));
+        }
         loss[row] = -((chosen - maximum) - logsum);
     }
-    const float scale = scales[row >= rows_per_head];
+    const float scale = scales[softcap ? row / rows_per_head : row >= rows_per_head];
     #pragma unroll
     for (int i = 0; i < part / (threads * vector_width); ++i) {
         const int vector = threadIdx.x + i * threads;
@@ -173,8 +199,15 @@ __global__ __launch_bounds__(threads) void exact_ce(
             #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
                 const int index = start + pair * 2;
-                const float low = centered_exp((unpack(pairs[pair], 0) - maximum) - logsum);
-                const float high = centered_exp((unpack(pairs[pair], 1) - maximum) - logsum);
+                unsigned int value = pairs[pair];
+                float tanh_low, tanh_high;
+                if constexpr (softcap) {
+                    tanh_low = tanhf(unpack(value, 0) / cap);
+                    tanh_high = tanhf(unpack(value, 1) / cap);
+                    value = pack(cap * tanh_low, cap * tanh_high);
+                }
+                const float low = centered_exp((unpack(value, 0) - maximum) - logsum);
+                const float high = centered_exp((unpack(value, 1) - maximum) - logsum);
                 if constexpr (optimization == 2) {
                     output[pair] = pack(low * scale, high * scale);
                 } else {
@@ -182,6 +215,14 @@ __global__ __launch_bounds__(threads) void exact_ce(
                         (low - static_cast<float>(label == index)) * scale,
                         (high - static_cast<float>(label == index + 1)) * scale
                     );
+                    if constexpr (softcap) {
+                        // Cross entropy returns BF16 before the FP32 softcap VJP.
+                        const unsigned int grad = output[pair];
+                        output[pair] = pack(
+                            softcap_backward(unpack(grad, 0), tanh_low, cap),
+                            softcap_backward(unpack(grad, 1), tanh_high, cap)
+                        );
+                    }
                 }
             }
             if constexpr (optimization == 2) {

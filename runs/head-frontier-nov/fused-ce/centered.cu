@@ -1,4 +1,7 @@
 #include <assert.h>
+#include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -174,15 +177,14 @@ __global__ __launch_bounds__(threads) void centered_ce(
 
 #include "exact.cuh"
 
-template <int ctas, int threads, bool shared_input, bool exact = false, int optimization = 0>
+template <int ctas, int threads, bool shared_input, bool exact = false, int optimization = 0,
+          bool softcap = false>
 cudaError_t launch(
     void* logits, const void* labels, void* loss, const void* scales,
-    int rows, cudaStream_t stream
+    int rows, cudaStream_t stream, int rows_per_head = 0, float cap = 0.0f
 ) {
-
-
     constexpr auto kernel = []{
-        if constexpr (exact) return exact_ce<ctas, threads, optimization>;
+        if constexpr (exact) return exact_ce<ctas, threads, optimization, softcap>;
         else return centered_ce<ctas, threads, shared_input>;
     }();
     constexpr int shared_bytes = shared_input ? padded_vocab / ctas * 2 : 0;
@@ -205,11 +207,16 @@ cudaError_t launch(
     config.stream = stream;
     config.attrs = &attribute;
     config.numAttrs = 1;
-    return cudaLaunchKernelEx(
-        &config, kernel,
-        static_cast<uint4*>(logits), static_cast<const int64_t*>(labels),
-        static_cast<float*>(loss), static_cast<const float*>(scales), rows / 2
-    );
+    auto* x = static_cast<uint4*>(logits);
+    auto* y = static_cast<const int64_t*>(labels);
+    auto* output = static_cast<float*>(loss);
+    auto* head_scales = static_cast<const float*>(scales);
+    if constexpr (!softcap) rows_per_head = rows / 2;
+    if constexpr (exact) {
+        return cudaLaunchKernelEx(&config, kernel, x, y, output, head_scales, rows_per_head, cap);
+    } else {
+        return cudaLaunchKernelEx(&config, kernel, x, y, output, head_scales, rows_per_head);
+    }
 }
 
 extern "C" int centered_ce_launch(
@@ -240,4 +247,26 @@ extern "C" int centered_ce_launch(
         case 19: return launch<4, 512, true, true, 2>(logits, labels, loss, scales, rows, cuda_stream);
         default: return cudaErrorInvalidValue;
     }
+}
+
+extern "C" int centered_ce_launch_softcap_v1(
+    void* logits, const void* labels, void* loss, const void* scales,
+    int rows, int heads, void* stream, float cap
+) {
+    constexpr int ctas = 8;
+    if (!logits || !labels || !loss || !scales || rows <= 0 || heads <= 0 ||
+        rows > INT_MAX / ctas || rows % heads != 0 || !std::isfinite(cap) || cap < 0.0f ||
+        reinterpret_cast<std::uintptr_t>(logits) % alignof(uint4) != 0 ||
+        reinterpret_cast<std::uintptr_t>(labels) % alignof(int64_t) != 0 ||
+        reinterpret_cast<std::uintptr_t>(loss) % alignof(float) != 0 ||
+        reinterpret_cast<std::uintptr_t>(scales) % alignof(float) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (cap == 0.0f) {
+        if (heads != 2) return cudaErrorInvalidValue;
+        return centered_ce_launch(logits, labels, loss, scales, rows, stream, 13);
+    }
+    return launch<ctas, 256, true, true, 0, true>(
+        logits, labels, loss, scales, rows, static_cast<cudaStream_t>(stream), rows / heads, cap
+    );
 }

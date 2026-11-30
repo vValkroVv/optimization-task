@@ -1,6 +1,7 @@
 """Launchers for centered CE that replaces each input logit with its BF16 gradient."""
 
 import ctypes
+import math
 import os
 from pathlib import Path
 
@@ -33,20 +34,61 @@ def fused_cluster(logits, target, loss, scales,
 
 
 class Launcher:
-    def __init__(self, name):
+    def __init__(self, name, *, cap=0.0):
+        self.cap = ctypes.c_float(cap).value
+        if not math.isfinite(self.cap) or cap < 0 or (cap > 0 and self.cap == 0):
+            raise ValueError("cap must be zero or a finite positive FP32 value")
+        if self.cap and name != "cuda-13":
+            raise ValueError("Softcap is supported by cuda-13")
         self.name = name
         self.calls = 0
         if name.startswith("cuda-"):
             binary = os.environ.get("FUSED_CE_BINARY", "centered.so")
             lib = ctypes.CDLL(str(Path(__file__).with_name(binary)))
-            fun = lib.centered_ce_launch
             pointer = ctypes.c_void_p
-            fun.argtypes = [pointer, pointer, pointer, pointer, ctypes.c_int, pointer, ctypes.c_int]
+            tensor_args = [pointer, pointer, pointer, pointer, ctypes.c_int]
+            if self.cap:
+                fun = lib.centered_ce_launch_softcap_v1
+                fun.argtypes = [*tensor_args, ctypes.c_int, pointer, ctypes.c_float]
+            else:
+                fun = lib.centered_ce_launch
+                fun.argtypes = [*tensor_args, pointer, ctypes.c_int]
             fun.restype = ctypes.c_int
             self.fun = fun
 
     def __call__(self, logits, target, losses, scales):
         rows, vocab = logits.shape
+        if self.cap:
+            heads = scales.numel()
+            if not (
+                rows > 0
+                and vocab == 128256
+                and scales.ndim == 1
+                and heads > 0
+                and rows % heads == 0
+                and rows <= (2**31 - 1) // 8
+                and target.shape == losses.shape == (rows,)
+                and logits.dtype == torch.bfloat16
+                and target.dtype == torch.int64
+                and scales.dtype == losses.dtype == torch.float32
+                and logits.is_cuda
+                and all(
+                    x.is_contiguous() and x.device == logits.device
+                    for x in (logits, target, losses, scales)
+                )
+                and logits.data_ptr() % 16 == 0
+            ):
+                raise ValueError("Softcap requires aligned BF16 CUDA logits and matching targets, losses and scales")
+            with torch.cuda.device(logits.device):
+                status = self.fun(
+                    logits.data_ptr(), target.data_ptr(), losses.data_ptr(), scales.data_ptr(),
+                    rows, heads, torch.cuda.current_stream().cuda_stream, self.cap,
+                )
+            if status:
+                raise RuntimeError(f"CUDA softcap CE launch failed with {status}")
+            self.calls += 1
+            return
+
         assert vocab == 128256 and rows % 2 == 0
         assert logits.dtype == torch.bfloat16 and target.dtype == torch.int64
         assert scales.dtype == losses.dtype == torch.float32 and scales.shape == (2,)
