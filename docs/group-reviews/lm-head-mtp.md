@@ -323,6 +323,90 @@ the entire `dW` chain at fixed chunk counts before switching the default.
 
 #### Required support for chunk counts, MTP depth and model dimensions
 
+The first GIFT draft port targets `vkropotin/lm-head-ce-speedup`, based on
+GIFT `main` at `a1cf6bf8`. It exposes `loss.use_cuda_ce` as an opt-in and
+uses the native per-row target counts for main CE and MTP1. It supports both
+softcap modes and derives vocabulary and chunk width at runtime, including
+short final chunks. Its direct weight-gradient path requires a synchronized,
+private FP32 slot in a one-dimensional native GFSDP head group. The existing
+hidden z-loss remains active wherever configured.
+
+**Follow-up for the CUDA route:** support arbitrary runtime MTP head counts.
+Build row scales from every head's weight and native target counts, preserve
+per-head metrics and masking, and validate MTP2 and MTP10 with uneven chunks.
+Additional heads currently use reference CE.
+
+##### Ready-logits comparison on current GIFT
+
+The SR008 replay used local B2/D4096 for 100B and B3/D7168 for 700B,
+S4096, V128256, BF16 inputs, and main plus MTP1. It used deterministic
+synthetic tensors and unequal target counts across original batch rows.
+Times are synchronized wall-time medians for one physical logits chunk.
+Each primary cell uses two opposite-order repeats with 8 warmups and 12
+timed calls. Memory is the maximum absolute GIFT total peak on one H100.
+The timer includes normalized loss and BF16 `dLogits`. The donor wrapper
+calls Kindulov's unmodified sum-reduced Triton CE once per original row per
+head to retain distinct denominators. [Harness](../../runs/lm-head-ce-speedup/README.md)
+
+| Shape | Softcap | Baseline compile, ms / GiB | `cuda-ce`, ms / GiB | Kindulov fused Triton, ms / GiB |
+|---|---:|---:|---:|---:|
+| 100B C2, 8,192 rows | 0 | 4.333 / 8.561 | **1.601 / 4.638** | 5.325 / 9.559 |
+| 100B C2, 8,192 rows | 30 | 7.719 / 12.489 | **2.857 / 4.638** | 5.985 / 9.559 |
+| 100B C8, 2,048 rows | 0 | 1.256 / 2.682 | **0.456 / 1.708** | 1.744 / 2.938 |
+| 100B C8, 2,048 rows | 30 | 2.072 / 3.192 | **0.782 / 1.708** | 1.840 / 2.938 |
+| 700B C8, 3,072 rows | 0 | 1.757 / 3.679 | **0.647 / 2.196** | 2.433 / 4.032 |
+| 700B C8, 3,072 rows | 30 | 3.016 / 5.126 | **1.133 / 2.196** | 2.568 / 4.032 |
+
+Both cap modes also passed the CE comparisons on first and final chunks at
+S4097 (100B C4 and 700B C16), and on the generic kernel at V128253.
+
+##### Full isolated head on eight H100s
+
+This replay includes native GIFT input folding, BF16 weight all-gather,
+projection, main CE and MTP1, both gradients, and FP32 SUM reduce-scatter.
+The 100B replay also includes its existing hidden z-loss calculation. Each
+sample uses the slowest rank's wall time. The table shows the median of two
+opposite-order repeats with five warmups and twelve timed calls each, and
+the maximum GIFT total peak GiB across all eight ranks and measured calls.
+
+| Shape | Softcap | Baseline compile, ms / GiB | `cuda-ce` + cuBLASLt, ms / GiB | Kindulov fused Triton, ms / GiB | Peak reduction vs. baseline |
+|---|---:|---:|---:|---:|---:|
+| 100B C2 | 0 | 91.59 / 12.063 | **84.83 / 8.001** | 93.49 / 13.528 | 33.7% |
+| 100B C2 | 30 | 98.24 / 14.016 | **88.46 / 8.001** | 94.80 / 13.528 | 42.9% |
+| 100B C8 | 0 | 104.17 / 8.997 | **90.17 / 6.516** | 105.60 / 8.997 | 27.6% |
+| 100B C8 | 30 | 110.30 / 8.626 | **92.36 / 6.516** | 108.07 / 8.997 | 24.5% |
+| 700B C8 | 0 | 252.14 / 13.470 | **222.76 / 9.661** | 253.86 / 13.528 | 28.3% |
+| 700B C8 | 30 | 260.37 / 13.470 | **227.70 / 9.661** | 257.64 / 13.528 | 28.3% |
+
+Across these six cells, the port reduced full-head latency by 7.4–16.3%
+and total peak memory by 2.109–6.016 GiB per GPU against compiled GIFT.
+Per-rank profiles confirmed one CUDA CE op and one direct `dW` backward per
+physical chunk. Each invocation performed one normal weight all-gather and
+one gradient reduce-scatter. These measurements cover the isolated head.
+
+Both softcap modes passed full-head parity at S4097 with uneven chunks.
+The final chunk had 1,022 positions per sequence at 100B C4 and 242 at
+700B C16. After two microbatches, the maximum relative L2 difference
+against the compiled path was `1.48e-5` for `dHidden` and `1.67e-3` for
+the FP32 `dW` shard. Total loss matched bitwise across the native-head
+replays. Direct `dW` removes the reference path's BF16 rounding of each
+chunk's weight gradient before accumulation.
+
+The source manifest, per-rank receipts and logs are under
+`/workspace-SR008.nfs2/vkropotin/optimization-task/runs/lm-head-ce-speedup/sr008-v1`.
+The matrix was measured before a host-only control-flow cleanup in the loss
+adapter. The CUDA kernel and weight-gradient writer have the same hashes.
+The final checkout passed ten targeted H100 unit tests and all six native
+head spot checks in the adjacent `final-check` directory. Rank 0 logged
+`cublasLtMatmul` for both beta modes in every spot check. The spot checks
+reproduced the total peak memory of all six measured CUDA cells.
+
+##### Historical acceptance wrapper and follow-up checks
+
+The earlier acceptance wrapper used one denominator. Current GIFT uses
+distinct original-row target counts for main CE and shifted MTP labels.
+Monitoring that requests logits for argmax retains the reference CE path.
+
 The final CE and `dW` writer must work with C4, C16 and the effective chunk
 count on monitoring steps, including switching back on the following ordinary
 step. The trainer already changes and restores `loss_fn.num_chunks` for this.
@@ -334,8 +418,8 @@ slot dimensions follow the actual operands.
 
 Use the runtime MTP head count and validated loss weights, with MTP10 as a
 validation case. The regular `MTPLoss` already folds a runtime count. The
-current CUDA path returns two FP32 sums, passes `rows / 2` to CUDA and selects
-between two scales. The `dW` selector separately fixes 16,384 folded rows.
+historical CUDA path returned two FP32 sums, passed `rows / 2` to CUDA and
+selected between two scales. Its `dW` selector fixed 16,384 folded rows.
 Pass `rows_per_head` to CUDA, index `scales[row / rows_per_head]` and return
 one FP32 sum per head. Preserve per-head weights, the shared main-token
 denominator, label shifts, `-100` masks, BF16 `logits` reuse and `dHidden`
@@ -611,3 +695,7 @@ result while both inputs remain BF16. For example, partial contributions
 makes the sum `0`. That example illustrates the arithmetic change; the
 reported relative-L2 results above measure its error against FP64 on the
 captured operands.
+
+## Production integration review, 2026-12-01
+
+The [LM-head CUDA CE integration review](lm-head-ce-integration-review.md) records the findings for !254 and !217, the owner decisions, the H100 monitoring replay, and the remaining acceptance checks.
