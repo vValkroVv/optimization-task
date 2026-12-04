@@ -226,6 +226,7 @@ class TestChunkedCELoss(unittest.TestCase):
             _state_ctx = SimpleNamespace(is_last_backward=True)
             _auto_reshard_after_forward = False
             _fsdp_param_groups = ()
+            _is_root = None
 
             def _lazy_init(self):
                 pass
