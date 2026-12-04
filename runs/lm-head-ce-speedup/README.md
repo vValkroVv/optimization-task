@@ -35,12 +35,46 @@ bash runs/lm-head-ce-speedup/run_sharded_head.sh pilot
 bash runs/lm-head-ce-speedup/run_sharded_head.sh compare
 ```
 
-The timing replays use compiled loss and the stored production-tokenizer
-fixtures. `default` uses ordinary CE and the backend's ordinary gradient path.
-`ce` enables CUDA CE and isolates its effect by disabling the specialized `dW`
-path in the benchmark. `optimized` also enables FP32 input reuse for FSDP2 or
-the schedule-owned direct gradient write for GFSDP2. The GFSDP2 replay uses
-four virtual stages and four microbatches. An elementwise stage body exercises
-the real pipeline actions with a production-shaped head. CUDA profiles run
-after the unprofiled measurements. Per-rank receipts and logs are stored under
-`.tmp/lm-head-ce-sharding/<revision>/` in the task checkout.
+The comparison uses eight H100s, compiled loss, and stored fixtures with real
+token targets and seeded synthetic activations and weights. Both shapes use
+sequence length 4,096, vocabulary 128,256, eight chunks, softcap 30 and MTP1.
+`default` uses ordinary CE and the backend's ordinary gradient path. `ce`
+enables CUDA CE and disables the specialized weight-gradient path in the
+benchmark. Both CUDA CE arms of the GFSDP2 replay defer reduction to the
+pipeline schedule. `optimized` additionally reuses the FP32 reduce-scatter
+input for native FSDP2 or writes the weight gradient directly for GFSDP2.
+
+FSDP2 measures one independent projection on a shard mesh of size eight.
+GFSDP2 measures one PP2/DP4 schedule step with four virtual stages and four
+microbatches. Its elementwise stage body exercises the pipeline actions with
+a production-shaped head. The tied FSDP2 case is covered by the correctness
+test. Each comparison arm runs twice in opposite order with ten timed calls
+per repeat. The timer measures the wall time to CUDA completion on the
+slowest rank. The memory figure is the maximum GIFT peak over all ranks and
+calls. CUDA profiles run separately from timing. Per-rank receipts and exit
+statuses are stored under `.tmp/sharded-head/<revision>/` in the task checkout.
+
+SR008 completed all 54 targeted unit tests and four NCCL cases at `3c5d33ecc`.
+The NCCL cases compared losses, gradients, and SGD updates with ordinary CE.
+The tied case also checked the sum of the embedding and projection gradients
+against separate dense leaves. The interleaved PP2 case verified one head
+buffer across chunks and microbatches and a single head reduction scheduled
+by `REDUCE_GRAD`. [NCCL regressions](../../gift/tests/integration_tests/test_lm_head_sharding_gpu.py)
+
+| Replay | Default ms / GiB | CUDA CE ms / GiB | Optimized ms / GiB |
+| --- | ---: | ---: | ---: |
+| FSDP2 100B shape | 114.42 / 12.679 | 104.72 / 10.716 | 103.28 / 10.716 |
+| FSDP2 700B shape | 266.07 / 20.005 | 255.30 / 16.700 | 251.82 / 16.700 |
+| GFSDP2 PP2 100B shape | 623.43 / 15.259 | 405.10 / 12.577 | 355.37 / 11.112 |
+| GFSDP2 PP2 700B shape | 1,318.34 / 25.604 | 986.10 / 21.932 | 901.98 / 20.220 |
+
+The native FSDP2 profile kept one NCCL reduce-scatter per rank and dropped the
+FP32 packing kernel in both shapes. The removed staging inputs were 1.96 and
+3.42 GiB per rank. Peak allocated and reserved memory matched CUDA CE alone.
+The measured time improvement over CUDA CE alone was 1.37% in both shapes.
+The two default repeats differed by 1.94% for 100B and 0.37% for 700B.
+
+On GFSDP2 PP2, the direct write saved a further 12.28% and 1.465 GiB for 100B,
+and 8.53% and 1.713 GiB for 700B. The profile recorded 32 direct writes on each
+head rank, one per chunk in each of four microbatches. The two default repeats
+differed by at most 0.04%. [Measurements and activation counts](sharded-head-results.json)
