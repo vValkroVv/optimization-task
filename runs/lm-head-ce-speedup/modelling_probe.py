@@ -13,11 +13,14 @@ import torch
 import benchmark as bench
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.metrics.stats import MetricPipeline
-from torchtitan.callbacks.sources.modelling_source import HeadModellingHook, ModellingSource
-from torchtitan.config.schema.callbacks.metrics.sample import AxisSpec
+from torchtitan.callbacks.sources.modelling_source import (
+    HeadModellingHook,
+    ModellingSource,
+)
 from torchtitan.components.loss import MTPLoss, _ce_gradient_scales
 from torchtitan.config import CompileConfig, load_document
 from torchtitan.config.build import prepare_document
+from torchtitan.config.schema.callbacks.metrics.sample import AxisSpec
 from torchtitan.models.common.regularization import apply_softcap
 from torchtitan.ops import cuda_ce as ops
 from torchtitan.tools.utils import device_memory_usage
@@ -69,6 +72,7 @@ def compare_stats(actual, expected):
 
 
 def native_gradients(raw, target, counts, cap, loss):
+    # Replay the stock output boundary so both CEs receive the same raw projection.
     class PublicOutput(torch.nn.Module):
         def forward(self, logits):
             return apply_softcap(logits, cap)
@@ -86,26 +90,40 @@ def native_gradients(raw, target, counts, cap, loss):
     with projection.register_full_backward_hook(hook.backward):
         public = projection(raw.detach().requires_grad_())
         loss.reset_components()
-        loss._chunk_loss(public, target, num_heads=2, valid_target_counts=counts).backward()
+        loss._chunk_loss(
+            public, target, num_heads=2, valid_target_counts=counts
+        ).backward()
     return public.detach(), captured["grad_output"], captured["grad_input"]
 
 
 def gradient_difference(actual, native):
-    assert actual.shape == native.shape and actual.dtype == native.dtype == torch.bfloat16
+    assert (
+        actual.shape == native.shape and actual.dtype == native.dtype == torch.bfloat16
+    )
     counts = torch.zeros(3, dtype=torch.int64, device=actual.device)
     maximum = torch.zeros((), device=actual.device)
     for got, want in zip(
-        actual.reshape(-1).split(1 << 20), native.reshape(-1).split(1 << 20), strict=True
+        actual.reshape(-1).split(1 << 20),
+        native.reshape(-1).split(1 << 20),
+        strict=True,
     ):
         delta = got.float() - want.float()
         counts += torch.stack(
-            ((got.view(torch.int16) != want.view(torch.int16)).sum(),
-             (delta > 0).sum(), (delta < 0).sum())
+            (
+                (got.view(torch.int16) != want.view(torch.int16)).sum(),
+                (delta > 0).sum(),
+                (delta < 0).sum(),
+            )
         )
         maximum = torch.maximum(maximum, delta.abs().max())
     unequal, positive, negative = counts.tolist()
-    return dict(elements=actual.numel(), bit_mismatches=unequal, max_abs=maximum.item(),
-                positive_cuda_minus_native=positive, negative_cuda_minus_native=negative)
+    return dict(
+        elements=actual.numel(),
+        bit_mismatches=unequal,
+        max_abs=maximum.item(),
+        positive_cuda_minus_native=positive,
+        negative_cuda_minus_native=negative,
+    )
 
 
 def gradient_stats(native, **variants):
@@ -130,13 +148,21 @@ def explain_gradients(args, device):
     if hasattr(torch._inductor.config.triton, "mix_order_reduction_non_strict_mode"):
         torch._inductor.config.triton.mix_order_reduction_non_strict_mode = True
     raw, target, weights, counts, fixture = bench.ce_inputs(args, device)
-    payload = torch.load(fixture["fixture"], map_location="cpu", weights_only=True, mmap=True)
+    payload = torch.load(
+        fixture["fixture"], map_location="cpu", weights_only=True, mmap=True
+    )
     weight = payload["ce"]["weight"].to(device=device, dtype=torch.bfloat16)
     loss = MTPLoss(
-        MTPLoss.Config(num_chunks=args.chunks, loss_weights=list(weights[1:]), use_cuda_ce=True),
-        compile_config=CompileConfig(enable=True, components=["loss"], backend="inductor"),
+        MTPLoss.Config(
+            num_chunks=args.chunks, loss_weights=list(weights[1:]), use_cuda_ce=True
+        ),
+        compile_config=CompileConfig(
+            enable=True, components=["loss"], backend="inductor"
+        ),
     )
-    scales = loss._ce_gradient_scales(counts, loss.execution_scale / args.batch, weights[1])
+    scales = loss._ce_gradient_scales(
+        counts, loss.execution_scale / args.batch, weights[1]
+    )
     evidence = {"fixture": fixture, "shape": list(raw.shape), "caps": {}}
     for cap in (0.0, 30.0):
         public, native_dy, native_dz = native_gradients(raw, target, counts, cap, loss)
@@ -147,7 +173,10 @@ def explain_gradients(args, device):
         plain_dz = raw.clone()
         plain_loss = ops.cuda_ce(plain_dz, target, scales, cap)
         assert torch.equal(dz.view(torch.int16), plain_dz.view(torch.int16))
-        assert torch.equal(observed_loss.view(torch.int32), plain_loss.view(torch.int32))
+        assert torch.equal(
+            observed_loss.view(torch.int32), plain_loss.view(torch.int32)
+        )
+        del plain_dz
         dy, dy_scope = dz, "observed CUDA public BF16 dY"
         if cap:
             dy, dy_scope = public.clone(), "cap-zero CUDA CE on stock public Y (proxy)"
@@ -158,16 +187,22 @@ def explain_gradients(args, device):
             "public_dy_element_comparison_scope": dy_scope,
             "public_dy": gradient_difference(dy, native_dy),
             "projection_dz": gradient_difference(dz, native_dz),
-            "dh_via_unsharded_fixture_projection": gradient_difference(cuda_dh, native_dh),
+            "dh_via_unsharded_fixture_projection": gradient_difference(
+                cuda_dh, native_dh
+            ),
             "public_y_stats": gradient_stats(public, emitted_cuda_ce=y_stats),
             "public_dy_stats": gradient_stats(
-                native_dy, emitted_cuda_ce=dy_stats,
+                native_dy,
+                emitted_cuda_ce=dy_stats,
                 cuda_stats_on_native_dy=ops.bf16_modelling_stats(native_dy),
                 native_pipeline_on_compared_cuda_dy=metric_reference(dy),
+                cuda_stats_on_compared_cuda_dy=ops.bf16_modelling_stats(dy),
             ),
             "dh_stats_via_unsharded_fixture_projection": gradient_stats(
-                native_dh, cuda_stats_on_native_dh=ops.bf16_modelling_stats(native_dh),
+                native_dh,
+                cuda_stats_on_native_dh=ops.bf16_modelling_stats(native_dh),
                 cuda_stats_on_cuda_dh=ops.bf16_modelling_stats(cuda_dh),
+                native_pipeline_on_cuda_dh=metric_reference(cuda_dh),
             ),
         }
     return evidence
@@ -290,7 +325,11 @@ def main():
     parser.add_argument("--fixtures", type=Path)
     parser.add_argument("--model", default="100b", choices=["100b", "700b"])
     parser.add_argument("--samples", type=int, default=10)
-    parser.add_argument("--explain-gradients", action="store_true", help="Compare one fixture chunk without timing")
+    parser.add_argument(
+        "--explain-gradients",
+        action="store_true",
+        help="Compare one fixture chunk without timing",
+    )
     args = parser.parse_args()
     if args.explain_gradients and not args.fixtures:
         parser.error("--explain-gradients requires --fixtures")
