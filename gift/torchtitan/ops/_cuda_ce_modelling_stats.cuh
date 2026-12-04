@@ -116,7 +116,8 @@ __global__ void collect_bf16_stats(
     const int64_t part = blockIdx.x;
     const int64_t column = (part % parts) * stats_values_per_part;
     const int64_t start = (part / parts) * width + column;
-    const int count = min(static_cast<int64_t>(stats_values_per_part), width - column);
+    const int64_t remaining = width - column;
+    const int count = remaining < stats_values_per_part ? remaining : stats_values_per_part;
     auto* local_histogram = stats_shard(histogram);
     double squares = 0.0;
     for (int i = threadIdx.x; i < count; i += threads) {
@@ -224,8 +225,10 @@ __global__ void compute_stats_centered(
     const int tensor = blockIdx.y;
     const StatsCount count = histogram[tensor * stats_shards * stats_bins + bits];
     const float mean = static_cast<float>(centers[2 * tensor]);
-    // The native comparison casts its scalar relative threshold to BF16.
-    const float relative_bar = __bfloat162float(__double2bfloat16(100.0 * centers[2 * tensor + 1]));
+    // ATen's BF16 comparison casts the FP64 scalar through the BF16
+    // float constructor, including its rounding at BF16 midpoints.
+    const float bar = static_cast<float>(100.0 * centers[2 * tensor + 1]);
+    const float relative_bar = __bfloat162float(__float2bfloat16_rn(bar));
     StatsCentered subtotal{};
     if (count != 0) {
         const float value = stats_value(bits);
