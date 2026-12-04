@@ -72,6 +72,22 @@ class GFSDPBufferContext:
         }
         self.owner: GFSDPParamGroup | None = None
         self.release_event: torch.Event | None = None
+        self.is_exclusive = False
+        self.track_pending_grad = False
+        self.pending_grad: tuple[torch.Stream, torch.Event] | None = None
+        self.direct_grad_failed = False
+
+    def wait_for_pending_grad(self, stream: torch.Stream) -> None:
+        if self.pending_grad is not None:
+            producer, event = self.pending_grad
+            if producer != stream:
+                stream.wait_event(event)
+
+    def release(self, event: torch.Event | None) -> None:
+        self.pending_grad = None
+        self.track_pending_grad = False
+        self.release_event = event
+        self.owner = None
 
 
 class GFSDPCommContext:
@@ -754,9 +770,13 @@ class GFSDPParamGroup:
         # This method should be idempotent and safe to call even when this
         # FSDP parameter group was not used in backward (should be a no-op)
         logger.debug("%s", self._with_fqn("GFSDP::post_backward"))
+        grad_buffer_ctx = self.grad_buffer_ctx
+        if grad_buffer_ctx is not None and grad_buffer_ctx.direct_grad_failed:
+            raise RuntimeError(
+                "An incomplete direct LM-head dW invalidated this accumulation window"
+            )
         was_in_backward = self._training_state == TrainingState.PRE_BACKWARD
         self._training_state = TrainingState.POST_BACKWARD
-        grad_buffer_ctx = self.grad_buffer_ctx
         if (direct_head_dw := self._direct_head_dw) is not None:
             if direct_head_dw.post_backward(was_in_backward):
                 return
@@ -768,6 +788,10 @@ class GFSDPParamGroup:
             if (release_event := grad_buffer_ctx.release_event) is not None:
                 self.device_handle.current_stream().wait_event(release_event)
                 grad_buffer_ctx.release_event = None
+            if grad_buffer_ctx.pending_grad is not None:
+                grad_buffer_ctx.wait_for_pending_grad(
+                    self.device_handle.current_stream()
+                )
             grad_buffer_ctx.owner = self
         with record_function(self._with_fqn("FSDP::post_backward_accumulate")):
             fsdp_params_with_grad_and_no_accumulated_grad: list[GFSDPParam] = []
@@ -820,11 +844,20 @@ class GFSDPParamGroup:
                     fsdp_param.unsharded_accumulated_grad is not None
                     for fsdp_param in self.fsdp_params
                 )
-                if grad_buffer_ctx is not None and not holds_unreduced_grad:
-                    grad_buffer_ctx.release_event = (
-                        self.device_handle.current_stream().record_event()
-                    )
-                    grad_buffer_ctx.owner = None
+                if grad_buffer_ctx is not None:
+                    if not holds_unreduced_grad:
+                        grad_buffer_ctx.release(
+                            self.device_handle.current_stream().record_event()
+                        )
+                    elif grad_buffer_ctx.track_pending_grad and (
+                        direct_head_dw is not None
+                        or fsdp_params_with_grad_and_no_accumulated_grad
+                        or fsdp_params_with_grad_and_accumulated_grad
+                    ):
+                        # The pending gradient is still owned by this group. Its
+                        # readiness and the eventual release are different events.
+                        stream = self.device_handle.current_stream()
+                        grad_buffer_ctx.pending_grad = (stream, stream.record_event())
                 return
             for (
                 all_gather_dtype,
@@ -843,10 +876,9 @@ class GFSDPParamGroup:
 
         if sum(map(len, fsdp_params_with_grad_per_dtype.values())) == 0:
             if grad_buffer_ctx is not None:
-                grad_buffer_ctx.release_event = (
+                grad_buffer_ctx.release(
                     self.device_handle.current_stream().record_event()
                 )
-                grad_buffer_ctx.owner = None
             return
 
         assert grad_buffer_ctx is not None
@@ -861,31 +893,39 @@ class GFSDPParamGroup:
                 reduce_scatter_input = cast(
                     "torch.Tensor", (self._reduce_scatter_input[all_gather_dtype])
                 )
-                # This saves the last _post_reduce_event
-                self._post_reduce_event = reduce_scatter(
-                    fsdp_params,
-                    fsdp_params_with_grad_per_dtype[all_gather_dtype],
-                    cast(
-                        "torch.Tensor",
-                        self._padded_sharded_param_grad[all_gather_dtype],
-                    ),
-                    reduce_scatter_input,
-                    self._reduce_scatter_process_group,
-                    self._all_reduce_process_group,
-                    self.comm_ctx.reduce_scatter_stream,
-                    self.orig_dtype,
-                    self.param_dtype,
-                    self.reduce_dtype,
-                    self.device,
-                    self.gradient_divide_factor,
-                    self.force_sum_reduction_for_comms,
-                    self.mp_policy.bit32_acc_for_bit16_reduce_scatter,
-                    cast("GFSDPBufferContext", self.grad_buffer_ctx).yccl_handles.get(
-                        all_gather_dtype
-                    ),
-                )
-        grad_buffer_ctx.release_event = self._post_reduce_event
-        grad_buffer_ctx.owner = None
+                reduction_stream = self.comm_ctx.reduce_scatter_stream
+                try:
+                    # This saves the last _post_reduce_event.
+                    self._post_reduce_event = reduce_scatter(
+                        fsdp_params,
+                        fsdp_params_with_grad_per_dtype[all_gather_dtype],
+                        cast(
+                            "torch.Tensor",
+                            self._padded_sharded_param_grad[all_gather_dtype],
+                        ),
+                        reduce_scatter_input,
+                        self._reduce_scatter_process_group,
+                        self._all_reduce_process_group,
+                        reduction_stream,
+                        self.orig_dtype,
+                        self.param_dtype,
+                        self.reduce_dtype,
+                        self.device,
+                        self.gradient_divide_factor,
+                        self.force_sum_reduction_for_comms,
+                        self.mp_policy.bit32_acc_for_bit16_reduce_scatter,
+                        grad_buffer_ctx.yccl_handles.get(all_gather_dtype),
+                    )
+                except Exception:
+                    if grad_buffer_ctx.track_pending_grad and direct_head_dw is None:
+                        # The schedule may have launched part of the reduction.
+                        grad_buffer_ctx.direct_grad_failed = True
+                        reduction_stream.wait_stream(
+                            self.device_handle.current_stream()
+                        )
+                        grad_buffer_ctx.release(reduction_stream.record_event())
+                    raise
+        grad_buffer_ctx.release(self._post_reduce_event)
 
     def finalize_backward(self) -> None:
         self._wait_for_post_backward()

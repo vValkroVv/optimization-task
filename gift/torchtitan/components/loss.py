@@ -26,6 +26,7 @@ from torchtitan.config.schema.components.loss import (
     MTPLossConfig,
 )
 from torchtitan.distributed._lm_head_hooks import (
+    bind_fsdp2_head_hooks,
     head_can_defer_softcap,
     head_has_non_native_forward_pre_hooks,
 )
@@ -590,6 +591,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                 # pipeline_grad_reduce must not drain the loss-deferred partial
                 lm_head._loss_managed_grad_reduce = True
             else:
+                bind_fsdp2_head_hooks(lm_head)
                 logger.warning(
                     "Chunked loss head shares its FSDP group with other modules; "
                     "keeping per-microbatch all-reduce synchronization."
@@ -612,6 +614,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         labels: torch.Tensor,
         *,
         sync_all_reduce: bool = True,
+        defer_gfsdp_reduce: bool = False,
         batch_metadata: BatchMetadata | None = None,
     ) -> torch.Tensor:
         """Project dense chunks, then graft their accumulated gradient to the decoder."""
@@ -628,6 +631,7 @@ class ChunkedCELoss(CrossEntropyLoss):
             valid_target_counts=counts,
             batch_metadata=batch_metadata,
             sync_all_reduce=sync_all_reduce,
+            defer_gfsdp_reduce=defer_gfsdp_reduce,
         )
         if accumulated_grad is None:
             return self._finish_call(total_loss)
@@ -646,6 +650,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         valid_target_counts: torch.Tensor,
         batch_metadata: BatchMetadata | None = None,
         sync_all_reduce: bool = True,
+        defer_gfsdp_reduce: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run chunked ``lm_head`` + cross-entropy over the sequence.
 
@@ -685,6 +690,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         label_chunks = list(_chunk(labels))
 
         optimize_head = self._use_cuda_ce and requires_grad and not shape_probe
+        defer_gfsdp_reduce = defer_gfsdp_reduce and optimize_head and not plain_fsdp
         # Chunk gradients occupy disjoint sequence slices. For a BF16 local
         # tensor the FP32 round trip only widens values that are already BF16.
         buffer_dtype = (
@@ -722,13 +728,23 @@ class ChunkedCELoss(CrossEntropyLoss):
             from torchtitan.models.common.nn_modules import Linear
 
             head_type = getattr(type(lm_head), "_gfsdp_orig_cls", type(lm_head))
+            if plain_fsdp:
+                from torch.distributed.fsdp._fully_shard._fully_shard import (
+                    get_cls_to_fsdp_cls,
+                )
+
+                wrapper_types = get_cls_to_fsdp_cls()
+                for stock_type in (Unembedding, Linear):
+                    if head_type is wrapper_types.get(stock_type):
+                        head_type = stock_type
+                        break
             if head_type is Unembedding:
                 assert isinstance(lm_head, Unembedding)
                 softcap = lm_head.logit_softcap
             fp32 = torch.finfo(torch.float32)
             if (
                 head_type in (Linear, Unembedding)
-                and has_native_head_forward(lm_head, head_type)
+                and has_native_head_forward(lm_head, head_type, allow_pp=True)
                 and (len(label_chunks) == 1 or not _head_has_parameter_hooks(lm_head))
                 and not head_has_non_native_forward_pre_hooks(
                     lm_head, allow_hidden_z_loss_input=softcap == 0.0
@@ -793,15 +809,8 @@ class ChunkedCELoss(CrossEntropyLoss):
                     lm_head,
                     h_chunks,
                     observed=observation.hooks if observation is not None else ((), ()),
+                    defer_reduction=defer_gfsdp_reduce,
                 )
-            fsdp_head.set_reshard_after_forward(False)
-            fsdp_head.set_reshard_after_backward(False)
-            # The reduce_grads flag suppresses chunk reduce-scatter without changing
-            # the independent HSDP all_reduce_grads policy.
-            for group, _, _, _, _ in saved_groups:
-                group.reduce_grads = False
-            fsdp_head.set_is_last_backward(False)
-
         # Exceptions release borrowed weights now; success can defer to decoder.
         from torchtitan.models.common.regularization import hidden_loss_chunk
 
@@ -823,11 +832,22 @@ class ChunkedCELoss(CrossEntropyLoss):
         completed = False
         token_offset = 0
         try:
+            if fsdp_head is not None:
+                fsdp_head.set_reshard_after_forward(False)
+                fsdp_head.set_reshard_after_backward(False)
+                # Defer reduce-scatter without changing the HSDP all-reduce policy.
+                for group, _, _, _, _ in saved_groups:
+                    group.reduce_grads = False
+                fsdp_head.set_is_last_backward(False)
             with capture or nullcontext(), direct_dw or nullcontext():
                 last_idx = len(label_chunks) - 1
                 for i, label_chunk in enumerate(label_chunks):
                     h_chunk = h_chunks[i]
-                    if fsdp_head is not None and i == last_idx:
+                    if (
+                        fsdp_head is not None
+                        and i == last_idx
+                        and not defer_gfsdp_reduce
+                    ):
                         # One final reduce-scatter; shared norm/tied-embedding groups
                         # must keep gathered weights for the decoder backward.
                         for group, sync, all_reduce, backward, forward in saved_groups:
@@ -885,6 +905,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                             ce_scales is not None
                             and logits.requires_grad
                             and logits._base is None
+                            and logits.shape[-1] == lm_head.out_features
                             and cuda_ce_supported(logits, label_chunk)
                         ):
                             dlogits = logits.detach()
@@ -932,6 +953,15 @@ class ChunkedCELoss(CrossEntropyLoss):
                         elif requires_grad:
                             if dlogits is None:
                                 chunk_loss.backward()
+                            elif plain_fsdp and i == last_idx:
+                                from torchtitan.distributed._fsdp2_head_reduce import (
+                                    reuse_head_reduce_scatter_input,
+                                )
+
+                                with reuse_head_reduce_scatter_input(
+                                    lm_head, tuple(group for group, *_ in saved_groups)
+                                ):
+                                    logits.backward(dlogits)
                             else:
                                 logits.backward(dlogits)
                             if grad_accumulator is not None:
@@ -963,10 +993,15 @@ class ChunkedCELoss(CrossEntropyLoss):
                     defer = (
                         completed
                         and requires_grad
-                        and hidden_states.requires_grad
                         and not shape_probe
-                        and forward is None
-                        and shares_fsdp_group_outside_head(group, fsdp_head)
+                        and (
+                            defer_gfsdp_reduce
+                            or (
+                                hidden_states.requires_grad
+                                and forward is None
+                                and shares_fsdp_group_outside_head(group, fsdp_head)
+                            )
+                        )
                     )
                     if (
                         backward if requires_grad else forward is not None
@@ -1171,6 +1206,7 @@ class MTPLoss(ChunkedCELoss):
         labels: torch.Tensor,
         *,
         sync_all_reduce: bool = True,
+        defer_gfsdp_reduce: bool = False,
         batch_metadata: BatchMetadata,
         document_aware_loss: bool = False,
     ) -> torch.Tensor:
@@ -1180,6 +1216,7 @@ class MTPLoss(ChunkedCELoss):
                 pred,
                 labels,
                 sync_all_reduce=sync_all_reduce,
+                defer_gfsdp_reduce=defer_gfsdp_reduce,
                 batch_metadata=batch_metadata,
             )
         if pred.ndim != 4:
@@ -1239,6 +1276,7 @@ class MTPLoss(ChunkedCELoss):
             argmax_sink=sink,
             shape_probe=shape_probe,
             sync_all_reduce=sync_all_reduce,
+            defer_gfsdp_reduce=defer_gfsdp_reduce,
         )
         if sink is not None:
             head_argmaxes = list(torch.chunk(torch.cat(sink, dim=1), num_heads, dim=0))

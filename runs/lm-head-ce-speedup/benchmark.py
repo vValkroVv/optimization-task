@@ -143,6 +143,8 @@ def profile_call(call, device, include_device):
                 for name in (
                     "cuda_ce",
                     "cross_entropy",
+                    "chunk_cat",
+                    "reduce_scatter",
                     "forward_kernel",
                     "backward_kernel",
                     "compiled",

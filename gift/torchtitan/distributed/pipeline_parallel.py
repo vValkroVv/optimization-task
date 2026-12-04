@@ -401,6 +401,7 @@ def _schedule_with_batch_metadata(
     loss_fn: BaseLoss,
     *,
     sync_all_reduce: bool = False,
+    defer_gfsdp_reduce: bool = False,
 ) -> type[_PipelineSchedule]:
     """Bind explicit microbatch context only while real PP losses execute."""
 
@@ -435,6 +436,9 @@ def _schedule_with_batch_metadata(
                         loss_fn.is_last_accumulation_step
                         and len(self._internal_losses) == self._n_microbatches - 1
                     )
+                if defer_gfsdp_reduce:
+                    # Interleaved GFSDP uses the schedule's REDUCE_GRAD action.
+                    loss_kwargs["defer_gfsdp_reduce"] = True
             return super()._maybe_compute_loss(
                 stage, output, target_mbs, mb_index, loss_kwargs
             )
@@ -512,6 +516,11 @@ def _build_pipeline_schedule(
             sync_all_reduce=(
                 parallelism.pipeline_parallel_grad_reduce != "off"
                 and isinstance(loss_fn, ChunkedCELoss)
+            ),
+            defer_gfsdp_reduce=(
+                isinstance(loss_fn, ChunkedCELoss)
+                and parallelism.fsdp_backend == "gfsdp2"
+                and issubclass(schedule_class, _PipelineScheduleRuntime)
             ),
         )
         if isinstance(loss_fn, BaseLoss)

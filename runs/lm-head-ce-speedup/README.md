@@ -20,3 +20,27 @@ On an idle eight-H100 SR008 node, `run_sr008.sh GIFT_SOURCE OUTPUT_DIR` runs the
 Ready-logits timing uses one GPU and includes CE, per-head FP32 sums, weighted normalization, and BF16 gradient production. Projection and restoring a retained copy of the input logits are outside the timer. Total memory includes the retained and working input allocations. The head timing uses eight GPUs and includes native target folding, a BF16 weight all-gather, projection, weighted main and MTP1 CE, dHidden and dW, and an FP32 SUM reduce-scatter. Per-iteration wall time is the slowest rank. The absolute GIFT total peak is the maximum over measured iterations, ranks, and repeats.
 
 Each arm runs in a fresh process. The second repeat reverses the order. The receipts distinguish synchronized wall time, host submission, and final wait. The optional `--device-profile` adds a separate measurement with device events after timing. Its kernel duration sums can overlap and are only diagnostic. Activations, tensor digests, and elementwise difference summaries are saved per rank. Full-head parity checks the accumulated weight gradient after two microbatches. These are isolated operation measurements.
+
+## Native FSDP2 and interleaved GFSDP2
+
+`run_sharded_head.sh test` runs the sharding correctness checks on the existing
+SR008 image. The FSDP2 integration test exercises the actual shared embedding
+and projection parameter, loss gradients, and optimizer updates. The GFSDP2
+test uses the GIFT interleaved schedule with two pipeline ranks. It verifies
+that the last stage's native `REDUCE_GRAD` action consumes the pending gradient.
+
+```sh
+bash runs/lm-head-ce-speedup/run_sharded_head.sh test
+bash runs/lm-head-ce-speedup/run_sharded_head.sh pilot
+bash runs/lm-head-ce-speedup/run_sharded_head.sh compare
+```
+
+The timing replays use compiled loss and the stored production-tokenizer
+fixtures. `default` uses ordinary CE and the backend's ordinary gradient path.
+`ce` enables CUDA CE and isolates its effect by disabling the specialized `dW`
+path in the benchmark. `optimized` also enables FP32 input reuse for FSDP2 or
+the schedule-owned direct gradient write for GFSDP2. The GFSDP2 replay uses
+four virtual stages and four microbatches. An elementwise stage body exercises
+the real pipeline actions with a production-shaped head. CUDA profiles run
+after the unprofiled measurements. Per-rank receipts and logs are stored under
+`.tmp/lm-head-ce-sharding/<revision>/` in the task checkout.

@@ -12,14 +12,47 @@ HeadHooks: TypeAlias = tuple[tuple[Callable, ...], tuple[Callable, ...]]
 
 
 def same_module_hook(hook: Callable, expected: Callable) -> bool:
-    # Singleton sharding states register bound methods. Grouped states
-    # register closures, which are treated as external hooks.
     return hook is expected or (
         isinstance(hook, MethodType)
         and isinstance(expected, MethodType)
         and hook.__self__ is expected.__self__
         and hook.__func__ is expected.__func__
     )
+
+
+def bind_fsdp2_head_hooks(head: FSDPModule) -> None:
+    state = head._get_fsdp_state()
+    if state._modules == (head,):
+        return
+    # Native FSDP2 registers one closure per module for each direction. The
+    # enclosing handle identifies the group, not a hook on this module.
+    handles = getattr(state._pre_forward_hook_handle, "handles", ())
+    registrations = []
+    for hooks in (head._forward_pre_hooks, head._forward_hooks):
+        owned = [
+            (handle.id, hooks[handle.id])
+            for handle in handles
+            if handle.hooks_dict_ref() is hooks and handle.id in hooks
+        ]
+        if len(owned) != 1:
+            head._fsdp2_group_forward_hooks = None
+            return
+        registrations.append(owned[0])
+    head._fsdp2_group_forward_hooks = tuple(registrations)
+
+
+def _is_sharding_hook(head: FSDPModule, hook: Callable, *, pre: bool) -> bool:
+    state = head._get_fsdp_state()
+    if state._modules == (head,):
+        return same_module_hook(
+            hook, state._pre_forward if pre else state._post_forward
+        )
+    registrations = getattr(head, "_fsdp2_group_forward_hooks", None)
+    if registrations is None:
+        return False
+    key, registered = registrations[0 if pre else 1]
+    hooks = head._forward_pre_hooks if pre else head._forward_hooks
+    return hook is registered and hooks.get(key) is registered
 
 
 def head_output_hooks(
@@ -38,7 +71,7 @@ def head_output_hooks(
         state = head._get_fsdp_state()
         if (
             not hooks
-            or not same_module_hook(hooks[0], state._post_forward)
+            or not _is_sharding_hook(head, hooks[0], pre=False)
             or not allow_output_cast
             and state._mp_policy.output_dtype not in (None, torch.bfloat16)
         ):
@@ -76,9 +109,7 @@ def head_has_non_native_forward_pre_hooks(
         hooks = tuple(hook for hook in hooks if hook is not hidden_z_loss)
     if not isinstance(head, FSDPModule):
         return bool(hooks)
-    return len(hooks) != 1 or not same_module_hook(
-        hooks[0], head._get_fsdp_state()._pre_forward
-    )
+    return len(hooks) != 1 or not _is_sharding_hook(head, hooks[0], pre=True)
 
 
 def head_can_defer_softcap(head: torch.nn.Module, device: torch.device) -> bool:

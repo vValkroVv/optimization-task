@@ -325,6 +325,7 @@ class GFSDPState(_State):
                 self._device,
                 yccl_handles=dict.fromkeys(all_gather_dtypes, default_handle),
             )
+            grad_buffer_ctx.is_exclusive = len(ctx_using_param_groups) == 1
             for param_group in ctx_using_param_groups:
                 param_group.grad_buffer_ctx = grad_buffer_ctx
 

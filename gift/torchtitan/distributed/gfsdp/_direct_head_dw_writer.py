@@ -216,7 +216,11 @@ class HeadDwWriter:
         self._plans: OrderedDict[_PlanKey, _LtPlan | None] = OrderedDict()
 
     def prepare(
-        self, chunks: list[torch.Tensor], slot: torch.Tensor
+        self,
+        chunks: list[torch.Tensor],
+        slot: torch.Tensor,
+        *,
+        has_prior_grad: bool = False,
     ) -> list[_LtPlan | None] | None:
         vocab, width = slot.shape
         output_alignment = _alignment(slot)
@@ -224,7 +228,8 @@ class HeadDwWriter:
         with torch.cuda.stream(self.stream):
             for i, hidden in enumerate(chunks):
                 rows = hidden.numel() // width
-                key = (rows, vocab, width, _alignment(hidden), output_alignment, i > 0)
+                add = has_prior_grad or i > 0
+                key = (rows, vocab, width, _alignment(hidden), output_alignment, add)
                 if key not in self._plans:
                     self._plans[key] = (
                         self._lt.plan(key) if self._lt is not None else None
@@ -240,7 +245,7 @@ class HeadDwWriter:
                             rows,
                             vocab,
                             width,
-                            i > 0,
+                            add,
                             "cublasLtMatmul" if plan is not None else "cublasGemmEx",
                             plan.workspace_bytes if plan is not None else 0,
                             self._lt.version if self._lt is not None else None,
