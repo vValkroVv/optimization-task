@@ -14,7 +14,9 @@ autometrics:
 
   router:
     host: 0.0.0.0
-    prefill-policy: consistent_hashing
+    prefill-policy: manual
+    assignment-mode: min_load
+    max-idle-secs: 0
     decode-policy: round_robin
 
   convertation:
@@ -34,6 +36,7 @@ autometrics:
       disable-prefill-cuda-graph: true
     prefill_fraction: 0.75
     prefill:
+      load-balance-method: sticky_least_loaded
       tp: 8
       ep: 8
       dp: 8
@@ -87,6 +90,7 @@ autometrics:
     username: ${user}
 
   obm_proxy:
+    use-default-sampling-params: true
     chat-template-kwargs:
       reasoning: true
       use_devsystem: false
@@ -114,7 +118,6 @@ autometrics:
         bank_legal_hypothetical_norm:
         bank_multilabel:
         bank_multichoice:
-        rubq:
         b2c_fin_literacy_combined:
         bbac:
 
@@ -128,6 +131,7 @@ autometrics:
         ragqa:
         finance_qa:
         finam_finbench:
+        rubq:
       judges:
         Qwen3-235B-A22B-Instruct-2507-FP8:
           - bank_agents
@@ -138,6 +142,7 @@ autometrics:
           - ragqa
           - finance_qa
           - finam_finbench
+          - rubq
 
     new_obm:
       obm_config: devices-v2

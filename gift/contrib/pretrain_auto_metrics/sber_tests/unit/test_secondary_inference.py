@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from node_runner.src.config_model import (
@@ -134,3 +136,21 @@ def test_secondary_inference_secrets_dropped_on_dump():
         config.autometrics.secondary_inference["openrouter"]["api_key"]
         == "sk-or-secret"
     )
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "configs/37b.yaml",
+        "configs/alignment_prod/full/37b.yaml",
+        "configs/alignment_prod/general/37b.yaml",
+    ],
+)
+def test_local_config_loads_without_pam_models_path(monkeypatch, config_name):
+    monkeypatch.delenv("PAM_MODELS_PATH", raising=False)
+    config_path = Path(__file__).resolve().parents[2] / config_name
+
+    config = NodeRunnerConfigModel.load(config_path)
+
+    assert config.autometrics.evaluators.dredd.judge.model_name == "gemma4-meanvar"
+    assert "gemma4-meanvar" not in config.autometrics.secondary_inference

@@ -54,6 +54,8 @@ def main():
     ap = argparse.ArgumentParser(description="Move .safetensors from rank*/ to the root and rewrite the index.")
     ap.add_argument("--base-dir", required=True, help="Root folder with subfolders rankXX/")
     ap.add_argument("--out-index", default="model.safetensors.index.json", help="Name of the resulting index in base-dir")
+    ap.add_argument("--skip-expert-layout-check", action="store_true",
+                    help="Do not check the merged export for accidentally permuted routed experts")
     ap.add_argument(
         "--llmfoundry-config",
         default=None,
@@ -96,6 +98,16 @@ def main():
         base_dir=args.base_dir,
         out_index_name=args.out_index,
     )
+
+    # First point where the whole model is in one place: the ranks each export a slice of the
+    # layers, so nothing earlier can compare the routed experts against the dense MLPs.
+    if not args.skip_expert_layout_check:
+        try:
+            from expert_layout_guard import check_export_dir
+            report = check_export_dir(args.base_dir, strict=False)
+            print(f"[info] expert layout check: {report['verdict']}")
+        except Exception as e:  # never fail a finished merge over the check itself
+            print(f"[warn] expert layout check did not run: {e}", file=sys.stderr)
 
     try:
         from utils.hf_assembly_manifest import has_hf_assembly_manifest

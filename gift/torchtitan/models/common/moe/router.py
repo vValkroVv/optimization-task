@@ -1,8 +1,4 @@
-from torchtitan.config.schema.models.common.moe.router import (
-    TokenChoiceTopKRouterConfig,
-)
 from typing import TypeAlias
-
 
 import torch
 import torch.nn.functional as F
@@ -10,13 +6,22 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental import local_map
 
 from torchtitan.config.schema.models.common.moe.const import ScoreFunc
+from torchtitan.config.schema.models.common.moe.router import (
+    TokenChoiceTopKRouterConfig,
+)
 from torchtitan.ops.router import router_topk_indices
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = ["TokenChoiceTopKRouter"]
 
 
-class TokenChoiceTopKRouter(Module):
+class TokenChoiceTopKRouter(Module, IOptimSpecProvider):
     """Token-choice top-K routing: each token is routed to its top-K experts by
     router score.
 
@@ -24,6 +29,14 @@ class TokenChoiceTopKRouter(Module):
     into groups (e.g. by node) and only ``num_limited_groups`` groups are considered
     before selecting top_k, reducing cross-node communication.
     """
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        return ModuleOptimSpec(
+            policies=tuple(
+                OptimParamSpec(f"gate.{name}", "adam", router=name == "weight")
+                for name, _ in self.gate.named_parameters(recurse=False)
+            )
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = TokenChoiceTopKRouterConfig
@@ -116,12 +129,18 @@ class TokenChoiceTopKRouter(Module):
         return scores_for_choice_BLE
 
     def forward(
-        self, x_BLD: torch.Tensor, expert_bias_E: torch.Tensor | None = None
+        self,
+        x_BLD: torch.Tensor,
+        expert_bias_E: torch.Tensor | None = None,
+        *,
+        expert_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
             x_BLD: Input ``(B, L, D)``.
             expert_bias_E: Optional load-balancing bias ``(E,)``.
+            expert_indices: Optional int32 or int64 replay IDs ``(B, L, K)``;
+                all-minus-one rows use native routing. Gate weights remain trainable.
 
         Returns:
             topk_scores_BLK: Routing scores ``(B, L, K)``.
@@ -130,6 +149,15 @@ class TokenChoiceTopKRouter(Module):
             logits_BLE: Raw pre-activation gate logits ``(B, L, E)`` (float32),
                 used for the router z-loss.
         """
+        if expert_indices is not None:
+            if expert_indices.shape != (*x_BLD.shape[:-1], self.top_k):
+                raise ValueError("Replay indices must have shape (B, L, top_k)")
+            if expert_indices.dtype not in (torch.int32, torch.int64):
+                raise ValueError("Replay indices must be int32 or int64")
+            if self._debug_force_load_balance or self._debug_force_first_group:
+                raise ValueError(
+                    "Router replay cannot be combined with forced debug routing"
+                )
         if x_BLD.device.type in ("cpu", "meta"):
             logits_BLE = self.gate(x_BLD.float())
         else:
@@ -164,6 +192,13 @@ class TokenChoiceTopKRouter(Module):
                     scores_for_choice_BLE
                 )
             topk_expert_ids_BLK = router_topk_indices(scores_for_choice_BLE, self.top_k)
+            if expert_indices is not None:
+                # All-minus-one rows leave unobserved final tokens on native routing.
+                topk_expert_ids_BLK = torch.where(
+                    (expert_indices == -1).all(dim=-1, keepdim=True),
+                    topk_expert_ids_BLK,
+                    expert_indices,
+                )
             # expert_bias steers the choice only; the gate value comes from the
             # unbiased scores.
             topk_scores_BLK = scores_BLE.gather(dim=-1, index=topk_expert_ids_BLK)

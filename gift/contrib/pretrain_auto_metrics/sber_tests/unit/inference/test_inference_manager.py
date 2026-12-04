@@ -44,6 +44,40 @@ def _setup_manager(
     )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected_cache"),
+    [
+        ({}, "baseline.json"),
+        ({"mean-var-baseline-cache": "/shared/custom.json"}, "/shared/custom.json"),
+        ({"mean-var-baseline-cache": None}, None),
+    ],
+)
+def test_mean_var_cache_default_resolves_at_runtime(
+    monkeypatch, tmp_path, overrides, expected_cache
+):
+    model_path = tmp_path / "gemma4-meanvar"
+    model_path.mkdir()
+    monkeypatch.setenv("PAM_MODELS_PATH", str(tmp_path))
+    monkeypatch.setattr(
+        InferenceManager,
+        "_setup_inference_engine",
+        lambda **kwargs: kwargs["inference_config"],
+    )
+    _setup_manager(secondary_inference={"gemma4-meanvar": overrides})
+
+    config = InferenceManager.setup_preset_inference_engine(
+        model_name="gemma4-meanvar", judge_index=0
+    )
+
+    args = config.to_bash_list()
+    if expected_cache is None:
+        assert "--mean-var-baseline-cache" not in args
+    else:
+        assert args[args.index("--mean-var-baseline-cache") + 1] == str(
+            model_path / expected_cache
+        )
+
+
 class TestInferenceManager:
     def test_setup_inference_engine_guards_against_non_sglang_runtime_value(self):
         inference_cfg = InferenceConfig.model_construct(
@@ -592,3 +626,97 @@ class TestJudgePorts:
 
         assert isinstance(engine, DummyEngine)
         assert engine.base_url == "http://127.0.0.1:30004"
+
+
+class TestPackedJudgePorts:
+    @pytest.mark.parametrize(
+        "inference_config,first_judge_port",
+        [
+            pytest.param(
+                SglangInferenceConfig(tp=1, enable_dp_attention=True),
+                30009,
+                id="eight-replicas",
+            ),
+            pytest.param(
+                SglangInferenceConfig(tp=2, pp=2, enable_dp_attention=True),
+                30003,
+                id="two-replicas",
+            ),
+            pytest.param(
+                SglangInferenceConfig(tp=8, enable_dp_attention=True),
+                30002,
+                id="full-node",
+            ),
+            pytest.param(SglangInferenceConfig(tp=2), 30002, id="dpa-disabled"),
+            pytest.param(
+                ExternalApiInferenceConfig(
+                    base_url="http://upstream/v1", model="external", api_key="test"
+                ),
+                30002,
+                id="external-evaluated-model",
+            ),
+            pytest.param(
+                SglangPdInferenceConfig(prefill={"tp": 2}, decode={"tp": 2}),
+                30002,
+                id="pd-evaluated-model",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("kind", ["local", "external", "replay"])
+    def test_judge_ports_follow_all_evaluated_workers_without_packing_judges(
+        self, monkeypatch, tmp_path, inference_config, first_judge_port, kind
+    ):
+        (tmp_path / "custom-judge").mkdir()
+        monkeypatch.setenv("PAM_MODELS_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            SglangInference, "_setup_deepgemm_cache_dir", lambda self, nfs, local: None
+        )
+        _setup_manager(
+            inference_config=inference_config,
+            globals_config=GlobalsConfig(replay_generations_dir="/tmp/generations")
+            if kind == "replay"
+            else GlobalsConfig(record_generations_dir="/tmp/generations"),
+            secondary_inference={
+                "custom-judge": {"tp": 2, "enable-dp-attention": True},
+                "openrouter": {"api_key": "sk-test"},
+            },
+        )
+        judges = [
+            InferenceManager.setup_preset_inference_engine(
+                model_name="openrouter:judge" if kind == "external" else "custom-judge",
+                judge_index=index,
+            )
+            for index in range(3)
+        ]
+
+        assert [judge.router_port for judge in judges] == [
+            first_judge_port,
+            first_judge_port + 2,
+            first_judge_port + 4,
+        ]
+        all_ports = []
+        for index, judge in enumerate(judges):
+            all_ports.append(judge.router_port)
+            if kind == "local":
+                assert len(judge.inferences) == 1
+                assert judge.inference.base_gpu_id is None
+                assert judge.router_config.prometheus_port == 29001 + index
+                all_ports.extend(
+                    [
+                        _port(judge.worker_urls[0]),
+                        judge.router_config.prometheus_port,
+                        _port(judge.direct_base_url),
+                    ]
+                )
+            elif kind == "external":
+                assert isinstance(judge, ExternalApiEngine)
+                assert judge.inference_config.port == first_judge_port + 2 * index
+            else:
+                assert isinstance(judge, DummyEngine)
+                assert (
+                    judge.base_url == f"http://127.0.0.1:{first_judge_port + 2 * index}"
+                )
+        if isinstance(inference_config, SglangInferenceConfig):
+            evaluated_workers = range(30001, first_judge_port)
+            all_ports.extend([30000, 29000, 35000, *evaluated_workers])
+        assert len(set(all_ports)) == len(all_ports)

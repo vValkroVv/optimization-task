@@ -87,7 +87,9 @@ def should_use_zmq(server_args) -> bool:
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "prefix_affinity"})
+_LOAD_AWARE_METHODS = frozenset(
+    {"total_requests", "total_tokens", "prefix_affinity", "sticky_least_loaded"}
+)
 
 
 def is_load_aware_method(method: str) -> bool:
@@ -220,6 +222,12 @@ SECTION_FIELDS = (
 
 
 class LoadSnapshot(msgspec.Struct, omit_defaults=True):
+    dp_receiver_id: str = ""
+    dp_report_seq: int = 0
+    dp_received_requests: int = 0
+    dp_received_tokens: int = 0
+    dp_pending_requests: int = 0
+    dp_pending_tokens: int = 0
     timestamp: float = 0.0
     dp_rank: int = 0
     num_running_reqs: int = 0
@@ -355,10 +363,14 @@ SLOT_SIZE = 16 * 1024
 
 
 @contextmanager
-def file_lock(fd: int, lock_type: int):
-    fcntl.flock(fd, lock_type)
+def file_lock(fd: int, lock_type: int, blocking: bool = True):
     try:
-        yield
+        fcntl.flock(fd, lock_type | (0 if blocking else fcntl.LOCK_NB))
+    except BlockingIOError:
+        yield False
+        return
+    try:
+        yield True
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
@@ -385,7 +397,13 @@ def slot_offset(dp_rank: int, slot_size: int = SLOT_SIZE) -> int:
 
 class ShmLoadSnapshotWriter:
     def __init__(
-        self, path: str, dp_size: int, dp_rank: int, publish_interval: int = 1
+        self,
+        path: str,
+        dp_size: int,
+        dp_rank: int,
+        publish_interval: int = 1,
+        *,
+        blocking: bool = True,
     ):
         if dp_rank < 0 or dp_rank >= dp_size:
             raise ValueError(f"invalid dp_rank={dp_rank} for dp_size={dp_size}")
@@ -401,7 +419,9 @@ class ShmLoadSnapshotWriter:
 
         self.fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            with file_lock(self.fd, fcntl.LOCK_EX):
+            with file_lock(self.fd, fcntl.LOCK_EX, blocking=blocking) as acquired:
+                if not acquired:
+                    raise BlockingIOError("load snapshot is being updated")
                 os.ftruncate(self.fd, size)
                 self.mmap = mmap.mmap(self.fd, size, access=mmap.ACCESS_WRITE)
                 HEADER_STRUCT.pack_into(
@@ -413,14 +433,17 @@ class ShmLoadSnapshotWriter:
                 os.close(self.fd)
             raise
 
-    def write(self, snapshot: LoadSnapshot) -> None:
+    def write(self, snapshot: LoadSnapshot) -> bool:
         if snapshot.dp_rank != self.dp_rank:
             raise ValueError(
                 f"snapshot dp_rank={snapshot.dp_rank} does not match writer dp_rank={self.dp_rank}"
             )
 
-        with file_lock(self.fd, fcntl.LOCK_EX):
+        with file_lock(self.fd, fcntl.LOCK_EX, blocking=False) as acquired:
+            if not acquired:
+                return False
             self._write_payload(snapshot)
+        return True
 
     def _write_payload(self, snapshot: LoadSnapshot) -> None:
         payload = snapshot_encoder.encode(snapshot)
@@ -434,11 +457,9 @@ class ShmLoadSnapshotWriter:
         offset = slot_offset(self.dp_rank, self.slot_size)
         payload_start = offset + SLOT_LEN_STRUCT.size
         payload_end = payload_start + len(payload)
-        slot_end = offset + self.slot_size
 
         SLOT_LEN_STRUCT.pack_into(self.mmap, offset, 0)
         self.mmap[payload_start:payload_end] = payload
-        self.mmap[payload_end:slot_end] = b"\0" * (slot_end - payload_end)
         SLOT_LEN_STRUCT.pack_into(self.mmap, offset, len(payload))
 
     def close(self) -> None:
@@ -474,7 +495,7 @@ class ZmqLoadSnapshotWriter:
         self._socket.setsockopt(_zmq.CONFLATE, 1)
         self._socket.connect(endpoint)
 
-    def write(self, snapshot: LoadSnapshot) -> None:
+    def write(self, snapshot: LoadSnapshot) -> bool:
         if snapshot.dp_rank != self.dp_rank:
             raise ValueError(
                 f"snapshot dp_rank={snapshot.dp_rank} does not match "
@@ -482,8 +503,9 @@ class ZmqLoadSnapshotWriter:
             )
         try:
             self._socket.send(snapshot_encoder.encode(snapshot), self._zmq.NOBLOCK)
+            return True
         except self._zmq.Again:
-            pass
+            return False
 
     def close(self) -> None:
         self._socket.close()
@@ -495,7 +517,8 @@ class ZmqLoadSnapshotWriter:
 
 
 class ShmLoadSnapshotReader:
-    def __init__(self, path: str, dp_size: int):
+    def __init__(self, path: str, dp_size: int, *, blocking: bool = True):
+        self.blocking = blocking
         self.path = path
         self.dp_size = dp_size
         self.mmap: Optional[mmap.mmap] = None
@@ -519,7 +542,10 @@ class ShmLoadSnapshotReader:
             return False
 
         try:
-            with file_lock(fd, fcntl.LOCK_SH):
+            with file_lock(fd, fcntl.LOCK_SH, blocking=self.blocking) as acquired:
+                if not acquired:
+                    os.close(fd)
+                    return False
                 mapped = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
                 magic, version, dp_size, slot_size = HEADER_STRUCT.unpack_from(
                     mapped, 0
@@ -554,8 +580,8 @@ class ShmLoadSnapshotReader:
             return None
 
         assert self.fd is not None
-        with file_lock(self.fd, fcntl.LOCK_SH):
-            return self._read_slot(dp_rank)
+        with file_lock(self.fd, fcntl.LOCK_SH, blocking=self.blocking) as acquired:
+            return self._read_slot(dp_rank) if acquired else None
 
     def _read_slot(self, dp_rank: int) -> Optional[LoadSnapshot]:
         assert self.mmap is not None
@@ -578,7 +604,9 @@ class ShmLoadSnapshotReader:
             return []
 
         assert self.fd is not None
-        with file_lock(self.fd, fcntl.LOCK_SH):
+        with file_lock(self.fd, fcntl.LOCK_SH, blocking=self.blocking) as acquired:
+            if not acquired:
+                return []
             loads = []
             for r in range(self.dp_size):
                 load = self._read_slot(r)
@@ -602,7 +630,9 @@ class ZmqShmLoadSnapshotReader:
     first drains the PULL socket into SHM so callers always see fresh data.
     """
 
-    def __init__(self, endpoint: str, shm_path: str, dp_size: int):
+    def __init__(
+        self, endpoint: str, shm_path: str, dp_size: int, *, blocking: bool = True
+    ):
         import zmq as _zmq
 
         self._zmq = _zmq
@@ -617,15 +647,18 @@ class ZmqShmLoadSnapshotReader:
         self._endpoint = endpoint
         self._shm_path = shm_path
         self.dp_size = dp_size
-        self._shm_reader = ShmLoadSnapshotReader(shm_path, dp_size)
+        self._shm_reader = ShmLoadSnapshotReader(shm_path, dp_size, blocking=blocking)
         self._shm_writers: dict[int, ShmLoadSnapshotWriter] = {}
+        self._pending_mirrors: dict[int, LoadSnapshot] = {}
 
-    def _poll(self) -> None:
+    def _poll(self, max_updates: Optional[int] = None) -> list[LoadSnapshot]:
         """Drain zmq messages and write latest per dp_rank to SHM."""
         latest: dict[int, LoadSnapshot] = {}
-        while True:
+        received = 0
+        while max_updates is None or received < max_updates:
             try:
                 data = self._socket.recv(self._zmq.NOBLOCK)
+                received += 1
             except self._zmq.Again:
                 break
             try:
@@ -635,17 +668,24 @@ class ZmqShmLoadSnapshotReader:
             except Exception as e:
                 logger.warning("load snapshot zmq decode failed: %s", e)
 
-        for dp_rank, snapshot in latest.items():
-            if dp_rank not in self._shm_writers:
-                self._shm_writers[dp_rank] = ShmLoadSnapshotWriter(
-                    self._shm_path, self.dp_size, dp_rank
-                )
+        self._pending_mirrors.update(latest)
+        for dp_rank, snapshot in list(self._pending_mirrors.items()):
             try:
-                self._shm_writers[dp_rank].write(snapshot)
+                if dp_rank not in self._shm_writers:
+                    self._shm_writers[dp_rank] = ShmLoadSnapshotWriter(
+                        self._shm_path, self.dp_size, dp_rank, blocking=False
+                    )
+                if self._shm_writers[dp_rank].write(snapshot):
+                    del self._pending_mirrors[dp_rank]
+            except BlockingIOError:
+                continue
             except Exception as e:
+                del self._pending_mirrors[dp_rank]
                 logger.warning(
                     "load snapshot shm write failed for rank %d: %s", dp_rank, e
                 )
+
+        return list(latest.values())
 
     def fileno(self) -> int:
         """Edge-triggered fd that becomes readable when zmq messages arrive.
@@ -664,10 +704,13 @@ class ZmqShmLoadSnapshotReader:
         self._poll()
 
     def read(self, dp_rank: int) -> Optional[LoadSnapshot]:
-        self._poll()
+        self._poll(self.dp_size if not self._shm_reader.blocking else None)
         return self._shm_reader.read(dp_rank)
 
     def read_all(self) -> list[LoadSnapshot]:
+        if not self._shm_reader.blocking:
+            # Use decoded updates even if a concurrent API reader delayed the SHM mirror.
+            return self._poll(self.dp_size)
         self._poll()
         return self._shm_reader.read_all()
 
@@ -734,6 +777,13 @@ def create_load_snapshot_reader(server_args, port_args, caller: str):
     dp_size = server_args.dp_size
     if zmq_reader_owner(server_args, caller):
         return ZmqShmLoadSnapshotReader(
-            _zmq_addr_for(port_args), shm_path_for(port_args.instance_id), dp_size
+            _zmq_addr_for(port_args),
+            shm_path_for(port_args.instance_id),
+            dp_size,
+            blocking=caller != "DataParallelController",
         )
-    return ShmLoadSnapshotReader(shm_path_for(port_args.instance_id), dp_size)
+    return ShmLoadSnapshotReader(
+        shm_path_for(port_args.instance_id),
+        dp_size,
+        blocking=caller != "DataParallelController",
+    )

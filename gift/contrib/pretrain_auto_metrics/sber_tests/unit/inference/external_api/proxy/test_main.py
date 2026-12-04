@@ -616,3 +616,115 @@ def test_log_upstream_error_skips_success_status_in_debug(monkeypatch):
     )
 
     assert messages == []
+
+
+@pytest.mark.parametrize("echo_history", [False, True])
+def test_ift_multiturn_keeps_each_assistants_reasoning(monkeypatch, echo_history):
+    module = _load_main_module(monkeypatch, formatting="ift")
+    upstream_calls = []
+    upstream_replies = [
+        [
+            {"role": "reasoning", "content": [{"text": "lookup thought"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"text": "checking"},
+                    {"function_call": {"name": "lookup", "arguments": {"id": 1}}},
+                ],
+            },
+        ],
+        [{"role": "assistant", "content": [{"text": "found"}]}],
+        [
+            {"role": "reasoning", "content": [{"text": "next thought"}]},
+            {"role": "reasoning", "content": [{"text": " continued"}]},
+            {"role": "assistant", "content": [{"text": "next answer"}]},
+        ],
+        [
+            {"role": "reasoning", "content": [{"text": "last thought"}]},
+            {"role": "assistant", "content": [{"text": "last answer"}]},
+        ],
+    ]
+
+    async def fake_post_upstream(*, client, payload):
+        reply = upstream_replies[len(upstream_calls)]
+        upstream_calls.append(payload["messages"])
+        return httpx.Response(
+            200,
+            json={
+                "messages": (payload["messages"] if echo_history else []) + reply,
+            },
+        )
+
+    monkeypatch.setattr(module, "post_upstream", fake_post_upstream)
+    history = [
+        {"role": "system", "content": "Help with lookups"},
+        {"role": "user", "content": "lookup"},
+    ]
+    expected_upstream = [
+        {"role": "system", "content": [{"text": "Help with lookups"}]},
+        {"role": "user", "content": [{"text": "lookup"}]},
+        {"role": "reasoning", "content": [{"text": "lookup thought"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"text": "checking"},
+                {"function_call": {"name": "lookup", "arguments": {"id": 1}}},
+            ],
+        },
+        {
+            "role": "tool",
+            "content": [
+                {"function_result": {"name": "lookup", "result": '{"ok": true}'}}
+            ],
+        },
+        {"role": "assistant", "content": [{"text": "found"}]},
+        {"role": "user", "content": [{"text": "next"}]},
+        {"role": "reasoning", "content": [{"text": "next thought continued"}]},
+        {"role": "assistant", "content": [{"text": "next answer"}]},
+        {"role": "user", "content": [{"text": "last"}]},
+    ]
+
+    with TestClient(module.app) as client:
+        for turn, (expected_length, expected_content, expected_reasoning) in enumerate(
+            [
+                (2, "checking", "lookup thought"),
+                (5, "found", ""),
+                (7, "next answer", "next thought continued"),
+                (10, "last answer", "last thought"),
+            ]
+        ):
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "local-model",
+                    "messages": history,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "parameters": {"type": "object"},
+                            },
+                        }
+                    ],
+                },
+            )
+
+            assert response.status_code == 200, response.text
+            assert upstream_calls[turn] == expected_upstream[:expected_length]
+            assistant = response.json()["choices"][0]["message"]
+            assert assistant["content"] == expected_content
+            assert assistant["reasoning_content"] == expected_reasoning
+            history.append(assistant)
+            if turn == 0:
+                history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": assistant["tool_calls"][0]["id"],
+                        "content": '{"ok": true}',
+                    }
+                )
+            elif turn < 3:
+                history.append(
+                    {"role": "user", "content": "next" if turn == 1 else "last"}
+                )

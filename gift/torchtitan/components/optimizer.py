@@ -8,7 +8,7 @@ import functools
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from typing import Any, Generic, overload, TypeAlias, TypeVar
+from typing import Any, Generic, overload, TypeAlias, TypeVar, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -28,6 +28,11 @@ from torchtitan.config.schema.components.optimizer import (
 )
 from torchtitan.tools.logging import logger
 
+if TYPE_CHECKING:
+    from torch.distributed.checkpoint.metadata import Metadata
+
+    from torchtitan.distributed.parallel_dims import ParallelDims
+
 __all__ = [
     "OptimizersContainer",
     "OptimizersInBackwardContainer",
@@ -36,17 +41,6 @@ __all__ = [
 
 
 T = TypeVar("T", bound=Optimizer)
-
-
-def _iter_gfsdp_param_groups(model_parts: list[nn.Module]):
-    from torchtitan.distributed.gfsdp import GFSDPModule
-
-    param_groups = set()
-    for model in model_parts:
-        for module in model.modules():
-            if isinstance(module, GFSDPModule):
-                param_groups.update(module._get_fsdp_state()._fsdp_param_groups)
-    return param_groups
 
 
 # TODO: Right now this class is biased towards AdamW. We should refactor to
@@ -76,6 +70,15 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
         optimizer_kwargs (Dict[str, Any]): Keyword arguments for the optimizers.
         name (str): Name of the optimizers.
     """
+
+    @classmethod
+    def runtime_kwargs(cls, parallel_dims: "ParallelDims") -> dict[str, Any]:
+        """Prepare runtime dependencies before ranks enter pipeline-specific work.
+
+        Ordinary optimizers need no communication domain. Distributed optimizer
+        subclasses can prepare their groups here while all ranks participate.
+        """
+        return {}
 
     Config: TypeAlias = OptimizersContainerConfig
 
@@ -182,7 +185,6 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
             self._register_bf16_optimizer_state_hook()
         self._validate_length(len(self.model_parts))
         self._post_init(all_params, optimizer_kwargs)
-        self._register_expert_weight_cache_hooks()
 
     def __iter__(self) -> Iterator[T]:
         return iter(self.optimizers)
@@ -216,6 +218,15 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
             for sd in map(func, self.model_parts, self.optimizers)
             for k, v in sd.items()
         }
+
+    def checkpoint_load_state(
+        self,
+        *,
+        read_metadata: Callable[[], "Metadata"] | None = None,
+        state_key: str = "optimizer",
+    ) -> Stateful:
+        """Build a DCP load target, consulting the source manifest only if needed."""
+        return self
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         func = functools.partial(
@@ -278,76 +289,6 @@ class OptimizersContainer(Optimizer, Stateful, Configurable, Generic[T]):
         for optim in self.optimizers:
             optim.register_step_pre_hook(_bf16_state_init_hook)
 
-    def _register_expert_weight_cache_hooks(self) -> None:
-        requested_groups = [
-            group
-            for group in _iter_gfsdp_param_groups(self.model_parts)
-            if group.requires_grad
-            and (group._bf16_cache_requested or group._fp8_cache_requested)
-        ]
-        if not requested_groups:
-            return
-
-        optimizer_param_ids = [
-            {
-                id(param)
-                for param_group in optimizer.param_groups
-                for param in param_group["params"]
-            }
-            for optimizer in self.optimizers
-        ]
-        all_optimizer_param_ids = set().union(*optimizer_param_ids)
-        groups_by_optimizer: list[list[Any]] = [
-            [] for _optimizer in self.optimizers
-        ]
-        uncovered_group = False
-        for param_group in requested_groups:
-            group_param_ids = {
-                id(fsdp_param.sharded_param)
-                for fsdp_param in param_group.fsdp_params
-            }
-            if not group_param_ids.issubset(all_optimizer_param_ids):
-                if param_group._bf16_cache_requested:
-                    param_group.disable_bf16_weight_cache()
-                if param_group._fp8_cache_requested:
-                    param_group.disable_fp8_weight_cache()
-                uncovered_group = True
-                continue
-            for optimizer_index, optimizer_ids in enumerate(optimizer_param_ids):
-                if group_param_ids.intersection(optimizer_ids):
-                    groups_by_optimizer[optimizer_index].append(param_group)
-
-        self._expert_weight_cache_hook_handles = []
-        for optimizer, param_groups in zip(
-            self.optimizers, groups_by_optimizer, strict=True
-        ):
-            if not param_groups:
-                continue
-
-            def invalidate_before_step(
-                _optimizer, _args, _kwargs, groups=tuple(param_groups)
-            ) -> None:
-                for param_group in groups:
-                    param_group.invalidate_bf16_weight_cache()
-
-            def record_after_step(
-                _optimizer, _args, _kwargs, groups=tuple(param_groups)
-            ) -> None:
-                for param_group in groups:
-                    param_group.record_weight_write()
-
-            self._expert_weight_cache_hook_handles.extend(
-                (
-                    optimizer.register_step_pre_hook(invalidate_before_step),
-                    optimizer.register_step_post_hook(record_after_step),
-                )
-            )
-        if uncovered_group:
-            logger.warning(
-                "Expert weight reuse was disabled for a GFSDP group "
-                "whose trainable parameters are not all owned by an optimizer"
-            )
-
     def init_cache_state_dict(self) -> None:
         """Initialize cached state dict for TorchFT. No-op for base class."""
         pass
@@ -370,21 +311,6 @@ class OptimizersInBackwardContainer(OptimizersContainer):
         optimizer_kwargs = self._build_optimizer_kwargs(config)
         all_params = []
         self.model_parts = model_parts
-        requested_cache_groups = [
-            group
-            for group in _iter_gfsdp_param_groups(self.model_parts)
-            if group._bf16_cache_requested or group._fp8_cache_requested
-        ]
-        for param_group in requested_cache_groups:
-            if param_group._bf16_cache_requested:
-                param_group.disable_bf16_weight_cache()
-            if param_group._fp8_cache_requested:
-                param_group.disable_fp8_weight_cache()
-        if requested_cache_groups:
-            logger.warning(
-                "Expert weight reuse is unavailable with optimizer-in-backward; "
-                "using the ordinary GFSDP path"
-            )
 
         # Build a mapping from param -> effective kwargs using param group config
         param_to_kwargs: dict[nn.Parameter, dict[str, Any]] = {}

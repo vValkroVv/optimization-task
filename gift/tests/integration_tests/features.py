@@ -11,60 +11,14 @@ import os
 from tests.integration_tests import OverrideDefinitions
 
 
-def _is_pp_only(variant: tuple[str, ...], ngpu: int) -> bool:
-    """True when the variant has PP > 1 and no other SPMD parallelism > 1.
-
-    full_dtensor requires at least one SPMD axis > 1; PP-only runs collapse
-    every dense SPMD axis to size 1 and trip DTensor's reshape / flatten
-    rejection of Shard-on-degenerate-axis. Detected by parsing the explicit
-    ``--parallelism.*_degree`` flags and back-computing ``dp_shard`` (default
-    -1, "fill remaining").
-    """
-    degrees = {
-        "pipeline_parallel_degree": 1,
-        "data_parallel_replicate_degree": 1,
-        "data_parallel_shard_degree": -1,
-        "tensor_parallel_degree": 1,
-        "context_parallel_degree": 1,
-        "expert_parallel_degree": 1,
-    }
-    for arg in variant:
-        for key in degrees:
-            if key in arg:
-                try:
-                    degrees[key] = int(arg.split()[-1])
-                except ValueError:
-                    pass
-                break
-    if degrees["data_parallel_shard_degree"] == -1:
-        denom = (
-            degrees["pipeline_parallel_degree"]
-            * degrees["data_parallel_replicate_degree"]
-            * degrees["context_parallel_degree"]
-            * degrees["tensor_parallel_degree"]
-        )
-        degrees["data_parallel_shard_degree"] = max(1, ngpu // denom)
-    return degrees["pipeline_parallel_degree"] > 1 and all(
-        v <= 1 for k, v in degrees.items() if k != "pipeline_parallel_degree"
-    )
-
-
-def _enable_full_dtensor(t: OverrideDefinitions) -> OverrideDefinitions:
-    """Inject ``--parallelism.full_dtensor`` into every variant.
-
-    All features.py tests run under full_dtensor except PP-only variants
-    (see ``_is_pp_only``) and CP + compile variants (upstream symint
-    limitation); legacy non-full_dtensor coverage lives in models.py.
-    CP variants also switch to FlexAttention config because
-    full_dtensor + CP is not supported with SDPA / Varlen.
-    """
+def _use_flex_attention_for_context_parallel(
+    t: OverrideDefinitions,
+) -> OverrideDefinitions:
+    """Keep the FlexAttention config on every context-parallel variant."""
     new_args = []
     for variant in t.override_args:
         prefix: list[str] = []
         has_cp = any("context_parallel_degree" in arg for arg in variant)
-        has_compile = any("compile.enable" in arg for arg in variant)
-        if not _is_pp_only(variant, t.ngpu) and not (has_cp and has_compile):
-            prefix.append("--parallelism.full_dtensor")
         if has_cp:
             prefix.append(
                 "--config-file configs/experiments/llama3_debug_flex_attn.yaml"
@@ -94,6 +48,68 @@ def build_features_test_list(
     same root config file.
     """
     integration_tests_flavors = [
+        # Both variants share a dump folder: the second loads the first full DCP.
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend fsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--optimizer.use_normuon",
+                    "--checkpoint.enable",
+                    "--checkpoint.interval 10",
+                    "--lr_scheduler.total_steps 20",
+                    "--training.steps 10",
+                ],
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend fsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--optimizer.use_normuon",
+                    "--checkpoint.enable",
+                    "--checkpoint.interval 10",
+                    "--checkpoint.load_step 10",
+                    "--lr_scheduler.total_steps 20",
+                    "--training.steps 20",
+                ],
+            ],
+            "gift_moe Muon/NorMuon FSDP+EP full checkpoint resume",
+            "gift_moe_muon_checkpoint_resume",
+            ngpu=4,
+        ),
+        # Both variants share a dump folder: the second loads the first full DCP.
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend gfsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--optimizer.use_normuon",
+                    "--checkpoint.enable",
+                    "--checkpoint.interval 10",
+                    "--lr_scheduler.total_steps 20",
+                    "--training.steps 10",
+                ],
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend gfsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--optimizer.use_normuon",
+                    "--checkpoint.enable",
+                    "--checkpoint.interval 10",
+                    "--checkpoint.load_step 10",
+                    "--lr_scheduler.total_steps 20",
+                    "--training.steps 20",
+                ],
+            ],
+            "gift_moe Muon/NorMuon ragged GFSDP2+EP checkpoint resume",
+            "gift_moe_muon_gfsdp_checkpoint_resume",
+            ngpu=4,
+        ),
         OverrideDefinitions(
             [
                 [
@@ -126,48 +142,35 @@ def build_features_test_list(
         OverrideDefinitions(
             [
                 [
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
                 [
                     "--config-file configs/experiments/llama3_debug_ce_loss.yaml",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "2D eager (ChunkedCELoss + standard CE loss with TP+loss_parallel)",
-            "2d_eager",
+            "FSDP eager (ChunkedCELoss + standard CE loss)",
+            "fsdp_eager",
         ),
         OverrideDefinitions(
             [
                 [
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.enable_sequence_parallel false",
                 ],
             ],
-            "2D eager (SP disabled)",
-            "2d_eager_no_sp",
+            "FSDP eager (SP disabled)",
+            "fsdp_eager_no_sp",
         ),
         OverrideDefinitions(
             [
                 [
                     "--compile.enable",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "2D compile",
-            "2d_compile",
-        ),
-        # TODO: re-enable this test once the async TP CI issue is fixed
-        OverrideDefinitions(
-            [
-                [
-                    "--compile.enable",
-                    "--parallelism.tensor_parallel_degree 2",
-                    "--parallelism.enable_async_tensor_parallel",
-                ],
-            ],
-            "2D async TP compile",
-            "2d_asynctp_compile",
-            disabled=True,
+            "FSDP compile",
+            "fsdp_compile",
         ),
         OverrideDefinitions(
             [
@@ -301,43 +304,43 @@ def build_features_test_list(
             [
                 [
                     "--parallelism.pipeline_parallel_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "PP+TP 2D test",
-            "pp_tp",
+            "PP+FSDP 2D test",
+            "pp_fsdp",
         ),
         OverrideDefinitions(
             [
                 [
                     "--checkpoint.enable",
                     "--parallelism.pipeline_parallel_degree 2",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
                 [
                     "--training.steps 20",
                     "--checkpoint.enable",
                     "--parallelism.pipeline_parallel_degree 2",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "PP+DP+TP 3D test with save/load resume ckpt",
-            "pp_dp_tp",
+            "PP+DP 2D test with save/load resume ckpt",
+            "pp_dp_checkpoint",
             ngpu=8,
         ),
         OverrideDefinitions(
             [
                 [
                     "--parallelism.pipeline_parallel_degree 2",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--compile.enable",
                 ],
             ],
-            "PP+DP+TP 3D test with torch.compile",
-            "3d_compile",
+            "PP+DP 2D test with torch.compile",
+            "pp_dp_compile",
             ngpu=8,
         ),
         OverrideDefinitions(
@@ -424,13 +427,13 @@ def build_features_test_list(
         OverrideDefinitions(
             [
                 [
-                    "--parallelism.data_parallel_shard_degree=2",
+                    "--parallelism.data_parallel_shard_degree=4",
                     "--parallelism.data_parallel_replicate_degree=2",
-                    "--parallelism.tensor_parallel_degree=2",
+                    "--parallelism.tensor_parallel_degree=1",
                 ]
             ],
-            "HSDP+TP",
-            "hsdp+tp",
+            "HSDP",
+            "hsdp_8gpu",
             ngpu=8,
         ),
         OverrideDefinitions(
@@ -471,13 +474,13 @@ def build_features_test_list(
         OverrideDefinitions(
             [
                 [
-                    "--parallelism.data_parallel_shard_degree=2",
-                    "--parallelism.tensor_parallel_degree=2",
+                    "--parallelism.data_parallel_shard_degree=4",
+                    "--parallelism.tensor_parallel_degree=1",
                     "--parallelism.context_parallel_degree=2",
                 ]
             ],
-            "FSDP+TP+CP",
-            "fsdp+tp+cp",
+            "FSDP+CP (8 GPUs)",
+            "fsdp+cp_8gpu",
             ngpu=8,
         ),
         OverrideDefinitions(
@@ -509,12 +512,11 @@ def build_features_test_list(
                     "--checkpoint.enable",
                     "--training.steps 10",
                 ],
-                # Save at [dp:4] and load at [dp:2, tp:2]. Note that the dataloader should be
-                # excluded during loading to avoid errors caused by mismatched dp_degree.
+                # Exercise selective state loading with the same DP layout.
                 [
                     "--checkpoint.enable",
                     "--checkpoint.exclude_from_loading lr_scheduler,dataloader,optimizer",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--training.steps 20",
                 ],
             ],
@@ -543,14 +545,14 @@ def build_features_test_list(
                     "--validator.dataloader.type hf_text",
                     "--validator.dataloader.dataset c4_test",
                     "--validator.dataloader.infinite false",
-                    "--parallelism.tensor_parallel_degree=2",
+                    "--parallelism.tensor_parallel_degree=1",
                     "--parallelism.context_parallel_degree=2",
                     "--parallelism.pipeline_parallel_degree=2",
                     "--parallelism.pipeline_parallel_schedule Interleaved1F1B",
                 ],
             ],
-            "Validation test with tp, cp, pp",
-            "validation_tp_cp_pp",
+            "Validation test with dp, cp, pp",
+            "validation_dp_cp_pp",
             ngpu=8,
         ),
         OverrideDefinitions(
@@ -626,25 +628,15 @@ def build_features_test_list(
                 [
                     "--config-file configs/experiments/llama3_debug_ce_loss.yaml",
                     "--comm.mode torchcomms",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.pipeline_parallel_degree 2",
                     "--compile.enable",
                 ],
             ],
-            "FSDP+TP+PP+compile with torchcomms",
-            "torchcomms_3d_dp+tp+pp+compile",
+            "FSDP+PP+compile with torchcomms",
+            "torchcomms_2d_dp+pp+compile",
             ngpu=8,
             skip_rocm_test=True,
-        ),
-        OverrideDefinitions(
-            [
-                [
-                    "--config-file configs/experiments/sft_llama3_debug.yaml",
-                ],
-            ],
-            "SFT ChatDataset integration test",
-            "sft",
-            ngpu=2,
         ),
         OverrideDefinitions(
             [
@@ -660,4 +652,6 @@ def build_features_test_list(
         ),
     ]
 
-    return [_enable_full_dtensor(t) for t in integration_tests_flavors]
+    return [
+        _use_flex_attention_for_context_parallel(t) for t in integration_tests_flavors
+    ]

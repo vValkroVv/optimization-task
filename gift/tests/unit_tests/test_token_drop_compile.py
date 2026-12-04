@@ -114,7 +114,14 @@ def test_fullgraph_matches_eager_masks_and_gradients(
     )
 
     def route(scores, ids):
-        return dispatcher._drop_routes(scores, ids, num_experts=4)
+        return dispatcher._drop_routes(
+            scores,
+            ids,
+            num_experts=4,
+            capacity_mask=torch.ones(
+                scores.shape[0], dtype=torch.bool, device=scores.device
+            ),
+        )
 
     torch._dynamo.reset()
     with torch._dynamo.config.patch(suppress_errors=False):

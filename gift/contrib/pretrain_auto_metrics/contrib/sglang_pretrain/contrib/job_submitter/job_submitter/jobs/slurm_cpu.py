@@ -32,6 +32,8 @@ class SlurmCpuJob:
     memory: str | None = "32G"
     time_limit: str | None = None
     requeue: bool = False
+    qos: str = "normal"
+    exclude_nodes: str | None = None
     job_logdir: str | None = None
     slurm_logdir: str | None = None
     slurm_submit_type: str = "sbatch"
@@ -89,6 +91,8 @@ class SlurmCpuJob:
             job_logdir=self.job_logdir or region_defaults.get("job_logdir"),
             slurm_logdir=self.slurm_logdir or region_defaults.get("slurm_logdir"),
             partition="transfer",
+            qos=self.qos,
+            exclude_nodes=self.exclude_nodes,
             cpus_per_task=self.cpus_per_task,
             memory=self.memory,
             time_limit=self.time_limit,

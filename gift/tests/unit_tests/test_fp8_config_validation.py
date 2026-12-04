@@ -122,10 +122,17 @@ def test_scores_must_be_applied_after_the_experts():
 # --- the HybridEP-only layout constraints ---
 
 
-@pytest.mark.parametrize("dim", [256, 384, 1024 + 128])
-def test_hybridep_fp8_requires_512_aligned_dim(dim):
-    with pytest.raises(ValueError, match="dim % 512"):
+@pytest.mark.parametrize("dim", [127, 192, 1921])
+def test_hybridep_fp8_requires_128_aligned_dim(dim):
+    with pytest.raises(ValueError, match="dim % 128"):
         enable_fp8_grouped_experts(_experts(dim=dim))
+
+
+@pytest.mark.parametrize("dim", [128, 256, 384, 512, 1152, 1920, 4096])
+def test_hybridep_fp8_accepts_wire_padding(dim):
+    experts = _experts(dim=dim)
+    enable_fp8_grouped_experts(experts)
+    assert experts.dim == dim and experts.use_float8_grouped_gemm
 
 
 @pytest.mark.parametrize("pad_multiple", [None, 1, 32, 64, 192])
@@ -155,7 +162,7 @@ def test_hybridep_fp8_refuses_non_blocking_dispatch(capacity_factor):
 
 @pytest.mark.parametrize("dim", [256, 512])
 def test_deepep_fp8_only_needs_128_aligned_dim(dim):
-    """DeepEP pads with our own kernel, so the 512 TMA constraint is HybridEP's."""
+    """DeepEP retains the same model-width constraint as HybridEP."""
     experts = _experts(dispatcher=DeepEPTokenDispatcher.Config(), dim=dim)
     enable_fp8_grouped_experts(experts)
     assert experts.use_float8_grouped_gemm

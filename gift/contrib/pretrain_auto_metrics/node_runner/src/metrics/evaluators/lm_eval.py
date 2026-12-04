@@ -1,4 +1,6 @@
 import base64
+import glob
+import json
 import os
 import re
 from collections import defaultdict
@@ -6,7 +8,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ...job_dispatcher import JD, SubmetricGroup
-from ...job_dispatcher.cache_scores import LmEvalCacheScoresBuilder
+from ...job_dispatcher.cache_scores import (
+    LmEvalCacheScoresBuilder,
+    decoded_name,
+    read_text,
+)
 from ...job_dispatcher.submetrics import mean
 from ...config_model import (
     EvalTaskConfig,
@@ -16,6 +22,7 @@ from ...config_model import (
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from ...subprocess_pool_runner import SubprocessPoolRunner
 
 ROBOT_SWE_TOKEN_BASE64 = "eXRjdC0yYzQyLWMwNTlkMGUxYjZkODQ0ZTU3ZWVhOWVmOTQzODY5OGU4"
@@ -97,19 +104,19 @@ class LmEvalMetricsFilter:
 
 
 class LmEvalMetricsAggregationMixin(MetricsEvaluator):
-    GROUPS_WITH_SUBTASK_METRICS = ("mmlu_pro", "ruler")
+    GROUPS_WITH_SUBTASK_METRICS = ("mmlu_pro", "ruler", "sber_zeroshot")
 
     def collect_metrics_from_dir(
         self, metrics_dir: Path, files: Optional[set[Path]] = None
     ) -> dict[str, float]:
         runs = []
-        for file in os.listdir(metrics_dir):
+        for path in Path(metrics_dir).iterdir():
+            file = decoded_name(path)
             if not file.endswith(".json"):
                 continue
-            path = Path(metrics_dir, file)
             if files is not None and path not in files:
                 continue
-            metrics_run: dict[str, Any] = self._load_json_file(path)
+            metrics_run: dict[str, Any] = json.loads(read_text(path))
             run_date = metrics_run.get("date")
             if not isinstance(run_date, (int, float)):
                 run_date = path.stat().st_mtime
@@ -214,6 +221,8 @@ class LmEvalMetricsAggregationMixin(MetricsEvaluator):
 class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
     SHOOTER_VERSION_FILE = "/home/user/lm_eval_version.txt"
     METRICS_DIR_NAME = "lm_eval"
+    DATA_ARCHIVE_GLOB = "/home/user/lm_eval_data.tar.zst.*"
+    DATA_UNPACKED_MARKER = Path("/home/user/lm_eval_data.unpacked")
 
     @staticmethod
     def _submetric_groups(metrics: dict[str, float]) -> list[SubmetricGroup]:
@@ -277,12 +286,35 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
         self.hf_checkpoint_path = Path(hf_checkpoint_path)
         self.model_info = model_info
         self.cache_s3_paths: dict[str, str] = {}
+        self._unpack_data()
         self._create_metrics_dir(artifacts_path, self.METRICS_DIR_NAME)
         self._create_measurement_files(hf_checkpoint_path, self.METRICS_DIR_NAME)
         self.cmds_to_run = self._convert_raw_config_to_bash(
             autometric_runs_config, self.metrics_dir
         )
         self._assert_setup()
+
+    @classmethod
+    def _unpack_data(cls) -> None:
+        if cls.DATA_UNPACKED_MARKER.exists():
+            return
+        if not glob.glob(cls.DATA_ARCHIVE_GLOB):
+            Logger.info("No lm_eval data archive in the image, skipping unpack")
+            return
+
+        Logger.info("Unpacking lm_eval package and datasets")
+        unpack_cmd = [
+            "bash",
+            "-c",
+            f"set -o pipefail; cat {cls.DATA_ARCHIVE_GLOB} "
+            "| tar --zstd -xf - -C /home/user",
+        ]
+        sm = SubprocessManager(unpack_cmd, None, None, "Unpack lm_eval data")
+        sm.start()
+        sm.wait_for_completion()
+        sm.raise_for_exit_code()
+        cls.DATA_UNPACKED_MARKER.touch()
+        Logger.info("Successfully unpacked lm_eval data")
 
     def _build_lm_eval_env(self) -> dict[str, str]:
         env = {
@@ -295,6 +327,11 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
         # executor. MULTIPL_E_CACHE_ONLY runs rely on the URL being unset.
         if not env.get("MULTIPL_E_CACHE_ONLY"):
             env.setdefault("YT_TASKPROXY_BASE_URL", self.get_yt_url())
+        if not JD.internet_is_available():
+            env["PYTHONPATH"] = self._pythonpath_without_contrib_lm_eval(
+                env.get("PYTHONPATH", "")
+            )
+            env["LM_EVAL_ENCRYPT"] = "1"
         return env
 
     def run(self) -> None:
@@ -306,6 +343,7 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
             autometrics_log_file=self.log_file,
             cwd=None,
             env=self._build_lm_eval_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
 
         pool.run_all()
@@ -411,9 +449,8 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
 
     @staticmethod
     def _is_already_calculated(run_name: str, metrics_dir: Path) -> bool:
-        metrics_files = os.listdir(metrics_dir)
-        for file in metrics_files:
-            path = Path(file)
+        for metrics_file in Path(metrics_dir).iterdir():
+            path = Path(decoded_name(metrics_file))
             if path.suffix != ".json":
                 continue
 

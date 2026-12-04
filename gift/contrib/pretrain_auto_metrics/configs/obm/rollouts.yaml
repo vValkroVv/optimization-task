@@ -1,0 +1,55 @@
+---
+# new_obm-only rollout example, based on 9b_dense.yaml.
+# Adjust model, inference and filesystem settings before submitting.
+run_name: rollouts_gsm8k
+exp_name: rollouts_gsm8k
+user: user  # TODO: your login
+
+tensorboard_path: /home/jovyan/${user}/tensorboard_test/${exp_name}
+max_seq_len: 4096
+
+autometrics:
+  globals:
+    delete_converted_hf: false
+    full_metrics_recalculate: false
+
+  router:
+    host: 0.0.0.0
+
+  convertation:
+    mappers:
+      - map_gigafsdp_to_hf
+    input_tp_size: 1
+
+  preparation:
+    skip: true
+
+  inference:
+    tp: 1
+    dp: 8
+
+  model_info:
+    model_class: "sft"
+    size: "lite"
+    username: ${user}
+
+  obm_proxy:
+    # TODO: replace with the chat template for your model.
+    chat-template: <path to jinja template>
+    chat-template-kwargs:
+      reasoning: true
+    reasoning-token-budget: 32768
+
+  evaluators:
+    new_obm:
+      obm_config: devices
+      task_overrides:
+        gsm8k:
+          benchmark:
+            rollouts:
+              count_per_item: 2
+              aggregation:
+                mode: flat
+      all:
+        tasks:
+          - gsm8k

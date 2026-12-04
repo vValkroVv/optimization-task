@@ -43,16 +43,23 @@ def fill_optimizer_meta_info(
 
     # mapping from layer_name to it's meta info idx (only for trainable layers)
     model._meta_info[MetaInfoKeys.LAYER_NAME_TO_META_INFO_IDX] = {}
-    for idx, (n, _) in enumerate(np for np in model._module.named_parameters() if np[1].requires_grad):
+    for idx, (n, _) in enumerate(np for np in model._module.named_parameters(remove_duplicate=False) if np[1].requires_grad):
         model._meta_info[MetaInfoKeys.LAYER_NAME_TO_META_INFO_IDX][f"_module.{n}"] = idx
 
     model._meta_info[MetaInfoKeys.FREEZED_LAYER_NAME_TO_META_INFO_IDX] = {}
-    for idx, (n, _) in enumerate(np for np in model._module.named_parameters() if not np[1].requires_grad):
+    for idx, (n, _) in enumerate(np for np in model._module.named_parameters(remove_duplicate=False) if not np[1].requires_grad):
         model._meta_info[MetaInfoKeys.FREEZED_LAYER_NAME_TO_META_INFO_IDX][f"_module.{n}"] = idx
 
     # mapping from param_name to layer_name
     model._meta_info[MetaInfoKeys.PARAM_NAME_TO_LAYER_NAME] = {}
     model._meta_info[MetaInfoKeys.PARAM_NAME_TO_FSDP_GROUP] = {}
+    model._meta_info[MetaInfoKeys.TIED_SECONDARY_LAYER_NAMES] = []
+    tied_secondary_sts = getattr(model, "_tied_secondary_to_primary", {})
+    model._meta_info[MetaInfoKeys.TIED_PARAM_ALIASES] = {
+        secondary.fqn: primary.fqn
+        for secondary_st, primary_st in tied_secondary_sts.items()
+        for secondary, primary in zip(secondary_st.params, primary_st.params)
+    }
     for n, module in model.named_modules():
         if isinstance(module, SuperTensorModule):
             for param in module.super_tensor.params:
@@ -62,6 +69,8 @@ def fill_optimizer_meta_info(
                 ).fsdp_process_group
             for param in module.super_tensor.params_freezed:
                 model._meta_info[MetaInfoKeys.PARAM_NAME_TO_LAYER_NAME][param.fqn] = f"{n}.flatten_freezed"
+            if module.super_tensor in tied_secondary_sts:
+                model._meta_info[MetaInfoKeys.TIED_SECONDARY_LAYER_NAMES].append(f"{n}.flatten")
 
     # add params from separate buffer (layernorms)
     separate_module_names = []
@@ -101,7 +110,6 @@ def set_optimizer_state_idx_to_layer_name(
         return
 
     model._meta_info[MetaInfoKeys.OPTIMIZER_STATE_IDX_TO_LAYER_NAME] = dict()
-    # filter only trainable layers
     for idx, (name, _) in enumerate(np for np in model.named_parameters() if np[1].requires_grad):
         model._meta_info[MetaInfoKeys.OPTIMIZER_STATE_IDX_TO_LAYER_NAME][idx] = name
 
@@ -123,13 +131,38 @@ def get_layer_meta_info_idx(layer_name : str, meta : Dict[str, Any]) -> Tuple[in
     return meta_info_idx, param_group
 
 
+def optimizer_layout(meta: Dict[str, Any]) -> Dict[str, Any]:
+    layout = {key: value for key, value in meta.items()
+              if key.startswith(("main_", "layernorm_"))}
+    if not meta.get(MetaInfoKeys.TIED_SECONDARY_LAYER_NAMES):
+        return layout
+    indices = {"main": [], "layernorm": []}
+    order = []
+    layers = meta[MetaInfoKeys.OPTIMIZER_STATE_IDX_TO_LAYER_NAME]
+    for state_index in sorted(layers):
+        index, prefix = get_layer_meta_info_idx(layers[state_index], meta)
+        prefix = str(prefix)
+        if prefix not in indices:
+            raise ValueError(f"Unexpected trainable optimizer buffer {prefix}")
+        indices[prefix].append(index)
+        order.append(prefix)
+    if order != sorted(order, key=lambda prefix: prefix != "layernorm"):
+        raise ValueError("Optimizer layout requires layernorm parameters before main parameters")
+    for key, rows in layout.items():
+        prefix = key.split("_", 1)[0]
+        if len(rows) != len(meta[f"{prefix}_shards_fqns"]):
+            raise ValueError(f"Inconsistent optimizer layout rows in {key}")
+        layout[key] = [rows[index] for index in indices[prefix]]
+    return layout
+
+
 def recreate_giga_fsdp_param_groups(
         model: torch.nn.Module,
         non_wrapped_param_names_to_group_num: Dict[str, int],
         group_num_to_optimizer_info: Dict[int, Dict[str, Any]]
         ) -> List[Dict[str, Any]]:
     """Helper function to recreate optimizer groups for GigaFSDP wrapped modules."""
-    from .giga_fsdp import GigaFSDP
+    from .giga_fsdp import GigaFSDP, SuperTensorModule
 
     def get_group_num_for_prefix(prefix: str, param_group_mapping: Dict[str, int]) -> int:
         """Find the group number for all parameters under a prefix."""
@@ -154,6 +187,21 @@ def recreate_giga_fsdp_param_groups(
         name = re.sub(r"\._module|\.root_module", "", name)
         name = re.sub(r"\.flatten(_freezed)?$", "", name)
         return name
+
+    def find_tied_group_for_prefix(prefix: str) -> Optional[List[str]]:
+        """Member prefixes of the tied group whose primary matches `prefix`."""
+        for model_name, module in model.named_children():
+            if not isinstance(module, GigaFSDP):
+                continue
+            stm_to_prefix = {
+                m: normalize_param_name(f"{model_name}.{n}")
+                for n, m in module.named_modules()
+                if isinstance(m, SuperTensorModule)
+            }
+            for group in getattr(module, "_tied_groups", []):
+                if stm_to_prefix.get(group[0]) == prefix:
+                    return [stm_to_prefix[m] for m in group]
+        return None
 
     def process_separate_parameters(
         module: GigaFSDP,
@@ -180,7 +228,7 @@ def recreate_giga_fsdp_param_groups(
         """Create mapping from optimizer state index to layer name"""
         state_idx_to_layer_name = {}
         current_idx = 0
-        for group_idx in range(len(group_num_to_layer_name)):
+        for group_idx in sorted(group_num_to_layer_name):
             for layer_name in group_num_to_layer_name[group_idx]:
                 state_idx_to_layer_name[current_idx] = layer_name
                 current_idx += 1
@@ -232,13 +280,63 @@ def recreate_giga_fsdp_param_groups(
         if normalized_name in visited_layer_names:
             group_num = visited_layer_names[normalized_name]
         else:
-            group_num = get_group_num_for_prefix(normalized_name, non_wrapped_param_names_to_group_num)
+            try:
+                group_num = get_group_num_for_prefix(normalized_name, non_wrapped_param_names_to_group_num)
+            except ValueError as e:
+                tied_members = find_tied_group_for_prefix(normalized_name)
+                if tied_members is None:
+                    raise
+                raise ValueError(
+                    f"{e} Configure all tied members {tied_members} in the same "
+                    f"optimizer param group (primary: {normalized_name})."
+                ) from None
             visited_layer_names[normalized_name] = group_num
 
         # add layerwise buffer to the param group
-        if param.requires_grad: 
+        if param.requires_grad:
             group_num_to_optimizer_info[group_num]['params'].append(param)
             group_num_to_layer_name[group_num].append(layer_name)
+
+    def normalize_raw_param_name(name: str) -> str:
+        return re.sub(r"\._orig_mod|\._module|\.root_module", "", name)
+
+    for model_name, module in model.named_children():
+        if not isinstance(module, GigaFSDP):
+            continue
+        tied_layer_names = set(module._meta_info.get(MetaInfoKeys.TIED_SECONDARY_LAYER_NAMES, []))
+        if not tied_layer_names:
+            continue
+        for fqn, tied_layer_name in module._meta_info[MetaInfoKeys.PARAM_NAME_TO_LAYER_NAME].items():
+            if tied_layer_name not in tied_layer_names:
+                continue
+            key = f"{model_name}.{fqn}"
+            if key in non_wrapped_param_names_to_group_num:
+                matched_keys = [key]
+            else:
+                normalized_key = normalize_raw_param_name(key)
+                matched_keys = [
+                    k for k in non_wrapped_param_names_to_group_num
+                    if normalize_raw_param_name(k) == normalized_key
+                ]
+            if not matched_keys:
+                raise ValueError(
+                    f"Tied secondary {key} is missing from the optimizer config; "
+                    f"add it to the primary's param group."
+                )
+            configured_groups = {non_wrapped_param_names_to_group_num.pop(k) for k in matched_keys}
+
+            shared_param = module.get_parameter(tied_layer_name)
+            primary_group = next(
+                (group_num for group_num, info in group_num_to_optimizer_info.items()
+                 if any(p is shared_param for p in info['params'])),
+                None,
+            )
+            if primary_group is not None and configured_groups != {primary_group}:
+                raise ValueError(
+                    f"Tied secondary {key} is in optimizer groups {sorted(configured_groups)}; "
+                    f"it must share group {primary_group} with its primary."
+                )
+            logger.info(f"{key} shares its primary's parameter and optimizer group.")
 
     # Create mapping from layer name to optimizer state index
     state_idx_to_layer_name = create_state_idx_to_layer_name_mapping(group_num_to_layer_name)
@@ -251,6 +349,9 @@ def recreate_giga_fsdp_param_groups(
         set_optimizer_state_idx_to_layer_name(module, filtered_mapping)
 
     # check that all params are in some group after our deleting process
-    assert len(non_wrapped_param_names_to_group_num) == 0, "param_name_to_group_num should be empty"
+    if non_wrapped_param_names_to_group_num:
+        raise ValueError(
+            f"Optimizer config entries matched no parameters: {sorted(non_wrapped_param_names_to_group_num)}."
+        )
 
     return group_num_to_optimizer_info.values()

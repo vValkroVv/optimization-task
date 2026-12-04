@@ -1,3 +1,4 @@
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,12 +36,14 @@ def make_decode_req(rid, input_len):
         waiting_for_input=True,
         kv_receiver=MagicMock(),
         metadata_buffer_index=-1,
+        prealloc_start_time=time.monotonic(),
         prefix_match=None,
     )
 
 
 def make_queue(decode_reqs, budget=BUDGET):
     queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+    queue.pp_size = 1
     queue.queue = list(decode_reqs)
     queue.pending_reqs = []
     queue.retracted_queue = []

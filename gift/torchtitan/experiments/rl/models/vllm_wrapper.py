@@ -39,7 +39,6 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils import torch_utils as _torch_utils
 
-
 logger = init_logger(__name__)
 
 # NOTE: Monkeypatch vLLM's weak_ref_tensor to handle DTensor
@@ -249,7 +248,12 @@ class VLLMModelWrapper(Module):
 
         # Pass through transformer layers
         for layer in self.model.layers.values():
-            h = layer(h, rope_cache, attention_masks=None, positions=positions)
+            h = layer(
+                h,
+                rope_cache,
+                attention_masks=None,
+                positions=positions,
+            )
 
         h = self.model.norm(h)
         # When parallelism is applied, get full tensor before return to vLLM Engine

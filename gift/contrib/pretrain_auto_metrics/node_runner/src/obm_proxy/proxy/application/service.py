@@ -27,7 +27,7 @@ from pam_proxies.models import (
     SGLangGenerateResponse,
     TemplateChatCompletionRequest,
 )
-from ..config import ProxySettings
+from ..config import SAMPLING_PARAMETER_NAMES, ProxySettings
 from ..domain.completion_parsing import parse_function_and_content
 from ..domain.devices_v2 import build_v2_response, convert_v2_request_to_openai
 from ..domain.reasoning_active import is_reasoning_active
@@ -253,18 +253,36 @@ class ProxyService:
             SGLangChatCompletionRequest, TemplateChatCompletionRequest
         ],
     ) -> _CustomGeneration:
-        input_ids = self._build_input_ids(body=prepared_body)
-        image_data = self._get_image_data(prepared_body)
-        audio_data = self._get_audio_data(prepared_body)
+        image_data = prepared_body.image_data
+        audio_data = prepared_body.audio_data
+        video_data = prepared_body.video_data
+        if video_data is not None:
+            built = self._build_input_ids(body=prepared_body, tokenize=False)
+            if not isinstance(built, str):
+                raise HTTPException(
+                    status_code=500,
+                    detail="Video requests require string chat template output",
+                )
+            prompt_text = built
+            input_ids = None
+        else:
+            prompt_text = None
+            input_ids = self._build_input_ids(body=prepared_body)
 
         sampling_params = self._build_sampling_params(body=prepared_body)
 
+        use_audio_in_video = self._resolve_use_audio_in_video(
+            prepared_body, video_data=video_data
+        )
         exchange = await self._request_sglang(
             request=request,
             incoming_body=prepared_body,
             input_ids=input_ids,
+            prompt_text=prompt_text,
             image_data=image_data,
             audio_data=audio_data,
+            video_data=video_data,
+            use_audio_in_video=use_audio_in_video,
             sampling_params=sampling_params,
         )
         response = exchange.response
@@ -296,7 +314,8 @@ class ProxyService:
         self,
         *,
         body: Union[SGLangChatCompletionRequest, TemplateChatCompletionRequest],
-    ) -> Union[List[int], List[List[int]]]:
+        tokenize: bool = True,
+    ) -> Union[str, List[int], List[List[int]]]:
         try:
             messages = [
                 self._normalize_chat_message_for_template(
@@ -315,7 +334,7 @@ class ProxyService:
                 messages,
                 tools=tools,
                 add_generation_prompt=True,
-                tokenize=True,
+                tokenize=tokenize,
                 return_dict=False,
                 **(body.chat_template_kwargs or {}),
             )
@@ -400,16 +419,19 @@ class ProxyService:
         return 4096
 
     @staticmethod
-    def _get_image_data(
+    def _resolve_use_audio_in_video(
         body: Union[SGLangChatCompletionRequest, TemplateChatCompletionRequest],
-    ) -> Any:
-        return getattr(body, "image_data", None)
-
-    @staticmethod
-    def _get_audio_data(
-        body: Union[SGLangChatCompletionRequest, TemplateChatCompletionRequest],
-    ) -> Any:
-        return getattr(body, "audio_data", None)
+        *,
+        video_data: Any,
+    ) -> bool:
+        if video_data is None:
+            return False
+        if body.use_audio_in_video is not None:
+            return bool(body.use_audio_in_video)
+        template_kwargs = body.chat_template_kwargs or {}
+        if template_kwargs.get("video_no_audio"):
+            return False
+        return True
 
     @retry(
         stop=stop_after_attempt(SGLANG_REQUEST_MAX_ATTEMPTS),
@@ -426,18 +448,28 @@ class ProxyService:
         incoming_body: Union[
             SGLangChatCompletionRequest, TemplateChatCompletionRequest
         ],
-        input_ids: Union[List[int], List[List[int]]],
+        input_ids: Union[List[int], List[List[int]], None] = None,
+        prompt_text: str | None = None,
         image_data: Any = None,
         audio_data: Any = None,
+        video_data: Any = None,
+        use_audio_in_video: bool = False,
         sampling_params: SamplingParams,
     ) -> _SGLangExchange:
         try:
             payload = {
-                "input_ids": input_ids,
                 "sampling_params": sampling_params.model_dump(
                     exclude_none=True, exclude_unset=True
                 ),
             }
+            if prompt_text is not None:
+                payload["text"] = prompt_text
+            elif input_ids is not None:
+                payload["input_ids"] = input_ids
+            else:
+                raise SGLangRetryableRequestError(
+                    "Either input_ids or prompt_text must be provided"
+                )
             if incoming_body.priority is not None:
                 payload["priority"] = incoming_body.priority
             payload = self._prepare_sglang_payload(payload, generate=True)
@@ -445,6 +477,9 @@ class ProxyService:
                 payload["image_data"] = image_data
             if audio_data is not None:
                 payload["audio_data"] = audio_data
+            if video_data is not None:
+                payload["video_data"] = video_data
+                payload["use_audio_in_video"] = bool(use_audio_in_video)
             response = await self._sglang_gateway.generate(
                 client=request.app.state.http_client,
                 url=self._settings.generate_url,
@@ -460,6 +495,14 @@ class ProxyService:
                 sglang_payload=payload,
                 response=response,
             )
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Failed to reach sglang server on port "
+                    f"{self._settings.sglang_port}: {exc}"
+                ),
+            ) from exc
         except Exception as exc:
             raise SGLangRetryableRequestError(str(exc)) from exc
 
@@ -653,18 +696,45 @@ class ProxyService:
         self, payload: dict[str, Any], *, generate: bool = False
     ) -> dict[str, Any]:
         overrides = self._settings.sampling_params
-        if not overrides:
+        if overrides:
+            if generate:
+                params = payload.get("sampling_params")
+                payload = {
+                    **payload,
+                    "sampling_params": [dict(item, **overrides) for item in params]
+                    if isinstance(params, list)
+                    else {**(params or {}), **overrides},
+                }
+            else:
+                payload = {**payload, **overrides}
+
+        if not self._settings.use_default_sampling_params:
             return payload
 
-        if generate:
-            params = payload.get("sampling_params")
-            return {
-                **payload,
-                "sampling_params": [dict(item, **overrides) for item in params]
-                if isinstance(params, list)
-                else {**(params or {}), **overrides},
-            }
-        return {**payload, **overrides}
+        payload = {
+            key: value
+            for key, value in payload.items()
+            if key not in SAMPLING_PARAMETER_NAMES
+        }
+        if generate and payload.get("sampling_params") is not None:
+            params = payload["sampling_params"]
+            if isinstance(params, list):
+                params = [
+                    {
+                        key: value
+                        for key, value in item.items()
+                        if key not in SAMPLING_PARAMETER_NAMES
+                    }
+                    for item in params
+                ]
+            else:
+                params = {
+                    key: value
+                    for key, value in params.items()
+                    if key not in SAMPLING_PARAMETER_NAMES
+                }
+            payload = {**payload, "sampling_params": params}
+        return payload
 
     def _inject_chat_template_kwargs(
         self, body: Union[SGLangChatCompletionRequest, TemplateChatCompletionRequest]

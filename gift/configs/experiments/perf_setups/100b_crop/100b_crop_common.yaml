@@ -1,0 +1,176 @@
+# 64-GPU performance proxy for GIFT 3.5 100B (30 decoder layers + MTP).
+config_version: 1
+imports:
+  - ../../../presets/init/gift_hybrid.yaml
+
+model:
+  label: gift_3_5/100b
+  config:
+    type: gift_3_5
+    dim: 4096
+    vocab_size: 128256
+    norm: &norm {type: gated_rmsnorm, eps: 1.0e-6, zero_centered: true, norm_backend: cute}
+    rope: {type: complex, dim: 64, max_seq_len: 4096, theta: 100000.0}
+    blocks:
+      gdn_dense:
+        attention: &gdn
+          type: gdn
+          num_k_heads: 16
+          num_v_heads: 32
+          head_k_dim: 128
+          head_v_dim: 128
+          conv_size: 4
+          o_norm: {activation: sigmoid, eps: 1.0e-6, zero_centered: true}
+          o_norm_output_multiplier: 2.0
+        feed_forward: &ffn {hidden_dim: 10944}
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: *norm
+        post_ffn_norm: *norm
+      gdn_moe:
+        attention: *gdn
+        moe: &moe
+          experts:
+            hidden_dim: 1536
+            num_experts: 128
+            token_dispatcher: {type: hybridep, pad_multiple: 128, comm_stream: true, fuse_permute: true}
+          router: {top_k: 8, route_norm: true, route_scale: 2.5, score_func: sigmoid}
+          shared_experts: {hidden_dim: 1536}
+          router_aux_loss_coef: 0.0001
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: *norm
+        post_ffn_norm: *norm
+      mla_moe:
+        attention: &mla
+          type: mla
+          n_heads: 32
+          gate: {}
+          inner_attention: {type: sdpa}
+          kv_norm: *norm
+          q_lora_rank: 0
+          use_mla_scaling_factor: true
+          kv_lora_rank: 512
+          qk_nope_head_dim: 128
+          qk_rope_head_dim: 64
+          v_head_dim: 128
+        moe: *moe
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: *norm
+        post_ffn_norm: *norm
+      mtp:
+        attention: *mla
+        feed_forward: *ffn
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: *norm
+        post_ffn_norm: *norm
+    layers:
+      - {block: gdn_dense}
+      - {block: gdn_moe, repeat: 2}
+      - {block: mla_moe}
+      - cycle: [gdn_moe, gdn_moe, gdn_moe, mla_moe]
+        repeat: 6
+      - {block: gdn_moe, repeat: 2}
+    mtp:
+      layers: [{block: mtp}]
+    hidden_z_loss_patterns:
+      norm: {coef: 1.0e-7, 'on': input}
+
+fp8:
+  dense_include_linear_layers: .*\.(w1|w2|w3|wo|o_proj|qkv_proj|z_proj)$
+  dense_use_shared_quantizer: true
+  sparse_use_grouped_gemm: true
+  sparse_deep_gemm_num_sms: 128
+
+hf_assets_path: /mnt/nfs/07-share/models_templates/dclm-7b-128k_digit_tokenizer_FIM
+
+dataloader:
+  type: streaming_text
+  dataset:
+    streams:
+    - name: law
+      local: /mnt/nfs/07-share/pretrain-data/registries/tokenized_datasets/ready
+      split: legal_orginized_b524cb72
+      proportion: 0.178
+    epoch_size: 1062000000
+    fim_rates:
+      vanilla_fim: 0.1
+      inline_fim: 0.0
+      multiline_fim: 0.0
+      syntax_aware_fim: 0.0
+    shuffle: true
+    shuffle_algo: py1br
+    shuffle_seed: 2048
+    ncn_multiplier: 64
+    predownload: 100000
+    cache_limit: 256gb
+    enable_syntax_aware_fim: true
+  num_workers: 4
+  prefetch_factor: 1
+  persistent_workers: false
+  pin_memory: true
+  drop_last: true
+
+training:
+  global_batch_size: 512
+  seq_len: 4096
+  steps: 100
+  max_norm: 1.0
+  enable_cpu_offload: false
+
+parallelism:
+  fsdp_backend: gfsdp2
+  gfsdp_match_fsdp2_init: true
+  expert_parallel_degree: 8
+
+loss:
+  type: mtp
+  loss_weights:
+  - 0.3
+  num_chunks: 2
+
+compile:
+  enable: true
+  components:
+  - model
+  - loss
+
+debug:
+  seed: 2048
+  moe_force_load_balance: true
+
+optimizer:
+  lr: 0.00102
+  beta1: 0.9
+  beta2: 0.95
+  eps: 1.0e-20
+  weight_decay: 0.1
+
+lr_scheduler:
+  warmup_steps: 2000
+  decay_type: cosine
+  min_lr_factor: 0.0098
+
+metrics:
+  enable_tensorboard: true
+  log_freq: 1
+
+profiler:
+  enable_profiling: true
+  profile_freq: 7
+  profiler_repeat: 1
+  profiler_warmup: 1
+  enable_memory_snapshot: true
+  memory_start_step: 1
+  memory_end_step: 5
+
+comm:
+  train_timeout_seconds: 1800
+
+callbacks: {}
+
+activation_checkpoint:
+  mode: full
+  preserve_rng_state: true

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import sys
 from base64 import b64decode
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Iterator, Literal, Optional
+from typing import Annotated, Any, ClassVar, Generator, Literal, Optional, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from omegaconf import OmegaConf
@@ -58,6 +59,24 @@ MODEL_NAME_PARAMS_MAPPER: dict[str, dict[str, Any]] = {
         "max-prefill-tokens": 16384,
         "max-total-tokens": 100352,
         "mem-fraction-static": 0.90,
+    },
+    "gemma-4-31B-it": {
+        "tp": 4,
+        "dp": 2,
+        "allow-auto-truncate": True,
+        "max-running-requests": 128,
+        "reasoning-parser": "gemma4",
+        "tool-call-parser": "gemma4",
+        "context-length": 131072,
+    },
+    "gemma-4-31B-it-thinking": {
+        "tp": 4,
+        "dp": 2,
+        "allow-auto-truncate": True,
+        "max-running-requests": 128,
+        "reasoning-parser": "gemma4",
+        "tool-call-parser": "gemma4",
+        "context-length": 131072,
     },
     "gpt-oss-120b": {
         "tp": 4,
@@ -121,6 +140,15 @@ MODEL_NAME_PARAMS_MAPPER: dict[str, dict[str, Any]] = {
         "mem_fraction_static": 0.8,
         "context-length": 131072,
     },
+    "Qwen3-30B-A3B-Instruct-2507-FP8": {
+        "tp": 2,
+        "dp": 1,
+        "trust-remote-code": True,
+        "allow-auto-truncate": False,
+        "max-running-requests": 16,
+        "mem_fraction_static": 0.75,
+        "context-length": 65536,
+    },
     "pollux-judge-32b": {
         "tp": 2,
         "pp-size": 1,
@@ -128,6 +156,11 @@ MODEL_NAME_PARAMS_MAPPER: dict[str, dict[str, Any]] = {
         "trust-remote-code": True,
         "allow-auto-truncate": True,
         "max-running-requests": 1024,
+        "context-length": 8192,
+    },
+    "pollux_data_team": {
+        "tp": 2,
+        "dp": 4,
         "context-length": 8192,
     },
     "Qwen3.5-397B-A17B-FP8": {
@@ -183,21 +216,17 @@ LM_EVAL_FILTER_WORKERS_TASKS = {
     "cruxeval_32",
     "spellcheck_punctuation_ru_32",
 }
-BFCL_DEFAULT_MAX_RETRIES = 5
+BFCL_DEFAULT_MAX_RETRIES = 20
 TAU2_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 32
-TERMINAL_BENCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
 HARBOR_RLI_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
-SAFETY_UNIFIED_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 16
-SAFETY_UNIFIED_DEFAULT_JUDGE_PARALLEL_PER_INFERENCE_INSTANCE = 8
 ACC_LEN_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
-SWE_BENCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
 SKILLS_BENCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
 NL2REPO_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
 CLAWEVAL_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 16
 TOKEN_NLL_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 16
 CLAWEVAL_DEFAULT_JUDGE_PARALLEL_PER_INFERENCE_INSTANCE = 48
 CLAWEVAL_DEFAULT_LLM_RETRIES = 20
-DEFAULT_REQUEST_TIMEOUT = 21600
+DEFAULT_REQUEST_TIMEOUT = 7200
 
 
 class BaseConfigModel(BaseModel):
@@ -237,6 +266,7 @@ class JudgeEndpoint:
 
 
 class MetricsEvaluatorConfig(BaseConfigModel):
+    egress_root_urls: dict[str, str] = Field(default_factory=dict, exclude=True)
     judge_endpoints: dict[str, JudgeEndpoint] = Field(
         default_factory=dict, exclude=True
     )
@@ -258,6 +288,13 @@ class MetricsEvaluatorConfig(BaseConfigModel):
                 "apply_defaults() before run"
             )
         return base_url
+
+    @property
+    def egress_verify_ssl(self) -> bool | str:
+        return False
+
+    def egress_overrides(self) -> dict[str, str]:
+        return {}
 
     @property
     def secondary_model_names(self) -> list[str]:
@@ -342,6 +379,58 @@ class DreddEvaluatorConfig(MetricsEvaluatorConfig):
         return [self.judge.model_name]
 
 
+class GigaFSDPCheckpointTransferConfig(BaseConfigModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    s3_uri: str | None = None
+    upload_to_s3: bool = False
+    delete_from_nfs: bool = False
+
+    @field_validator("s3_uri")
+    @classmethod
+    def _validate_s3_uri(cls, uri: str | None) -> str | None:
+        if not uri:
+            return None
+
+        if not uri.startswith(("s3://", "gigaeye-s3:", "papayaeye-papaya:")):
+            raise ValueError(
+                "Destination must start with s3://, gigaeye-s3:, or papayaeye-papaya:"
+            )
+
+        return uri
+
+    @model_validator(mode="after")
+    def _validate_transfer_mode(self) -> "GigaFSDPCheckpointTransferConfig":
+        if self.delete_from_nfs and not self.upload_to_s3:
+            raise ValueError(
+                "gigafsdp_checkpoint_transfer: delete_from_nfs=true requires upload_to_s3=true"
+            )
+        return self
+
+    def get_s3_destination(self, is_slurm: bool) -> str:
+        destination = self.s3_uri
+        if destination is None:
+            destination = (
+                "papayaeye-papaya:gigafsdp_checkpoints"
+                if is_slurm
+                else "s3://gigaeye-pretrain-checkpoints/gigafsdp_checkpoints"
+            )
+
+        if destination.startswith("s3://"):
+            if is_slurm:
+                root = "s3://gigaeye-pretrain-checkpoints/papaya"
+                if destination != root and not destination.startswith(f"{root}/"):
+                    raise ValueError(
+                        f"Slurm S3 URI must be under {root}; otherwise specify a configured rclone path"
+                    )
+                return f"papayaeye-papaya:{destination.removeprefix(root).lstrip('/')}"
+
+            remote = os.getenv("RCLONE_REMOTE", "gigaeye-s3")
+            return f"{remote}:{destination.removeprefix('s3://')}"
+
+        return destination
+
+
 class GlobalsConfig(BaseConfigModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -350,6 +439,9 @@ class GlobalsConfig(BaseConfigModel):
     worker_num_file_path: str = "/etc/volcano/VC_MPIWORKER_NUM"
     orkestration_port: int = Field(default=61574, ge=1, le=65535)
     delete_converted_hf: bool = False
+    gigafsdp_checkpoint_transfer: GigaFSDPCheckpointTransferConfig = Field(
+        default_factory=GigaFSDPCheckpointTransferConfig
+    )
     full_metrics_recalculate: bool = False
     send_metrics_at_end: bool = True
     user_api_port: int = Field(default=8000, ge=1, le=65535)
@@ -485,6 +577,50 @@ class InferenceConfig(BaseConfigModel):
         ),
         exclude=True,
     )
+
+    SECRET_ARG_WORDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "auth",
+            "authorization",
+            "bearer",
+            "cookie",
+            "cred",
+            "credential",
+            "credentials",
+            "key",
+            "keys",
+            "pass",
+            "passwd",
+            "password",
+            "secret",
+            "secrets",
+            "signature",
+            "token",
+        }
+    )
+
+    def trace_args(self) -> dict[str, str]:
+        args = {"engine": self.engine_type, **self._flat(self.to_dict())}
+        return {key: self._redacted(key, value) for key, value in args.items()}
+
+    @classmethod
+    def _flat(cls, mapping: dict[str, Any], prefix: str = "") -> dict[str, str]:
+        args = {}
+        for key, value in mapping.items():
+            if isinstance(value, dict):
+                args.update(cls._flat(value, f"{prefix}{key}."))
+            elif isinstance(value, (list, tuple)):
+                items = {str(index): item for index, item in enumerate(value)}
+                args.update(cls._flat(items, f"{prefix}{key}."))
+            else:
+                args[f"{prefix}{key}"] = str(value)
+        return args
+
+    @classmethod
+    def _redacted(cls, key: str, value: str) -> str:
+        if cls.SECRET_ARG_WORDS.intersection(re.split(r"[^a-z0-9]+", key.lower())):
+            return "***"
+        return value
 
     @property
     def uses_external_api(self) -> bool:
@@ -716,11 +852,23 @@ class SglangInferenceConfig(InferenceConfig):
         serialization_alias="default-priority-value",
     )
 
+    enable_dp_attention: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("enable-dp-attention", "enable_dp_attention"),
+        serialization_alias="enable-dp-attention",
+    )
+
+    def local_dpa_replicas(self, gpus_per_node: int) -> int:
+        if not self.enable_dp_attention or self.disaggregation_mode is not None:
+            return 1
+        return max(1, gpus_per_node // (self.tp * self.pp))
+
     @classmethod
     def for_secondary_preset(
         cls,
         model_name: str,
         secondary_inference: dict[str, dict[str, Any]],
+        hf_checkpoint_path: Path | None = None,
     ) -> "SglangInferenceConfig | SglangPdInferenceConfig":
         if (
             model_name not in MODEL_NAME_PARAMS_MAPPER
@@ -731,6 +879,11 @@ class SglangInferenceConfig(InferenceConfig):
                 "add it to MODEL_NAME_PARAMS_MAPPER"
             )
         preset = MODEL_NAME_PARAMS_MAPPER.get(model_name, {})
+        if model_name == "gemma4-meanvar" and hf_checkpoint_path is not None:
+            preset = {
+                **preset,
+                "mean-var-baseline-cache": str(hf_checkpoint_path / "baseline.json"),
+            }
         overrides = secondary_inference.get(model_name, {})
         if SglangPdInferenceConfig.wants_pd(overrides):
             return SglangPdInferenceConfig.model_validate(
@@ -759,6 +912,12 @@ class SglangInferenceConfig(InferenceConfig):
     @property
     def has_chat_template(self) -> bool:
         return self.chat_template is not None
+
+    def trace_args(self) -> dict[str, str]:
+        args = {**super().trace_args(), "processor-name": self.processor_internal_path}
+        if self.processor_path is not None:
+            args["processor-path"] = self.processor_path
+        return args
 
 
 class SglangPdInferenceConfig(InferenceConfig):
@@ -830,6 +989,17 @@ class SglangPdInferenceConfig(InferenceConfig):
                 "set it once via shared_params"
             )
         return self
+
+    def trace_args(self) -> dict[str, str]:
+        args = {
+            "engine": self.engine_type,
+            "prefill-fraction": str(self.prefill_fraction),
+        }
+        for side, config in (("prefill", self.prefill), ("decode", self.decode)):
+            for key, value in config.trace_args().items():
+                if key != "engine":
+                    args[f"{side}.{key}"] = value
+        return args
 
     @property
     def tokenizer_path(self) -> str | None:
@@ -974,6 +1144,25 @@ class ExternalApiInferenceConfig(InferenceConfig):
     @property
     def uses_external_api(self) -> bool:
         return True
+
+    def trace_args(self) -> dict[str, str]:
+        args = {
+            "engine": self.engine_type,
+            "formatting": self.formatting,
+            "model": self.model,
+            "base-url": self._public_base_url(),
+            "timeout": str(self.timeout),
+            "max-retries": str(self.max_retries),
+            "retry-wait-sec": str(self.retry_wait_sec),
+            "max-concurrency": str(self.max_concurrency),
+            **self._flat(self.request_customization, prefix="request-customization."),
+        }
+        return {key: self._redacted(key, value) for key, value in args.items()}
+
+    def _public_base_url(self) -> str:
+        parsed = urlsplit(self.base_url)
+        netloc = parsed.netloc.rpartition("@")[2]
+        return urlunsplit(parsed._replace(netloc=netloc, query="", fragment=""))
 
     @model_validator(mode="after")
     def _validate_auth(self) -> "ExternalApiInferenceConfig":
@@ -1158,6 +1347,14 @@ class ObmSamplingParams(SamplingParams):
 
 
 class ObmProxyConfig(BaseConfigModel):
+    use_default_sampling_params: bool = Field(
+        default=False,
+        description="Let the backend choose sampling parameters and ignore shooter overrides.",
+        validation_alias=AliasChoices(
+            "use-default-sampling-params", "use_default_sampling_params"
+        ),
+        serialization_alias="use-default-sampling-params",
+    )
     sampling_params: ObmSamplingParams = Field(
         default_factory=ObmSamplingParams,
         validation_alias=AliasChoices("sampling-params", "sampling_params"),
@@ -1342,12 +1539,12 @@ class BaseObmEvaluatorConfig(MetricsEvaluatorConfig):
     )
     all: ObmAllConfig
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def shooter_config(self) -> dict[str, Any]:
         raise NotImplementedError
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def runner_config(self) -> dict[str, Any]:
         return {
@@ -1387,7 +1584,7 @@ class BaseObmEvaluatorConfig(MetricsEvaluatorConfig):
 class OpenaiObmEvaluatorConfig(BaseObmEvaluatorConfig):
     obm_config: Literal["openai"] = "openai"
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def shooter_config(self) -> dict[str, Any]:
         return _openai_obm_shooter(
@@ -1401,7 +1598,7 @@ class OpenaiObmEvaluatorConfig(BaseObmEvaluatorConfig):
 class DevicesObmEvaluatorConfig(BaseObmEvaluatorConfig):
     obm_config: Literal["devices"] = "devices"
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def shooter_config(self) -> dict[str, Any]:
         return {
@@ -1426,7 +1623,7 @@ class DevicesObmEvaluatorConfig(BaseObmEvaluatorConfig):
 class DevicesV2ObmEvaluatorConfig(BaseObmEvaluatorConfig):
     obm_config: Literal["devices-v2"] = "devices-v2"
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def shooter_config(self) -> dict[str, Any]:
         return {
@@ -1612,18 +1809,26 @@ class LmEvalEvaluatorConfig(MetricsEvaluatorConfig):
         if task_name in LM_EVAL_FILTER_WORKERS_TASKS:
             task_cfg.filter_workers = LM_EVAL_FILTER_WORKERS_DEFAULT
 
-    def apply_defaults(
+    def apply_defaults(  # type: ignore[override]  # Runtime context is supplied by _build_tasks.
         self,
         *,
         inference_instances: int,
         max_seq_len: int,
         hf_checkpoint_path: Path,
         base_url: str,
+        inference_config: InferenceConfig | None = None,
         **_: Any,
     ) -> None:
         default_parallel = inference_instances * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
         generate_url = f"{base_url}/generate"
         chat_completions_url = f"{base_url}/v1/chat/completions"
+
+        if isinstance(
+            inference_config, (SglangInferenceConfig, SglangPdInferenceConfig)
+        ):
+            hf_checkpoint_path = Path(
+                inference_config.tokenizer_path or hf_checkpoint_path
+            )
 
         for task_name, task_cfg in self.pretrain.items():
             task_cfg.apply_defaults(
@@ -1634,12 +1839,12 @@ class LmEvalEvaluatorConfig(MetricsEvaluatorConfig):
             )
             self._apply_task_name_defaults(task_name, task_cfg)
 
-        for task_name, task_cfg in self.instruct.items():
-            task_cfg.apply_defaults(
+        for task_name, instruct_cfg in self.instruct.items():
+            instruct_cfg.apply_defaults(
                 default_parallel=default_parallel,
                 chat_completions_url=chat_completions_url,
             )
-            self._apply_task_name_defaults(task_name, task_cfg)
+            self._apply_task_name_defaults(task_name, instruct_cfg)
 
 
 # LM EVAL END
@@ -1695,7 +1900,7 @@ class MeraEvaluatorConfig(MetricsEvaluatorConfig):
     ) -> None:
         default_parallel = inference_instances * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
         chat_completions_url = f"{base_url}/v1/chat/completions"
-        for _, task_cfg in self.tasks.items():
+        for task_cfg in self.tasks.values():
             task_cfg.apply_defaults(
                 default_parallel=default_parallel,
                 chat_completions_url=chat_completions_url,
@@ -1824,7 +2029,7 @@ class LmmsEvalEvaluatorConfig(MetricsEvaluatorConfig):
             )
         }
 
-    def apply_defaults(
+    def apply_defaults(  # type: ignore[override]  # Runtime context is supplied by _build_tasks.
         self,
         *,
         inference_instances: int,
@@ -1888,6 +2093,7 @@ class Tau2EvaluatorConfig(MetricsEvaluatorConfig):
     )
 
     domains: list[str] = Field(min_length=1)
+    preserve_reasoning: bool = Field(default=True, alias="preserve-reasoning")
     user_model_name: str = Field(exclude=True)
     num_trials: int = Field(default=1, ge=1, alias="num-trials")
     max_concurrency: int | None = Field(default=None, ge=1, alias="max-concurrency")
@@ -1957,13 +2163,15 @@ class Tau2EvaluatorConfig(MetricsEvaluatorConfig):
             raise ValueError(
                 "user_api_base must be set via apply_defaults() before build_cli_run()"
             )
-        agent_json = json.dumps(self.agent_llm_args.to_llm_args(self.agent_api_base))
+        agent_args = self.agent_llm_args.to_llm_args(self.agent_api_base)
+        agent_args["preserve_reasoning"] = self.preserve_reasoning
+        agent_json = json.dumps(agent_args)
         user_json = json.dumps(self.user_llm_args.to_llm_args(self.user_api_base))
         bash: list[str] = []
         for key, value in self.model_dump(
             by_alias=True,
             exclude_none=True,
-            include=self._CLI_FLAG_FIELDS,
+            include=set(self._CLI_FLAG_FIELDS),
         ).items():
             bash.extend([f"--{key}", str(value)])
         bash.extend(
@@ -2145,7 +2353,11 @@ class BfclEvaluatorConfig(MetricsEvaluatorConfig):
     skip_server_setup: bool = Field(default=True, alias="skip-server-setup")
     include_input_log: bool = Field(default=True, alias="include-input-log")
     num_threads: int | None = Field(default=None, ge=1, alias="num-threads")
-    web_search: str = Field(default="sber", alias="web-search")
+    web_search: Literal["serpapi", "duckduckgo", "sber", "xandex"] = Field(
+        default="xandex", alias="web-search"
+    )
+    # Per-process share of the 60 RPS Gateway key; only used by `xandex`.
+    gateway_rps: float = Field(default=2.0, gt=0, alias="gateway-rps", exclude=True)
     allow_overwrite: bool = Field(default=False, alias="allow-overwrite")
     repair_json_max_iter: int = Field(default=5, ge=0, alias="repair-json-max-iter")
     temperature: float = Field(default=0.001, alias="temperature")
@@ -2166,7 +2378,7 @@ class BfclEvaluatorConfig(MetricsEvaluatorConfig):
 
     base_url: str | None = Field(default=None, exclude=True)
     timeout: float = Field(default=DEFAULT_REQUEST_TIMEOUT, gt=0, exclude=True)
-    max_retries: int = Field(default=BFCL_DEFAULT_MAX_RETRIES, ge=0, exclude=True)
+    max_retries: int = Field(default=BFCL_DEFAULT_MAX_RETRIES, ge=1, exclude=True)
     venv_python: str = Field(
         default="/home/user/bfcl_eval/bin/python",
         exclude=True,
@@ -2180,6 +2392,10 @@ class BfclEvaluatorConfig(MetricsEvaluatorConfig):
         default=1, ge=1, alias="max-parallel-runs", exclude=True
     )
     pass_at_k: list[int] = Field(default_factory=list, alias="pass-at-k", exclude=True)
+
+    def egress_overrides(self) -> dict[str, str]:
+        url = os.environ.get("RLI_API_BASE")
+        return {"rli": url.rstrip("/")} if url is not None else {}
 
     @field_validator("test_category", mode="before")
     @classmethod
@@ -2282,6 +2498,10 @@ class GigaMetricEvaluatorConfig(MetricsEvaluatorConfig):
     max_concurrent_requests: Optional[int] = Field(default=None, ge=1)
     inference_base_url: Optional[str] = Field(default=None, exclude=True)
     inference_instances: int = Field(default=1, ge=1, exclude=True)
+
+    def egress_overrides(self) -> dict[str, str]:
+        url = self.env.get("RLI_API_BASE", os.environ.get("RLI_API_BASE"))
+        return {"rli": url.rstrip("/")} if url is not None else {}
 
     @field_validator("benchmarks", mode="before")
     @classmethod
@@ -2402,7 +2622,7 @@ class GigaMetricEvaluatorConfig(MetricsEvaluatorConfig):
                 resolve=False,
             )
             if isinstance(loaded, dict):
-                base = loaded
+                base = cast(dict[str, Any], loaded)
             else:
                 Logger.error(
                     "GigaMetric benchmark defaults are not a mapping at "
@@ -2415,7 +2635,7 @@ class GigaMetricEvaluatorConfig(MetricsEvaluatorConfig):
         llm_defaults["max_retries"] = 20
         llm_defaults["retry_wait_sec"] = 10
         llm_parameters = llm_defaults.get("parameters") or {}
-        llm_parameters["timeout"] = 21600
+        llm_parameters["timeout"] = DEFAULT_REQUEST_TIMEOUT
         llm_defaults["parameters"] = llm_parameters
         defaults["llm_config"] = llm_defaults
         benchmark_defaults = defaults.get("benchmark_config") or {}
@@ -2528,7 +2748,7 @@ class GigaMetricEvaluatorConfig(MetricsEvaluatorConfig):
         llm_defaults.setdefault("max_retries", 20)
         llm_defaults.setdefault("retry_wait_sec", 10)
         llm_parameters = llm_defaults.get("parameters") or {}
-        llm_parameters.setdefault("timeout", 21600)
+        llm_parameters.setdefault("timeout", DEFAULT_REQUEST_TIMEOUT)
         llm_defaults["parameters"] = llm_parameters
         defaults["llm_config"] = llm_defaults
         benchmark_defaults = defaults.get("benchmark_config") or {}
@@ -2600,7 +2820,7 @@ class GigaMetricJudgedEvaluatorConfig(JudgedEvaluatorConfig, GigaMetricEvaluator
             "api_key": "not-needed",
             "max_retries": 20,
             "retry_wait_sec": 10,
-            "parameters": {"timeout": 21600},
+            "parameters": {"timeout": DEFAULT_REQUEST_TIMEOUT},
         }
 
     def unjudged_benchmarks(self, base_config: dict[str, Any]) -> list[str]:
@@ -2742,13 +2962,7 @@ class SafetyUnifiedEvaluatorConfig(JudgedEvaluatorConfig):
         self.base_url = f"{base_url}/v1"
         if self.parallel is None:
             self.parallel = (
-                inference_instances
-                * SAFETY_UNIFIED_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
-            )
-        if self.judge_parallel is None:
-            self.judge_parallel = (
-                inference_instances
-                * SAFETY_UNIFIED_DEFAULT_JUDGE_PARALLEL_PER_INFERENCE_INSTANCE
+                inference_instances * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
             )
 
     def dataset_file_for(self, judge_model_name: str) -> str | list[str]:
@@ -2782,10 +2996,9 @@ class SafetyUnifiedEvaluatorConfig(JudgedEvaluatorConfig):
         checkpoint_model_name: str,
         checkpoint_path: Path,
     ) -> dict[str, Any]:
-        if self.parallel is None or self.judge_parallel is None:
+        if self.parallel is None:
             raise ValueError(
-                "safety_unified: parallel and judge_parallel "
-                "must be set via apply_defaults()"
+                "safety_unified: parallel must be set via apply_defaults()"
             )
         judge_base_url = self.judge_endpoints[judge_model_name].base_url
         model_overrides = {
@@ -2807,7 +3020,10 @@ class SafetyUnifiedEvaluatorConfig(JudgedEvaluatorConfig):
         chat_template_kwargs = self.judge_chat_template_kwargs.get(judge_model_name)
         if chat_template_kwargs:
             judge_overrides["chat_template_kwargs"] = chat_template_kwargs
-        judge_overrides["parallel"] = self.judge_parallel
+        judge_overrides["parallel"] = self.judge_parallel or (
+            self.judge_endpoints[judge_model_name].instances
+            * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+        )
 
         payload = self.model_dump(
             exclude_none=True,
@@ -2929,7 +3145,7 @@ class AccLenEvaluatorConfig(MetricsEvaluatorConfig):
     worker_urls: list[str] = Field(default_factory=list, exclude=True)
     context_len: int | None = Field(default=None, exclude=True)
 
-    def apply_defaults(
+    def apply_defaults(  # type: ignore[override]  # Runtime context is supplied by _build_tasks.
         self,
         *,
         inference_instances: int,
@@ -3051,7 +3267,38 @@ class AccLenEvaluatorConfig(MetricsEvaluatorConfig):
         return args
 
 
+class RliAttributionConfig(BaseConfigModel):
+    username: str | None = None
+    stream: str | None = None
+    release_type: str | None = None
+
+
 class RliConfig(BaseConfigModel):
+    ttl_ms: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("ttl-ms", "ttl_ms"),
+        serialization_alias="ttl-ms",
+    )
+    max_retries: int = Field(
+        default=10,
+        ge=0,
+        validation_alias=AliasChoices(
+            "max-retries",
+            "max_retries",
+            "infrastructure-retries",
+            "infrastructure_retries",
+        ),
+        serialization_alias="max-retries",
+    )
+    project_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        validation_alias=AliasChoices("project-id", "project_id"),
+        serialization_alias="project-id",
+    )
+    attribution: RliAttributionConfig | None = None
     allow_internet_access: bool = Field(
         default=True,
         validation_alias=AliasChoices("allow-internet-access", "allow_internet_access"),
@@ -3142,6 +3389,10 @@ class RliConfig(BaseConfigModel):
 class HarborRliJudgedEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
+    @property
+    def egress_verify_ssl(self) -> bool:
+        return self.verify_ssl
+
     judge_n_concurrent: int | None = Field(
         default=None,
         ge=1,
@@ -3175,14 +3426,6 @@ class HarborRliJudgedEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
 
 
 class JobBenchEvaluatorConfig(HarborRliJudgedEvaluatorConfig):
-    infrastructure_retries: int = Field(
-        default=3,
-        ge=0,
-        validation_alias=AliasChoices(
-            "infrastructure-retries", "infrastructure_retries"
-        ),
-        serialization_alias="infrastructure-retries",
-    )
     split: Literal["main", "easy"] = "main"
     agent: Literal["terminus-2", "mini-swe-agent", "opencode"] = "mini-swe-agent"
     model_api_base: str | None = Field(
@@ -3287,134 +3530,12 @@ class JobBenchEvaluatorConfig(HarborRliJudgedEvaluatorConfig):
         return self.model_dump(mode="json", by_alias=False, exclude_none=True)
 
 
-class TerminalBenchEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
-    dataset: str = "/home/user/terminal-bench-2"
-    agent: Literal["terminus-2", "mini-swe-agent"] = "terminus-2"
-    model_api_base: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("model-api-base", "model_api_base"),
-        serialization_alias="model-api-base",
-    )
-    max_tokens: int | None = Field(
-        default=32768,
-        ge=1,
-        validation_alias=AliasChoices("max-tokens", "max_tokens"),
-        serialization_alias="max-tokens",
-    )
-    max_total_output_tokens: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices(
-            "max-total-output-tokens",
-            "max_total_output_tokens",
-        ),
-        serialization_alias="max-total-output-tokens",
-    )
-    max_input_tokens: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices("max-input-tokens", "max_input_tokens"),
-        serialization_alias="max-input-tokens",
-    )
-    agent_kwargs: dict[str, Any] = Field(
-        default_factory=dict,
-        validation_alias=AliasChoices("agent-kwargs", "agent_kwargs"),
-        serialization_alias="agent-kwargs",
-    )
-    agent_timeout: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices("agent-timeout", "agent_timeout"),
-        serialization_alias="agent-timeout",
-    )
-    llm_timeout: int = Field(
-        default=DEFAULT_REQUEST_TIMEOUT,
-        ge=1,
-        validation_alias=AliasChoices("llm-timeout", "llm_timeout"),
-        serialization_alias="llm-timeout",
-    )
-    pass_at_k: int = Field(
-        default=1,
-        ge=1,
-        validation_alias=AliasChoices("pass-at-k", "pass_at_k"),
-        serialization_alias="pass-at-k",
-    )
-    n_tasks: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices("n-tasks", "n_tasks"),
-        serialization_alias="n-tasks",
-    )
-    task_name: str | list[str] | None = Field(
-        default=None,
-        validation_alias=AliasChoices(
-            "task-name",
-            "task_name",
-            "include-task-name",
-            "include_task_name",
-        ),
-        serialization_alias="task-name",
-    )
-    exclude_task_name: str | list[str] | None = Field(
-        default=None,
-        validation_alias=AliasChoices(
-            "exclude-task-name",
-            "exclude_task_name",
-        ),
-        serialization_alias="exclude-task-name",
-    )
-    env_prefix: str = Field(
-        default="terminal-bench",
-        validation_alias=AliasChoices("env-prefix", "env_prefix"),
-        serialization_alias="env-prefix",
-    )
-    env_version: str = Field(
-        default="1.0.1",
-        validation_alias=AliasChoices("env-version", "env_version"),
-        serialization_alias="env-version",
-    )
-    ttl_ms: int = Field(
-        default=64_800_000,
-        ge=1,
-        validation_alias=AliasChoices("ttl-ms", "ttl_ms"),
-        serialization_alias="ttl-ms",
-    )
-    create_session_jitter_max_sec: float = Field(
-        default=180.0,
-        ge=0,
-        validation_alias=AliasChoices(
-            "create-session-jitter-max-sec",
-            "create_session_jitter_max_sec",
-        ),
-        serialization_alias="create-session-jitter-max-sec",
-    )
-    venv_python: str = Field(
-        default="/home/user/terminal_bench_env/bin/python",
-        exclude=True,
-    )
-
-    def apply_defaults(
-        self,
-        *,
-        inference_instances: int,
-        base_url: str,
-        **_: Any,
-    ) -> None:
-        if self.model_api_base is None:
-            self.model_api_base = f"{base_url}/v1"
-        if self.n_concurrent is None:
-            self.n_concurrent = (
-                inference_instances
-                * TERMINAL_BENCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
-            )
-
-
 class SkillsBenchEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
     agent: Literal["mini-swe-agent", "openhands-sdk", "openhands-cli", "terminus-2"] = (
         "openhands-cli"
     )
     conditions: list[Literal["no-skill", "with-skill"]] = Field(
-        default_factory=lambda: ["no-skill", "with-skill"],
+        default=["no-skill", "with-skill"],
         min_length=1,
     )
     text_only: bool = Field(
@@ -3551,8 +3672,47 @@ class SkillsBenchEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
             )
 
 
+class HarborBackendConcurrency(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rli: int = Field(gt=0, strict=True)
+    yt: int = Field(gt=0, strict=True)
+
+
 class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
-    runs: list[HarborRliEvaluatorConfig] | None = Field(default=None, min_length=1)
+    YT_PROFILES: ClassVar[dict[str, str]] = {
+        "swe-bench-verified": "verified.yaml",
+        "swe-bench-multilingual": "multilingual.yaml",
+        "terminal-bench-2.0": "terminal-bench-2.0.yaml",
+        "terminal-bench-2.1": "terminal-bench-2.1.yaml",
+    }
+    YT_PACKAGE: ClassVar[str] = "harbor_rli"
+
+    backend: Literal["rli", "yt", "auto"] = "yt"
+    backend_concurrency: HarborBackendConcurrency | None = Field(
+        default=None,
+        validation_alias=AliasChoices("backend-concurrency", "backend_concurrency"),
+        serialization_alias="backend-concurrency",
+    )
+    yt_config: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("yt-config", "yt_config"),
+        serialization_alias="yt-config",
+    )
+    yt_token_file: str | None = Field(
+        default=None,
+        min_length=1,
+        validation_alias=AliasChoices("yt-token-file", "yt_token_file"),
+        serialization_alias="yt-token-file",
+    )
+    env_api_base: str | None = Field(
+        default=None,
+        min_length=1,
+        validation_alias=AliasChoices(
+            "env-api-base", "env_api_base", "api-base", "api_base"
+        ),
+        serialization_alias="env-api-base",
+    )
 
     job_name: str | None = Field(
         default=None,
@@ -3560,15 +3720,19 @@ class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
         validation_alias=AliasChoices("job-name", "job_name"),
         serialization_alias="job-name",
     )
-    benchmark: str | None = Field(
-        default=None, pattern=r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*$"
-    )
+    benchmark: str = Field(pattern=r"^[a-z0-9]+(?:[-_.][a-z0-9]+)*$")
     benchmark_kwargs: dict[str, Any] = Field(
         default_factory=dict,
         validation_alias=AliasChoices("benchmark-kwargs", "benchmark_kwargs"),
         serialization_alias="benchmark-kwargs",
     )
     agent: str = Field(default="mini-swe-agent", min_length=1)
+    use_pip_proxy: bool = Field(
+        default=False,
+        strict=True,
+        validation_alias=AliasChoices("use-pip-proxy", "use_pip_proxy"),
+        serialization_alias="use-pip-proxy",
+    )
     model_api_base: str | None = Field(
         default=None,
         validation_alias=AliasChoices("model-api-base", "model_api_base"),
@@ -3579,6 +3743,13 @@ class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
         ge=1,
         validation_alias=AliasChoices("max-tokens", "max_tokens"),
         serialization_alias="max-tokens",
+    )
+    max_steps: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        validation_alias=AliasChoices("max-steps", "max_steps"),
+        serialization_alias="max-steps",
     )
     max_total_output_tokens: int | None = Field(
         default=None,
@@ -3626,7 +3797,7 @@ class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
     )
     task_name: str | list[str] | None = Field(
         default=None,
-        validation_alias=AliasChoices("task-name", "task_name"),
+        validation_alias="task-name",
         serialization_alias="task-name",
     )
     exclude_task_name: str | list[str] | None = Field(
@@ -3648,6 +3819,65 @@ class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
         exclude=True,
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _promote_pip_proxy(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        kwargs_key = (
+            "benchmark-kwargs" if "benchmark-kwargs" in value else "benchmark_kwargs"
+        )
+        kwargs = value.get(kwargs_key)
+        aliases = ("use-pip-proxy", "use_pip_proxy")
+        top_keys = [key for key in aliases if key in value]
+        nested_keys = [
+            key for key in aliases if isinstance(kwargs, dict) and key in kwargs
+        ]
+        if len(top_keys) + len(nested_keys) > 1:
+            raise ValueError("harbor_rli: use-pip-proxy is specified more than once")
+        if nested_keys:
+            kwargs = dict(cast(dict[str, Any], kwargs))
+            return {
+                **value,
+                "use-pip-proxy": kwargs.pop(nested_keys[0]),
+                kwargs_key: kwargs,
+            }
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _promote_benchmark_kwargs(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        kwargs_key = (
+            "benchmark-kwargs" if "benchmark-kwargs" in value else "benchmark_kwargs"
+        )
+        kwargs = value.get(kwargs_key, {})
+        if not isinstance(kwargs, dict):
+            return value
+        value = dict(value)
+        kwargs = dict(kwargs)
+        for field, aliases in (
+            (
+                "max-retries",
+                (
+                    "max-retries",
+                    "max_retries",
+                    "infrastructure-retries",
+                    "infrastructure_retries",
+                ),
+            ),
+            ("env-api-base", ("env-api-base", "env_api_base", "api-base", "api_base")),
+        ):
+            keys = [key for key in aliases if key in kwargs]
+            if len(keys) + sum(key in value for key in aliases) > 1:
+                raise ValueError(f"harbor_rli: {field} is specified more than once")
+            if keys:
+                value[field] = kwargs.pop(keys[0])
+        if kwargs_key in value:
+            value[kwargs_key] = kwargs
+        return value
+
     @model_validator(mode="after")
     def _apply_network_defaults(self) -> HarborRliEvaluatorConfig:
         if (
@@ -3664,30 +3894,83 @@ class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
         return self
 
     @model_validator(mode="after")
-    def _validate_runs(self) -> HarborRliEvaluatorConfig:
-        if self.runs is None:
-            if self.benchmark is None:
-                raise ValueError("harbor_rli: benchmark is required for a single run")
-            reserved = {name.replace("_", "-") for name in type(self).model_fields}
-            duplicates = reserved.intersection(
-                key.replace("_", "-") for key in self.benchmark_kwargs
+    def _validate_backend(self) -> HarborRliEvaluatorConfig:
+        if self.yt_token_file and self.backend == "rli":
+            raise ValueError("harbor_rli: yt-token-file requires backend=yt/auto")
+        if self.backend in {"yt", "auto"} and self.benchmark not in self.YT_PROFILES:
+            raise ValueError(
+                f"harbor_rli: YT backend is not configured for {self.benchmark}"
             )
-            if duplicates:
+        if self.backend == "auto":
+            if self.backend_concurrency is None:
                 raise ValueError(
-                    "harbor_rli: benchmark-kwargs duplicates common fields: "
-                    + ", ".join(sorted(duplicates))
+                    "harbor_rli: backend=auto requires backend-concurrency"
                 )
-            return self
-        if self.model_fields_set != {"runs"}:
-            raise ValueError("harbor_rli: runs cannot be combined with run parameters")
-        benchmarks = set()
-        for run in self.runs:
-            if run.runs is not None:
-                raise ValueError("harbor_rli: nested runs are not supported")
-            if run.benchmark in benchmarks:
-                raise ValueError("harbor_rli: each run must have a different benchmark")
-            benchmarks.add(run.benchmark)
+            if "n_concurrent" in self.model_fields_set:
+                raise ValueError(
+                    "harbor_rli: use backend-concurrency instead of n-concurrent with backend=auto"
+                )
+        elif self.backend_concurrency is not None:
+            raise ValueError("harbor_rli: backend-concurrency requires backend=auto")
+        if self.backend in {"yt", "auto"}:
+            python_path = Path(self.venv_python)
+            runtime_root = Path(f"/home/user/{self.YT_PACKAGE}_env")
+            if python_path.is_absolute() and python_path.parent.name == "bin":
+                runtime_root = python_path.parent.parent
+            self.yt_config = self.yt_config or str(
+                runtime_root
+                / self.YT_PACKAGE
+                / "configs/yt/pretrain-ai-agent"
+                / self.YT_PROFILES[self.benchmark]
+            )
         return self
+
+    @model_validator(mode="after")
+    def _validate_web_fetch(self) -> HarborRliEvaluatorConfig:
+        enabled = self.agent_kwargs.get("enable_web_fetch", False)
+        if type(enabled) is not bool:
+            raise ValueError("enable_web_fetch must be a boolean")
+        if (
+            "web_policy_path" in self.agent_kwargs
+            and "enable_web_fetch" not in self.agent_kwargs
+        ):
+            raise ValueError("web_policy_path requires an explicit enable_web_fetch")
+        if enabled:
+            policy = self.agent_kwargs.get("web_policy_path")
+            if not isinstance(policy, str) or not policy.strip():
+                raise ValueError("enable_web_fetch requires web_policy_path")
+            if self.allow_internet_access or self.use_pip_proxy:
+                raise ValueError(
+                    "web_fetch requires direct internet and pip proxy disabled"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_benchmark_kwargs(self) -> HarborRliEvaluatorConfig:
+        if "runs" in (self.model_extra or {}):
+            raise ValueError("runs is not supported; configure separate evaluators")
+        reserved = {name.replace("_", "-") for name in type(self).model_fields}
+        duplicates = reserved.intersection(
+            key.replace("_", "-") for key in self.benchmark_kwargs
+        )
+        if duplicates:
+            raise ValueError(
+                "harbor_rli: benchmark-kwargs duplicates common fields: "
+                + ", ".join(sorted(duplicates))
+            )
+        return self
+
+    def cache_config(self) -> dict[str, Any]:
+        return self.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+            exclude={
+                "job_name",
+                "model_api_base",
+                "yt_token_file",
+            },
+        )
 
     def apply_defaults(
         self,
@@ -3696,186 +3979,95 @@ class HarborRliEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
         base_url: str,
         **_: Any,
     ) -> None:
-        if self.runs is not None:
-            for run in self.runs:
-                run.apply_defaults(
-                    inference_instances=inference_instances, base_url=base_url
-                )
-            return
         if self.model_api_base is None:
             self.model_api_base = f"{base_url}/v1"
-        if self.n_concurrent is None:
+        if self.backend_concurrency is not None:
+            self.n_concurrent = (
+                self.backend_concurrency.rli + self.backend_concurrency.yt
+            )
+        elif self.n_concurrent is None:
             self.n_concurrent = (
                 inference_instances * HARBOR_RLI_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
             )
 
+    def egress_overrides(self) -> dict[str, str]:
+        if self.env_api_base is not None:
+            return {"rli": self.env_api_base.rstrip("/")}
+        return {}
+
+    def to_shooter_config(self) -> dict[str, Any]:
+        payload = self.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=True,
+            exclude={"benchmark", "yt_token_file"},
+        )
+        payload.update(payload.pop("benchmark-kwargs"))
+        if self.backend in {"rli", "auto"}:
+            payload["env-api-base"] = self.egress_root_urls["rli"]
+        if payload.get("backend") == "rli":
+            payload.pop("backend")
+        return payload
+
+
+class TerminalBenchEvaluatorConfig(HarborRliEvaluatorConfig):
+    benchmark: Literal["terminal-bench-2.0"] = "terminal-bench-2.0"
+
+
+class TerminalBench21EvaluatorConfig(HarborRliEvaluatorConfig):
+    benchmark: Literal["terminal-bench-2.1"] = "terminal-bench-2.1"
+
+
+class SweBenchEvaluatorConfig(HarborRliEvaluatorConfig):
+    benchmark: Literal["swe-bench-verified"] = "swe-bench-verified"
+
+
+class SweBenchMultilingualEvaluatorConfig(HarborRliEvaluatorConfig):
+    benchmark: Literal["swe-bench-multilingual"] = "swe-bench-multilingual"
+
+
+class HarnessBenchLiteEvaluatorConfig(HarborRliEvaluatorConfig):
+    backend: Literal["rli", "yt", "auto"] = "rli"
+    benchmark: Literal["harness-bench-lite"] = "harness-bench-lite"
+
+
+class HarnessBenchMediumEvaluatorConfig(HarborRliEvaluatorConfig):
+    backend: Literal["rli", "yt", "auto"] = "rli"
+    benchmark: Literal["harness-bench-medium"] = "harness-bench-medium"
+
+
+class CoworkBenchEvaluatorConfig(HarborRliEvaluatorConfig):
+    backend: Literal["rli", "yt", "auto"] = "rli"
+    benchmark: Literal["cowork-bench"] = "cowork-bench"
+
 
 class PierRliEvaluatorConfig(HarborRliEvaluatorConfig):
+    YT_PROFILES: ClassVar[dict[str, str]] = {"deepswe": "deepswe.yaml"}
+    YT_PACKAGE: ClassVar[str] = "pier_rli"
+
+    backend: Literal["rli", "yt"] = "yt"
+    backend_concurrency: None = Field(
+        default=None,
+        validation_alias=AliasChoices("backend-concurrency", "backend_concurrency"),
+        exclude=True,
+    )
+    benchmark: Literal["deepswe"] = "deepswe"
+    verifier_allow_internet_access: bool | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "verifier-allow-internet-access", "verifier_allow_internet_access"
+        ),
+        serialization_alias="verifier-allow-internet-access",
+    )
     allow_internet_access: bool = Field(
         default=False,
         validation_alias=AliasChoices("allow-internet-access", "allow_internet_access"),
         serialization_alias="allow-internet-access",
     )
-    runs: list[PierRliEvaluatorConfig] | None = Field(default=None, min_length=1)
     venv_python: str = Field(
         default="/home/user/pier_rli_env/bin/python",
         exclude=True,
     )
-
-
-class SweBenchEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
-    allow_internet_access: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("allow-internet-access", "allow_internet_access"),
-        serialization_alias="allow-internet-access",
-    )
-    dataset: str = "/home/user/swe-bench-verified/datasets/swebench-verified"
-    agent: Literal[
-        "mini-swe-agent",
-        "agentless",
-        "openhands",
-    ] = "mini-swe-agent"
-    model_api_base: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("model-api-base", "model_api_base"),
-        serialization_alias="model-api-base",
-    )
-    max_tokens: int | None = Field(
-        default=32768,
-        ge=1,
-        validation_alias=AliasChoices("max-tokens", "max_tokens"),
-        serialization_alias="max-tokens",
-    )
-    max_total_output_tokens: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices(
-            "max-total-output-tokens",
-            "max_total_output_tokens",
-        ),
-        serialization_alias="max-total-output-tokens",
-    )
-    max_input_tokens: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices("max-input-tokens", "max_input_tokens"),
-        serialization_alias="max-input-tokens",
-    )
-    agent_kwargs: dict[str, Any] = Field(
-        default_factory=dict,
-        validation_alias=AliasChoices("agent-kwargs", "agent_kwargs"),
-        serialization_alias="agent-kwargs",
-    )
-    agent_timeout: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices("agent-timeout", "agent_timeout"),
-        serialization_alias="agent-timeout",
-    )
-    llm_timeout: int = Field(
-        default=DEFAULT_REQUEST_TIMEOUT,
-        ge=1,
-        validation_alias=AliasChoices("llm-timeout", "llm_timeout"),
-        serialization_alias="llm-timeout",
-    )
-    pass_at_k: int = Field(
-        default=1,
-        ge=1,
-        validation_alias=AliasChoices("pass-at-k", "pass_at_k"),
-        serialization_alias="pass-at-k",
-    )
-    n_tasks: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias=AliasChoices("n-tasks", "n_tasks"),
-        serialization_alias="n-tasks",
-    )
-    task_name: str | list[str] | None = Field(
-        default=None,
-        validation_alias=AliasChoices(
-            "task-name",
-            "task_name",
-            "include-task-name",
-            "include_task_name",
-        ),
-        serialization_alias="task-name",
-    )
-    exclude_task_name: str | list[str] | None = Field(
-        default=None,
-        validation_alias=AliasChoices(
-            "exclude-task-name",
-            "exclude_task_name",
-        ),
-        serialization_alias="exclude-task-name",
-    )
-    env_prefix: str = Field(
-        default="swe-bench",
-        validation_alias=AliasChoices("env-prefix", "env_prefix"),
-        serialization_alias="env-prefix",
-    )
-    env_version: str = Field(
-        default="1.0.2",
-        validation_alias=AliasChoices("env-version", "env_version"),
-        serialization_alias="env-version",
-    )
-    ttl_ms: int = Field(
-        default=64_800_000,
-        ge=1,
-        validation_alias=AliasChoices("ttl-ms", "ttl_ms"),
-        serialization_alias="ttl-ms",
-    )
-    create_session_jitter_max_sec: float = Field(
-        default=180.0,
-        ge=0,
-        validation_alias=AliasChoices(
-            "create-session-jitter-max-sec",
-            "create_session_jitter_max_sec",
-        ),
-        serialization_alias="create-session-jitter-max-sec",
-    )
-    command_timeout: int = Field(
-        default=180,
-        ge=1,
-        validation_alias=AliasChoices("command-timeout", "command_timeout"),
-        serialization_alias="command-timeout",
-    )
-    venv_python: str = Field(
-        default="/home/user/terminal_bench_env/bin/python",
-        exclude=True,
-    )
-    force_recalc: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("force-recalc", "force_recalc"),
-        serialization_alias="force-recalc",
-        exclude=True,
-    )
-    post_reverify: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("post-reverify", "post_reverify"),
-        serialization_alias="post-reverify",
-    )
-    post_reverify_grader: str = Field(
-        default="rli",
-        validation_alias=AliasChoices(
-            "post-reverify-grader",
-            "post_reverify_grader",
-        ),
-        serialization_alias="post-reverify-grader",
-    )
-
-    def apply_defaults(
-        self,
-        *,
-        inference_instances: int,
-        base_url: str,
-        **_: Any,
-    ) -> None:
-        if self.model_api_base is None:
-            self.model_api_base = f"{base_url}/v1"
-        if self.n_concurrent is None:
-            self.n_concurrent = (
-                inference_instances * SWE_BENCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
-            )
 
 
 class Nl2RepoEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
@@ -3957,12 +4149,6 @@ class Nl2RepoEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
         validation_alias=AliasChoices("pass-at-k", "pass_at_k"),
         serialization_alias="pass-at-k",
     )
-    max_retries: int = Field(
-        default=1,
-        ge=0,
-        validation_alias=AliasChoices("max-retries", "max_retries"),
-        serialization_alias="max-retries",
-    )
     n_tasks: int | None = Field(
         default=None,
         ge=1,
@@ -3971,12 +4157,7 @@ class Nl2RepoEvaluatorConfig(MetricsEvaluatorConfig, RliConfig):
     )
     task_name: str | list[str] | None = Field(
         default=None,
-        validation_alias=AliasChoices(
-            "task-name",
-            "task_name",
-            "include-task-name",
-            "include_task_name",
-        ),
+        validation_alias="task-name",
         serialization_alias="task-name",
     )
     exclude_task_name: str | list[str] | None = Field(
@@ -4104,6 +4285,136 @@ class AppWorldEvaluatorConfig(MetricsEvaluatorConfig):
                 }
             }
         )
+
+
+class HarborRliJudgedModelConfig(BaseConfigModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    name: str | None = None
+    api_base: str | None = None
+    api_key: str = "not-needed"
+    timeout: float = Field(default=DEFAULT_REQUEST_TIMEOUT, gt=0)
+    max_retries: int = Field(default=3, ge=0)
+    max_tokens: int = Field(default=32768, ge=1)
+    temperature: float | None = Field(default=0.0, ge=0, le=2)
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_body(self) -> HarborRliJudgedModelConfig:
+        if {"model", "messages", "stream", "max_tokens", "temperature"}.intersection(
+            self.extra_body
+        ):
+            raise ValueError("extra_body must not override explicit request fields")
+        return self
+
+
+class HealthAdminBenchEvaluatorConfig(HarborRliJudgedEvaluatorConfig):
+    benchmark_kwargs: dict[str, Any] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("benchmark-kwargs", "benchmark_kwargs"),
+        serialization_alias="benchmark-kwargs",
+    )
+    judge_model_name: str = Field(
+        default="Qwen3.5-397B-A17B-FP8",
+        min_length=1,
+        exclude=True,
+        validation_alias=AliasChoices("judge-model-name", "judge_model_name"),
+        serialization_alias="judge-model-name",
+    )
+    model: HarborRliJudgedModelConfig = Field(
+        default_factory=HarborRliJudgedModelConfig
+    )
+    judge: HarborRliJudgedModelConfig = Field(
+        default_factory=HarborRliJudgedModelConfig
+    )
+    tasks: list[str] | None = Field(default=None, min_length=1)
+    runs: int = Field(default=1, ge=1)
+    seed: int = Field(default=42, ge=0)
+    timeout_rli: int = Field(
+        default=60,
+        ge=1,
+        validation_alias=AliasChoices("timeout-rli", "timeout_rli"),
+        serialization_alias="timeout-rli",
+    )
+    request_retries: int = Field(
+        default=2,
+        ge=0,
+        validation_alias=AliasChoices("request-retries", "request_retries"),
+        serialization_alias="request-retries",
+    )
+    transfer_retries: int = Field(
+        default=2,
+        ge=0,
+        validation_alias=AliasChoices("transfer-retries", "transfer_retries"),
+        serialization_alias="transfer-retries",
+    )
+    enable_probe_warmup: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("enable-probe-warmup", "enable_probe_warmup"),
+        serialization_alias="enable-probe-warmup",
+    )
+    command_timeout: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices("command-timeout", "command_timeout"),
+        serialization_alias="command-timeout",
+    )
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> HealthAdminBenchEvaluatorConfig:
+        reserved = set(type(self).model_fields) | {
+            "parallel",
+            "judge_parallel",
+            "env_api_base",
+            "env_name",
+            "env_version",
+            "image_digest",
+        }
+        if reserved.intersection(self.benchmark_kwargs):
+            raise ValueError("benchmark_kwargs duplicates common fields")
+        observation = self.benchmark_kwargs.get("observation_mode", "axtree_only")
+        action = self.benchmark_kwargs.get("action_space", "dom")
+        if observation == "axtree_only" and action == "coordinate":
+            raise ValueError("healthadminbench: axtree_only requires action_space=dom")
+        if observation == "screenshot_only" and action == "dom":
+            raise ValueError(
+                "healthadminbench: screenshot_only requires action_space=coordinate"
+            )
+        return self
+
+    def apply_defaults(
+        self, *, inference_instances: int, base_url: str, **_: Any
+    ) -> None:
+        self.model.api_base = f"{base_url}/v1"
+        if self.n_concurrent is None:
+            self.n_concurrent = (
+                inference_instances * HARBOR_RLI_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+            )
+
+        judge = self.judge_endpoints[self.judge_model_name]
+        self.judge.api_base = f"{judge.base_url}/v1"
+        if self.judge_n_concurrent is None:
+            self.judge_n_concurrent = (
+                judge.instances * HARBOR_RLI_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+            )
+
+    def to_shooter_config(
+        self, *, checkpoint: Path, image: dict[str, Any]
+    ) -> dict[str, Any]:
+        payload = self.model_dump(
+            mode="json",
+            by_alias=False,
+            exclude_none=True,
+            exclude={"benchmark_kwargs"},
+        )
+        payload["parallel"] = payload.pop("n_concurrent", 1)
+        payload["judge_parallel"] = payload.pop("judge_n_concurrent", 1)
+        payload.update(self.benchmark_kwargs)
+        payload["model"]["name"] = self.model.name or checkpoint.name
+        payload["model"]["checkpoint"] = str(checkpoint)
+        payload["judge"]["name"] = self.judge.name or self.judge_model_name
+        payload.update(image)
+        return payload
 
 
 class ClawEvalModelConfig(BaseConfigModel):
@@ -4457,6 +4768,177 @@ class CheckpointStatsEvaluatorConfig(MetricsEvaluatorConfig):
         return self
 
 
+class WideSearchModelConfig(BaseConfigModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    temperature: float = Field(default=0.6, ge=0.0, le=2.0)
+    num_retries: int = Field(default=20, ge=1, strict=True)
+    top_k: None = Field(default=None, exclude=True)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0, strict=True)
+    max_tokens: int = Field(default=32768, ge=1)
+    timeout: int = Field(default=DEFAULT_REQUEST_TIMEOUT, gt=0)
+
+
+class WideSearchJudgeConfig(BaseConfigModel):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    model_name: str = Field(min_length=1)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0, strict=True)
+    num_retries: int = Field(default=20, ge=1, strict=True)
+    top_k: None = Field(default=None, exclude=True)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0, strict=True)
+    max_tokens: int = Field(default=10240, ge=1)
+    timeout: int = Field(default=DEFAULT_REQUEST_TIMEOUT, gt=0)
+
+    @field_validator("model_name")
+    @classmethod
+    def _validate_model_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("widesearch: judge model name can't be blank")
+        return value
+
+
+class WideSearchEvaluatorConfig(MetricsEvaluatorConfig):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    model: WideSearchModelConfig = Field(default_factory=WideSearchModelConfig)
+    judge: WideSearchJudgeConfig
+    dataset_dir: ClassVar[str] = "/home/user/widesearch/dataset"
+    trial_num: int = Field(default=4, ge=1)
+    languages: list[Literal["en", "zh"]] | None = Field(default=None, min_length=1)
+    instance_ids: str | None = Field(default=None, min_length=1)
+    limit: int | None = Field(default=None, ge=1)
+    thread_num: int | None = Field(default=None, ge=1)
+    judge_thread_num: int | None = Field(default=None, ge=1)
+    tool_protocol: Literal["native", "text"] = "native"
+    force_search: bool = False
+    search_backend: Literal["gateway"] = "gateway"
+    gw_base: str | None = Field(default=None, min_length=1)
+    gw_api_key: str = "env:WIDESEARCH_GW_KEY"
+    gw_verify_ssl: bool = True
+    ca_bundle: str | None = Field(default=None, min_length=1, exclude=True)
+    web_fetch_proxy_file: str | None = Field(default=None, min_length=1)
+    gw_fetchers: str | None = Field(default=None, min_length=1)
+    web_failure_policy: Literal["record", "strict"] = "record"
+    gw_search_providers: str | None = Field(default=None, min_length=1)
+    gw_search_routes: str | None = Field(default=None, min_length=1)
+    resume: bool = True
+    base_url: str | None = Field(default=None, exclude=True)
+    judge_api_base: str | None = Field(default=None, exclude=True)
+
+    @property
+    def egress_verify_ssl(self) -> bool | str:
+        if not self.gw_verify_ssl:
+            return False
+        return (
+            self.ca_bundle
+            or os.environ.get("REQUESTS_CA_BUNDLE")
+            or os.environ.get("CURL_CA_BUNDLE")
+            or True
+        )
+
+    def egress_overrides(self) -> dict[str, str]:
+        if self.gw_base is not None:
+            return {"gateway": self.gw_base.rstrip("/")}
+        return {}
+
+    @field_validator("ca_bundle", "web_fetch_proxy_file")
+    @classmethod
+    def _validate_absolute_path(cls, value: str | None) -> str | None:
+        if value is not None and not Path(value).is_absolute():
+            raise ValueError(
+                "widesearch: ca_bundle and web_fetch_proxy_file must be absolute paths"
+            )
+        return value
+
+    @property
+    def secondary_model_names(self) -> list[str]:
+        return [self.judge.model_name]
+
+    def apply_defaults(
+        self, *, inference_instances: int, base_url: str, **_: Any
+    ) -> None:
+        judge = self.judge_endpoints[self.judge.model_name]
+        self.judge_api_base = f"{judge.base_url}/v1"
+        if self.judge_thread_num is None:
+            self.judge_thread_num = (
+                judge.instances * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+            )
+        self.base_url = f"{base_url}/v1"
+        if self.thread_num is None:
+            self.thread_num = (
+                inference_instances * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+            )
+
+    def apply_scoring_defaults(
+        self, *, inference_instances: int, base_url: str
+    ) -> None:
+        self.judge_api_base = f"{base_url}/v1"
+
+    def result_identity(self) -> dict[str, Any]:
+        identity = self.model_dump(
+            exclude={
+                "model": {"timeout", "num_retries", "name", "api_base", "api_key"},
+                "judge": {"timeout", "num_retries", "api_base", "api_key"},
+                **dict.fromkeys(
+                    (
+                        "dataset_dir",
+                        "base_url",
+                        "judge_api_base",
+                        "thread_num",
+                        "judge_thread_num",
+                        "resume",
+                        "gw_base",
+                        "gw_api_key",
+                        "web_fetch_proxy_file",
+                        "gw_timeout",
+                        "gw_num_retries",
+                        "gw_rps",
+                        "gw_verify_ssl",
+                        "live_search_timeout",
+                        "fetch_timeout",
+                        "relay_timeout",
+                        "relay_num_retries",
+                        "checkpoint_path",
+                        "out_dir",
+                    ),
+                    True,
+                ),
+            },
+            exclude_none=True,
+        )
+        identity["web_fetch_proxy_enabled"] = bool(
+            self.web_fetch_proxy_file
+            or os.environ.get("WEB_FETCH_PROXY")
+            or os.environ.get("WEB_FETCH_PROXY_FILE")
+        )
+        return identity
+
+    def build_overrides(
+        self, *, out_dir: Path, checkpoint_path: Path, checkpoint_model_name: str
+    ) -> dict[str, Any]:
+        payload = self.model_dump(
+            exclude={
+                "dataset_dir",
+                "base_url",
+                "judge_api_base",
+                "web_fetch_proxy_file",
+            },
+            exclude_none=True,
+        )
+        payload["dataset_dir"] = self.dataset_dir
+        payload["out_dir"] = str(out_dir)
+        payload["checkpoint_path"] = str(checkpoint_path)
+        payload["model"]["name"] = checkpoint_model_name
+        payload["model"]["api_base"] = self.require_base_url()
+        if self.egress_root_urls:
+            payload["gw_base"] = self.egress_root_urls["gateway"]
+        if self.judge_api_base is not None:
+            payload["judge"]["api_base"] = self.judge_api_base
+        return payload
+
+
 class EvaluatorsConfig(BaseConfigModel):
     lm_eval: LmEvalEvaluatorConfig | None = None
     lmms_eval: LmmsEvalEvaluatorConfig | None = None
@@ -4468,6 +4950,8 @@ class EvaluatorsConfig(BaseConfigModel):
     bfcl: BfclEvaluatorConfig | None = None
     dredd: DreddEvaluatorConfig | None = None
     jobbench: JobBenchEvaluatorConfig | None = None
+    widesearch: WideSearchEvaluatorConfig | None = None
+    healthadminbench: HealthAdminBenchEvaluatorConfig | None = None
     tau2: Tau2EvaluatorConfig | None = None
     tau3: Tau3EvaluatorConfig | None = None
     forge: ForgeEvaluatorConfig | None = None
@@ -4476,7 +4960,11 @@ class EvaluatorsConfig(BaseConfigModel):
     gigametric_judged: GigaMetricJudgedEvaluatorConfig | None = None
     safety_unified: SafetyUnifiedEvaluatorConfig | None = None
     terminal_bench: TerminalBenchEvaluatorConfig | None = None
-    harbor_rli: HarborRliEvaluatorConfig | None = None
+    terminal_bench_2_1: TerminalBench21EvaluatorConfig | None = None
+    swe_bench_multilingual: SweBenchMultilingualEvaluatorConfig | None = None
+    harness_bench_lite: HarnessBenchLiteEvaluatorConfig | None = None
+    harness_bench_medium: HarnessBenchMediumEvaluatorConfig | None = None
+    cowork_bench: CoworkBenchEvaluatorConfig | None = None
     pier_rli: PierRliEvaluatorConfig | None = None
     acc_len: AccLenEvaluatorConfig | None = None
     skillsbench: SkillsBenchEvaluatorConfig | None = None
@@ -4487,6 +4975,21 @@ class EvaluatorsConfig(BaseConfigModel):
     aa_lcr: AaLcrEvaluatorConfig | None = None
     token_nll: TokenNllEvaluatorConfig | None = None
     checkpoint_stats: CheckpointStatsEvaluatorConfig | None = None
+
+    @field_validator("healthadminbench", mode="before")
+    @classmethod
+    def _normalize_empty_healthadminbench(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+    @model_validator(mode="after")
+    def _reject_grouped_harbor(self) -> EvaluatorsConfig:
+        if "harbor_rli" in (self.model_extra or {}):
+            raise ValueError(
+                "Configure terminal_bench, terminal_bench_2_1, swe_bench, "
+                "swe_bench_multilingual, harness_bench_lite, harness_bench_medium "
+                "and cowork_bench as separate evaluators instead of harbor_rli"
+            )
+        return self
 
     @model_validator(mode="after")
     def _reject_grouped_harbor_judged(self) -> EvaluatorsConfig:
@@ -4505,7 +5008,7 @@ class EvaluatorsConfig(BaseConfigModel):
             )
         return self
 
-    def __iter__(self) -> Iterator[tuple[str, MetricsEvaluatorConfig]]:
+    def __iter__(self) -> Generator[tuple[str, MetricsEvaluatorConfig], None, None]:
         for evaluator_name in type(self).model_fields:
             evaluator_cfg = getattr(self, evaluator_name)
             if evaluator_cfg is not None:
@@ -4591,10 +5094,9 @@ class AutometricsConfig(BaseConfigModel):
 
     @property
     def has_harness_bench(self) -> bool:
-        harbor_rli = self.evaluators.harbor_rli
-        return harbor_rli is not None and any(
-            run.benchmark in ("harness-bench-lite", "harness-bench-medium")
-            for run in (harbor_rli.runs or [harbor_rli])
+        return (
+            self.evaluators.harness_bench_lite is not None
+            or self.evaluators.harness_bench_medium is not None
         )
 
     @property
@@ -4616,7 +5118,7 @@ class AutometricsConfig(BaseConfigModel):
 
     @model_validator(mode="after")
     def _sync_tokenizer_path(self) -> "AutometricsConfig":
-        if self.uses_external_api:
+        if isinstance(self.inference, ExternalApiInferenceConfig):
             return self
 
         obm_proxy_tokenizer_path = self.obm_proxy.tokenizer_path
@@ -4681,7 +5183,7 @@ class AutometricsConfig(BaseConfigModel):
 
         if self.has_harness_bench and self.resolved_chat_handlers_mode == "pretrain":
             raise ValueError(
-                "autometrics.evaluators.harbor_rli is an agentic, tool-calling "
+                "HarnessBench is an agentic, tool-calling "
                 "benchmark and requires chat formatting. "
                 "Provide inference-based opensource formatting "
                 "(reasoning_parser/tool_call_parser/chat_template) "
@@ -4747,7 +5249,7 @@ class AutometricsConfig(BaseConfigModel):
         # Reads the acceptance counters off the SGLang workers directly.
         if self.evaluators.acc_len:
             unsupported.append("autometrics.evaluators.acc_len")
-        for evaluator_name in self.evaluators.model_extra:
+        for evaluator_name in self.evaluators.model_extra or {}:
             unsupported.append(f"autometrics.evaluators.{evaluator_name}")
         return unsupported
 

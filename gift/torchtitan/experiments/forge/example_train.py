@@ -20,13 +20,18 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.components.validate import Validator
 from torchtitan.config.cli import get_argv, load_trainer_config
 from torchtitan.distributed import utils as dist_utils
-from torchtitan.distributed.context_parallel import prepare_context_parallel_input
 from torchtitan.tools.utils import device_capacity_report
 from torchtitan.tools import utils
 from torchtitan.tools.logging import init_logger, logger
 from torchtitan.trainer import Trainer as TitanTrainer
 
 from .engine import ForgeEngine
+
+from torchtitan.components.batch import (
+    prepare_decoder_batch,
+    prepare_pipeline_inputs,
+    split_pipeline_batch,
+)
 
 
 class Trainer(ForgeEngine):
@@ -164,35 +169,17 @@ class Trainer(ForgeEngine):
 
     def post_dataloading_process(
         self, input_dict: dict[str, torch.Tensor], labels: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, Any]]:
-        inputs = input_dict["input"]
-        extra_inputs = {k: v for k, v in input_dict.items() if k != "input"}
-        # For arguments, like attention_masks, we have to put them in a separate
-        # dict as extra_inputs are not forwarded to other stages in PP, but
-        # extra_kwargs are.
-        extra_kwargs: dict[str, Any] = {}
-
-        positions = extra_inputs.pop("positions", None)
-
-        try:
-            # pyrefly: ignore [not-callable]
-            extra_kwargs["attention_masks"] = self.model_parts[0].get_attention_masks(
-                positions=positions,
-            )
-        except TypeError:
-            pass
-
-        if self.parallel_dims.cp_enabled:
-            inputs, labels, extra_kwargs = prepare_context_parallel_input(
-                inputs,
-                labels,
-                extra_kwargs,
-                self.parallel_dims.get_mesh("cp"),
-                self.device,
-                self.config.parallelism.context_parallel_load_balancer,
-            )
-
-        return inputs, labels, extra_inputs, extra_kwargs
+    ) -> tuple[
+        torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor], dict[str, Any]
+    ]:
+        return prepare_decoder_batch(
+            input_dict,
+            labels,
+            self.model_parts,
+            parallel_dims=self.parallel_dims,
+            parallelism=self.config.parallelism,
+            device=self.device if self.parallel_dims.cp_enabled else labels.device,
+        )
 
     def forward_backward_step(
         self,
@@ -204,9 +191,19 @@ class Trainer(ForgeEngine):
         model_parts = self.model_parts
         parallel_dims = self.parallel_dims
 
-        inputs, labels, extra_inputs, extra_kwargs = self.post_dataloading_process(
-            input_dict, labels
+        metadata_pipeline = parallel_dims.pp_enabled and not parallel_dims.cp_enabled
+        batches = (
+            split_pipeline_batch(
+                input_dict,
+                labels,
+                batch_size=labels.shape[0],
+                num_microbatches=self.pp_schedule._n_microbatches,
+            )
+            if metadata_pipeline
+            else [(input_dict, labels)]
         )
+        prepared = [self.post_dataloading_process(*batch) for batch in batches]
+        inputs, labels, extra_inputs, extra_kwargs = prepared[0]
 
         if parallel_dims.pp_enabled:
             # Pipeline Parallel forward / backward inside step() call
@@ -214,7 +211,19 @@ class Trainer(ForgeEngine):
                 targets, losses = (
                     (labels, []) if self.pp_has_last_stage else (None, None)
                 )
-                if self.pp_has_first_stage:
+                if metadata_pipeline:
+                    arg_mbs, kwarg_mbs = prepare_pipeline_inputs(
+                        prepared, has_first_stage=self.pp_has_first_stage
+                    )
+                    self.pp_schedule.step(
+                        arg_mbs=arg_mbs,
+                        kwarg_mbs=kwarg_mbs,
+                        target_mbs=[target for _, target, _, _ in prepared]
+                        if self.pp_has_last_stage
+                        else None,
+                        losses=losses,
+                    )
+                elif self.pp_has_first_stage:
                     self.pp_schedule.step(
                         inputs,
                         **extra_inputs,
@@ -344,6 +353,7 @@ class Trainer(ForgeEngine):
         with self.profiler.active(
             global_step=self.step,
             base_folder=config.dump_folder,
+            parallel_dims=self.parallel_dims,
         ) as profiler:
             data_iterator = self.batch_generator(self.dataloader)
             while self.step < config.training.steps:

@@ -24,12 +24,12 @@ from torchtitan.config import (
 from torchtitan.config.loader import ImportNode, RawDocument, ResetPath
 from torchtitan.config.registry import families, TRAINER_TYPES
 from torchtitan.config.sections import CONFIG_VERSION
+from tests.unit_tests.config_helpers import write_chat_schema_experiment
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LLAMA3_DEBUG = REPO_ROOT / "configs" / "experiments" / "llama3_debug.yaml"
 EXPERIMENT_DIR = REPO_ROOT / "configs" / "experiments"
 FT_LLAMA3_DEBUG = REPO_ROOT / "configs" / "experiments" / "ft_llama3_debug.yaml"
-SFT_LLAMA3_DEBUG = REPO_ROOT / "configs" / "experiments" / "sft_llama3_debug.yaml"
 QWEN3_DEBUG = REPO_ROOT / "configs" / "experiments" / "qwen3_debug.yaml"
 QWEN3_MOE_DEBUG = REPO_ROOT / "configs" / "experiments" / "qwen3_moe_debug.yaml"
 DSV3_DEBUG = REPO_ROOT / "configs" / "experiments" / "deepseek_v3_debug.yaml"
@@ -715,7 +715,7 @@ def test_component_dispatch_unknown_type():
         build_trainer_config(_document(data))
 
 
-def test_sample_processor_dispatch():
+def test_sample_processor_dispatch(tmp_path):
     """The chat loader's processor is a typed component: `type` picks the
     class, its fields parametrize it, and the built instance is callable."""
     from torchtitan.config.build import build_trainer_config
@@ -724,7 +724,7 @@ def test_sample_processor_dispatch():
         SplitReasoningProcessor,
     )
 
-    document, _ = load_document(str(SFT_LLAMA3_DEBUG))
+    document, _ = load_document(str(write_chat_schema_experiment(tmp_path)))
     data = document.data
     processor = build_trainer_config(_document(data)).dataloader.sample_processor
     assert isinstance(processor, QuestionAnswerProcessor.Config)
@@ -755,12 +755,12 @@ def test_sample_processor_dispatch():
         build_trainer_config(_document(data))
 
 
-def test_interleaved_chat_sources_decode():
+def test_interleaved_chat_sources_decode(tmp_path):
     """Each interleaved source carries its own typed processor."""
     from torchtitan.config.build import build_trainer_config
     from torchtitan.datasets.hf.chat_processors import QuestionAnswerProcessor
 
-    document, _ = load_document(str(SFT_LLAMA3_DEBUG))
+    document, _ = load_document(str(write_chat_schema_experiment(tmp_path)))
     data = document.data
     source = dict(data["dataloader"])
     source.pop("type")
@@ -903,12 +903,6 @@ def _save_bundle(dest, *overrides: tuple[str, str], **kwargs):
     return path, document, config
 
 
-def _launch_dirs(dest) -> list:
-    from torchtitan.config.save import LAUNCHES_DIR
-
-    return sorted((dest / LAUNCHES_DIR).iterdir())
-
-
 @pytest.mark.parametrize(
     "experiment", sorted(p.name for p in EXPERIMENT_DIR.glob("*.yaml"))
 )
@@ -949,6 +943,7 @@ def test_resolved_config_round_trip(tmp_path):
     )
     assert resolved_path == str(tmp_path / "resolved_config.yaml")
     resolved = yaml.safe_load((tmp_path / "resolved_config.yaml").read_text())
+    assert "imports" not in resolved
     # Every section is spelled out, defaults included.
     assert set(TRAINER_TYPES["default"].sections) <= set(resolved)
     assert resolved["training"]["steps"] == 7
@@ -961,37 +956,20 @@ def test_resolved_config_round_trip(tmp_path):
         for data in (document.data, reloaded.data)
     ]
     assert models[0] == models[1]
-    # The merged document as the user wrote it sits beside it.
-    source = yaml.safe_load((tmp_path / "source_config.yaml").read_text())
-    assert source == document.data
-    # imports.yaml paths are relative to the launch directory when shorter;
-    # metadata.yaml must say which directory that was.
     metadata = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
     assert metadata["working_directory"] == os.getcwd()
-    # The launch directory holds the same files as the top-level mirror.
-    (launch,) = _launch_dirs(tmp_path)
-    names = sorted(p.name for p in launch.iterdir())
+    names = sorted(p.name for p in tmp_path.iterdir())
     assert names == [
-        "imports.yaml",
         "metadata.yaml",
-        "overrides.yaml",
         "resolved_config.yaml",
-        "source_config.yaml",
     ]
-    for name in names:
-        assert (launch / name).read_text() == (tmp_path / name).read_text()
-    assert not list(tmp_path.glob("*.tmp")) and not list(launch.glob("*.tmp"))
+    assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_relaunch_keeps_the_earlier_bundle(tmp_path):
-    """A relaunch adds a launch directory; the top level mirrors the latest one."""
+def test_relaunch_overwrites_the_bundle(tmp_path):
     _save_bundle(tmp_path, ("training.steps", "1"))
     _save_bundle(tmp_path, ("training.steps", "2"))
-    launches = [
-        yaml.safe_load((d / "resolved_config.yaml").read_text())
-        for d in _launch_dirs(tmp_path)
-    ]
-    assert sorted(launch["training"]["steps"] for launch in launches) == [1, 2]
+    assert not (tmp_path / "launches").exists()
     top = yaml.safe_load((tmp_path / "resolved_config.yaml").read_text())
     assert top["training"]["steps"] == 2
 
@@ -1014,9 +992,7 @@ def test_bundle_round_trip_is_checked_before_writing(tmp_path, monkeypatch):
 
 
 def test_concurrent_bundle_writers_do_not_fail(tmp_path, monkeypatch):
-    """torchft replica groups each have rank 0 and share ``dump_folder``: the
-    writers race on the top-level files. No writer may fail, every launch
-    directory stays exact, and every top-level file is one writer's whole copy."""
+    """Concurrent FT replicas must write complete files without errors."""
     import threading
 
     from torchtitan.config import save
@@ -1037,7 +1013,7 @@ def test_concurrent_bundle_writers_do_not_fail(tmp_path, monkeypatch):
     for thread in threads:
         thread.join()
     assert errors == []
-    assert len(_launch_dirs(tmp_path)) == 20
+    assert not (tmp_path / "launches").exists()
     top = yaml.safe_load((tmp_path / "resolved_config.yaml").read_text())
     assert top["training"]["steps"] in (1, 2)
     assert not list(tmp_path.glob("*.tmp"))
@@ -1058,7 +1034,13 @@ def test_get_git_info_runs_status_without_lock(monkeypatch):
 
     monkeypatch.setattr(subprocess, "check_output", fake_check_output)
     git_info = save._get_git_info()
-    assert git_info == {"commit": "abc", "branch": "abc", "dirty": "true"}
+    assert git_info == {
+        "root": "abc",
+        "commit": "abc",
+        "branch": "abc",
+        "dirty": "true",
+        "errors": {},
+    }
     (status_command,) = [args for args in called_commands if "status" in args]
     assert status_command.index("--no-optional-locks") < status_command.index("status")
 

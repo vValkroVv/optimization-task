@@ -44,6 +44,7 @@ class ParallelDims:
     _multi_axis_meshes: dict[tuple[str, ...], DeviceMesh] = field(default_factory=dict)
     _world_mesh: DeviceMesh | None = None
     _spmd_meshes: list[DeviceMesh] = field(default_factory=list)
+    _optimizer_mesh: DeviceMesh | None = None
 
     @classmethod
     def from_config(
@@ -477,6 +478,23 @@ class ParallelDims:
             for k, v in self._single_axis_meshes.items()
             if v.ndim == 1 and v.size() > 1
         }
+
+    def get_optimizer_mesh(self) -> DeviceMesh:
+        """Prepare a stage-wide optimizer domain with all ranks participating.
+
+        This must run before independent pipeline stages construct optimizers:
+        flattening creates every stage group collectively over the root mesh.
+        """
+        if self._world_mesh is None:
+            self.build_mesh()
+        if self._optimizer_mesh is None:
+            axes = ("dp_replicate", "fsdp", "tp")
+            self._optimizer_mesh = self._global_meshes["dense"][axes]._flatten(
+                "optimizer_mesh"
+            )
+            # Timeout updates enumerate this inventory, including optimizer groups.
+            self._single_axis_meshes["optimizer"] = self._optimizer_mesh
+        return self._optimizer_mesh
 
     @property
     def world_mesh(self) -> DeviceMesh:

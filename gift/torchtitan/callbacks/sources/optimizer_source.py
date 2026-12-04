@@ -163,15 +163,16 @@ class OptimizerSource(MonitorSource):
     ``optimizer/states/{fqn}/{state}``): a parameter lives in exactly one
     optimizer group, and per-tensor lr/wd/clipping make these values
     parameter-level anyway. By default packed expert weights remain whole;
-    per_expert_metrics reports each w1/w3 expert segment separately.
+    per_expert_metrics reports each expert separately and splits w1/w3 for
+    weights packed along an explicit gate/up dimension. Interleaved gate/up
+    weights and biases contribute one norm per expert.
 
     Config:
         - ``gradients``: per-parameter gradient tags (both layouts)
         - ``parameters``: per-parameter weight tags (both layouts)
         - ``optimizer_states``: optimizer state, moment, and update tags
           (both layouts)
-        - ``per_expert_metrics``: split packed expert tensors into logical
-          w1/w3 segments for every expert
+        - ``per_expert_metrics``: split packed expert tensors by expert
         - ``metrics``: what the source-oriented layout computes, as a
           declarative ``MetricConfig`` list (see the callbacks README). The
           statistic-oriented ``l2_norm/...``/``amax/...`` layout is fixed.
@@ -188,6 +189,7 @@ class OptimizerSource(MonitorSource):
         self._param_names_by_id: dict[int, str] = {}
         self._monitored_param_ids: set[int] = set()
         self._segment_names: dict[str, tuple[str, ...]] = {}
+        self._segment_groups: dict[str, int] = {}
         self._group_hparams: dict[tuple[int, int], dict] = {}
 
     def fit_start(self, state: ObserverState) -> None:
@@ -195,35 +197,53 @@ class OptimizerSource(MonitorSource):
         self._param_names_by_id.clear()
         self._monitored_param_ids.clear()
         self._segment_names.clear()
+        self._segment_groups.clear()
 
         candidates: list[tuple[str, torch.Tensor]] = []
         for model_part in state.model_parts:
             if self.config.per_expert_metrics:
                 declare = getattr(model_part, "named_weight_slices", None)
                 slices = declare() if declare is not None else {}
+                declare_groups = getattr(model_part, "grouped_param_axes", None)
+                expert_counts = {
+                    id(param): count
+                    for param, count in (
+                        declare_groups() if declare_groups is not None else ()
+                    )
+                }
             else:
-                slices = {}
+                slices, expert_counts = {}, {}
             for name, param in model_part.named_parameters():
                 fqn = canonical_fqn(name)
-                if not fqn:
+                if not fqn or id(param) in self._param_names_by_id:
                     continue
+                # Shared parameters retain their first canonical identity, including
+                # when the same object is registered by another model part.
                 self._param_names_by_id[id(param)] = fqn
                 candidates.append((fqn, param))
                 parts = slices.get(name)
-                if parts is None or param.ndim != 4:
+                num_experts = expert_counts.get(id(param))
+                if num_experts is not None and (
+                    num_experts <= 0 or param.ndim < 1 or param.shape[0] != num_experts
+                ):
+                    raise ValueError(f"Invalid declared expert axis for {fqn}")
+                logical_names = (name,)
+                if (
+                    parts
+                    and param.ndim == 4
+                    and param.shape[1] == 2
+                    and [index for _, index in parts]
+                    == [(slice(None), slice(0, 1)), (slice(None), slice(1, 2))]
+                ):
+                    logical_names = tuple(logical_name for logical_name, _ in parts)
+                    num_experts = param.shape[0]
+                if num_experts is None:
                     continue
-                if param.shape[1] != 2:
-                    continue
-                expected_slices = [
-                    (slice(None), slice(0, 1)),
-                    (slice(None), slice(1, 2)),
-                ]
-                if [index for _, index in parts] != expected_slices:
-                    continue
+                self._segment_groups[fqn] = len(logical_names)
                 self._segment_names[fqn] = tuple(
                     f"{canonical_fqn(logical_name)}__expert_idx_{expert}"
-                    for expert in range(param.shape[0])
-                    for logical_name, _ in parts
+                    for expert in range(num_experts)
+                    for logical_name in logical_names
                 )
         kept = self._filter_fqns([fqn for fqn, _ in candidates], "parameters")
         for fqn, param in candidates:
@@ -234,6 +254,13 @@ class OptimizerSource(MonitorSource):
     def before_optimizer_step(self, state: ObserverState) -> None:
         if not self.active:
             return
+        if self.config.optimizer_states:
+            state.request_optimizer_metrics(
+                {
+                    param: len(self._segment_names.get(name, (name,)))
+                    for name, param in self._named_params
+                }
+            )
         # Pre-step hyperparameters, keyed by (optimizer part, group index):
         # the post-step statistics are read against the values the step used.
         self._group_hparams = {
@@ -263,6 +290,7 @@ class OptimizerSource(MonitorSource):
             ),
             param_name=param_name,
         )
+        start = len(self._records)
         self._record(
             Sample(
                 name="l2_norm/grad",
@@ -271,6 +299,13 @@ class OptimizerSource(MonitorSource):
                 metrics=[MetricConfig(name=param_name, pipeline=_NORM_PIPELINE)],
             ),
             param_name=param_name,
+        )
+        self._records.extend(
+            replace(
+                record,
+                name=record.name.replace("l2_norm/grad/", "l2_norm/grad_preclip/"),
+            )
+            for record in self._records[start:].copy()
         )
 
     def after_optimizer_step(self, state: ObserverState) -> None:
@@ -288,6 +323,7 @@ class OptimizerSource(MonitorSource):
                     self._record_parameter_metrics(param_name=param_name, param=param)
                 if self.config.optimizer_states:
                     self._record_state_metrics(
+                        param=param,
                         param_name=param_name,
                         group=hparams,
                         state_dict=state_dict,
@@ -298,6 +334,12 @@ class OptimizerSource(MonitorSource):
                         param=param,
                         state_dict=state_dict,
                         group=hparams,
+                        update_metrics=state.optimizer_metrics(
+                            param,
+                            num_segments=len(
+                                self._segment_names.get(param_name, (param_name,))
+                            ),
+                        ),
                     )
 
     @callback_timer(timer_level=2)
@@ -325,7 +367,7 @@ class OptimizerSource(MonitorSource):
 
     @callback_timer(timer_level=2)
     def _record_state_metrics(
-        self, *, param_name: str, group: dict, state_dict: dict
+        self, *, param: torch.Tensor, param_name: str, group: dict, state_dict: dict
     ) -> None:
         self._record(
             Sample(
@@ -344,7 +386,9 @@ class OptimizerSource(MonitorSource):
                         axes=_PARAM_AXES,
                         metrics=self.config.metrics,
                     ),
-                    param_name=param_name,
+                    # Compressed optimizer state has its own layout. Only
+                    # parameter-shaped tensors follow the module's expert slices.
+                    param_name=param_name if value.shape == param.shape else None,
                 )
 
     @callback_timer(timer_level=2)
@@ -356,13 +400,18 @@ class OptimizerSource(MonitorSource):
         param: torch.Tensor,
         state_dict: Mapping[str, object],
         group: dict[str, object],
+        update_metrics: Mapping[str, MetricValue] | None = None,
     ) -> None:
         norm_metric = [MetricConfig(name=param_name, pipeline=_NORM_PIPELINE)]
         abs_max_metric = [MetricConfig(name=param_name, pipeline=_ABS_MAX_PIPELINE)]
 
         exp_avg = state_dict.get("exp_avg")
         exp_avg_sq = state_dict.get("exp_avg_sq")
-        for state_name, tensor in (("moment", exp_avg), ("moment_sq", exp_avg_sq)):
+        for state_name, tensor in (
+            ("moment", exp_avg),
+            ("moment_sq", exp_avg_sq),
+            ("momentum", state_dict.get("momentum")),
+        ):
             if not isinstance(tensor, torch.Tensor):
                 continue
             self._record(
@@ -382,6 +431,12 @@ class OptimizerSource(MonitorSource):
                     metrics=abs_max_metric,
                 ),
                 param_name=param_name,
+            )
+
+        has_update_metrics = hasattr(optimizer_type, "parameter_metrics")
+        if has_update_metrics:
+            self._record_update_metrics(
+                param_name=param_name, param=param, metrics=update_metrics or {}
             )
 
         step = _state_step_to_float(state_dict.get("step"))
@@ -413,6 +468,9 @@ class OptimizerSource(MonitorSource):
                 param_name=param_name,
             )
 
+        if has_update_metrics:
+            return
+
         update = self._update_tensor(
             optimizer_type=optimizer_type,
             param=param,
@@ -433,6 +491,76 @@ class OptimizerSource(MonitorSource):
                 param_name=param_name,
             )
         self._record_update_ratios(param_name=param_name, param=param, update=update)
+
+    def _record_update_metrics(
+        self,
+        *,
+        param_name: str,
+        param: torch.Tensor,
+        metrics: Mapping[str, MetricValue],
+    ) -> None:
+        """Directions exclude decay; delta includes storage rounding and projection.
+
+        Ratio denominators are post-update weights and post-clipping gradients.
+        A zero denominator is unavailable (NaN), including 0/0.
+        """
+
+        def record(name: str, value: MetricValue) -> None:
+            self._record(
+                Sample(name=name, value=value, metrics=[MetricConfig(name=param_name)]),
+                param_name=param_name,
+            )
+
+        record("optimizer/update_available", float(bool(metrics)))
+        if not metrics:
+            return
+        for name in ("lr_used", "decay_factor", "completed_update", "parameter_step"):
+            record(f"optimizer/{name}", metrics[name])
+        for name in ("direction", "lr_scaled_direction", "delta"):
+            record(f"l2_norm/{name}", metrics[f"{name}_norm"])
+        record("l2_norm/update", metrics["delta_norm"])
+
+        weight_norm = self._norm_value(param, param_name=param_name)
+        grad_norm = (
+            self._norm_value(param.grad, param_name=param_name)
+            if param.grad is not None
+            else None
+        )
+
+        def record_ratio(
+            name: str,
+            numerator: MetricValue,
+            denominator: torch.Tensor,
+            alias: str | None = None,
+        ) -> None:
+            available = denominator > 0
+            value = torch.where(available, numerator / denominator, float("nan"))
+            record(name, value)
+            record(f"{name}_available", available.float())
+            if alias is not None:
+                record(alias, value)
+                record(f"{alias}_available", available.float())
+
+        record_ratio(
+            "optimizer/delta_weight_ratio_poststep",
+            metrics["delta_norm"],
+            weight_norm,
+            "update_weight_ratio",
+        )
+        if grad_norm is not None:
+            for name in ("direction", "lr_scaled_direction", "delta"):
+                record_ratio(
+                    f"optimizer/{name}_grad_ratio_postclip",
+                    metrics[f"{name}_norm"],
+                    grad_norm,
+                    "effective_lr" if name == "delta" else None,
+                )
+            record_ratio(
+                "optimizer/grad_weight_ratio_postclip",
+                grad_norm,
+                weight_norm,
+                "update_rate",
+            )
 
     def _record_update_ratios(
         self,
@@ -485,7 +613,7 @@ class OptimizerSource(MonitorSource):
                 _NORM_METRIC,
                 self.reducer,
                 num_segments=len(names),
-                num_groups=2,
+                num_groups=self._segment_groups[param_name],
             )[0]
         return MetricPipeline(_NORM_METRIC, self.reducer).compute(tensor, _PARAM_AXES)
 
@@ -521,7 +649,7 @@ class OptimizerSource(MonitorSource):
                     variant,
                     self.reducer,
                     num_segments=len(names),
-                    num_groups=2,
+                    num_groups=self._segment_groups[param_name],
                 )
                 tag = prefix + self._resolve_tag(sample.name, metric.name)
                 for name, value in zip(names, values):

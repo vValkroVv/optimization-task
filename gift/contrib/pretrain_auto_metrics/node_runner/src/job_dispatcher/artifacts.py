@@ -78,6 +78,15 @@ class JDArtifacts:
         return cls.gigaeye_url(key_prefix, Path(config_path).name) if uploaded else None
 
     @classmethod
+    def upload_trace_report(cls, html_path: Path) -> Optional[str]:
+        key_prefix = f"{ARTIFACTS_PREFIX}/traces"
+        if not cls.upload_artifact_file(html_path, key_prefix):
+            return None
+        url = cls.gigaeye_url(key_prefix, Path(html_path).name)
+        Logger.info(f"Trace report uploaded to {url}")
+        return url
+
+    @classmethod
     def upload_offline(
         cls,
         local_dir: Path,

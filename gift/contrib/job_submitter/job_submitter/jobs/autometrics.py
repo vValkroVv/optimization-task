@@ -1,4 +1,5 @@
 import shutil
+from abc import abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Optional
@@ -6,7 +7,7 @@ from typing import ClassVar, Optional
 from job_submitter.asserts.autometrics import AutometricsJobAssertor
 from job_submitter.core.job_config import JobTemplate
 from job_submitter.jobs.base import BaseJob
-from job_submitter.jobs.image_registry import PAM_BASE_IMAGES
+from job_submitter.jobs.image_registry import PAM_BASE_IMAGES, load_pam_base_images
 
 
 @dataclass(slots=True, kw_only=True)
@@ -53,14 +54,21 @@ class AutometricsJob(BaseJob, AutometricsJobAssertor):
         shutil.copy2(config_to_replace, pam_config_path)
 
     @property
+    @abstractmethod
+    def pam_root(self) -> Path: ...
+
+    @property
     def base_images(self) -> dict[str, dict[str, str]]:
-        return self.BASE_IMAGES
+        return load_pam_base_images(self.pam_root)
 
     def _resolve_base_image(self) -> Optional[str]:
-        assert self.sglang_tag in self.base_images, self._pretty_params_print(
+        if self.base_image:
+            return self.base_image
+        base_images = self.base_images
+        assert self.sglang_tag in base_images, self._pretty_params_print(
             {"sglang_tag": ["opensource", "custom"]}
         )
-        return self.base_image or self.base_images[self.sglang_tag][self.region]
+        return base_images[self.sglang_tag][self.region]
 
     def _tracking_config_path(self, cfg: JobTemplate) -> Optional[str]:
         # ``path_to_config`` is resolved by the generic base hook; when it is absent

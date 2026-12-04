@@ -48,11 +48,14 @@ class MetricsScraper:
             )
 
     def _loop(self) -> None:
-        while not self._stop_event.is_set():
+        while True:
+            stopping = self._stop_event.is_set()
             try:
                 self._tick()
             except Exception as e:
                 Logger.warning(f"metrics scrape tick failed: {e}")
+            if stopping:
+                return
             self._stop_event.wait(SCRAPE_INTERVAL_SECONDS)
 
     def _tick(self) -> None:

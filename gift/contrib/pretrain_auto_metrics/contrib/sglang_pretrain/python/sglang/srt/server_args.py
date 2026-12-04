@@ -486,6 +486,10 @@ class ServerArgs:
         ),
     ] = None
     is_embedding: A[bool, "Whether to use a CausalLM as an embedding model."] = False
+    mean_var_baseline_cache: A[
+        Optional[str],
+        "Read-only Mean-Var baseline rewards JSON. Matching answer_a inputs skip inference; cache misses are computed normally.",
+    ] = None
     enable_multimodal: A[
         Optional[bool],
         "Enable the multimodal functionality for the served model. If the model being served is not multimodal, nothing will happen",
@@ -878,7 +882,13 @@ class ServerArgs:
     load_balance_method: A[
         str,
         Arg(
-            help="The load balancing strategy for data parallelism.",
+            help=(
+                "The load balancing strategy for data parallelism. "
+                "sticky_least_loaded assigns new routing keys to the rank with "
+                "fewest running and waiting requests (tokens break ties), then "
+                "keeps each assignment until that rank becomes inactive or the "
+                "server restarts. Requests without a key use least load."
+            ),
             choices=[
                 "auto",
                 "round_robin",
@@ -886,6 +896,7 @@ class ServerArgs:
                 "total_requests",
                 "total_tokens",
                 "prefix_affinity",
+                "sticky_least_loaded",
             ],
         ),
     ] = "auto"
@@ -3600,6 +3611,8 @@ class ServerArgs:
 
     def _handle_model_specific_adjustments(self):
         from sglang.srt.configs.model_config import (
+            _hf_arch,
+            _unwrap_dsa_config,
             dsa_has_active_dsa_layers,
             get_mimo_v2_fused_qkv_expected_tp_size,
             is_deepseek_dsa,
@@ -3612,6 +3625,10 @@ class ServerArgs:
         hf_config = self.get_model_config().hf_config
         model_arch = hf_config.architectures[0]
         is_nsa_model = is_deepseek_dsa(hf_config)
+        # GigaOmni/GigaVision wrap the language model whose DSA/GDN defaults
+        # must also apply when it is Gigachat35.
+        language_config = _unwrap_dsa_config(hf_config)
+        is_gigachat35 = _hf_arch(language_config) == "Gigachat35ForCausalLM"
 
         _hybrid_spec = get_linear_attn_spec_by_arch(model_arch)
         if _hybrid_spec is not None and _hybrid_spec.uses_mamba_radix_cache:
@@ -3664,7 +3681,7 @@ class ServerArgs:
                     logger.warning(
                         f"Set dense attention kv len threshold to model index_topk={envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()} for DeepSeek with DSA."
                     )
-                if model_arch == "Gigachat35ForCausalLM":
+                if is_gigachat35:
                     envs.SGLANG_DSA_FORCE_MLA.set(True)
                     logger.warning(
                         "Force DSA prefill to use MLA (i.e. disable MHA_ONE_SHOT) for Gigachat35ForCausalLM with DSA."
@@ -3756,17 +3773,17 @@ class ServerArgs:
                     major, _ = torch.cuda.get_device_capability()
                     self._set_default_dsa_kv_cache_dtype(major, self.quantization)
                     self._set_default_dsa_backends(self.kv_cache_dtype, major)
-                    if model_arch == "Gigachat35ForCausalLM":
-                        self._use_gigachat35_dsa_extra_buffer_mamba_cache(hf_config)
+                    if is_gigachat35:
+                        self._use_gigachat35_dsa_extra_buffer_mamba_cache(
+                            language_config
+                        )
 
                 if self.enable_prefill_cp:
                     assert (
                         self.disaggregation_mode != "decode"
                     ), "CP is only supported for prefill when PD disaggregation, please remove --enable-prefill-cp."
 
-            elif model_arch == "Gigachat35ForCausalLM" and (
-                is_deepseek_dsa(hf_config) or self.kv_cache_dtype == "fp8_e4m3"
-            ):
+            elif is_gigachat35 and (is_nsa_model or self.kv_cache_dtype == "fp8_e4m3"):
                 # flashmla plain-MLA needs page_size=64; the extra_buffer call is a
                 # no-op without GDN, else switches MambaRadixCache off no_buffer.
                 self.page_size = 64
@@ -3774,7 +3791,7 @@ class ServerArgs:
                     "Setting page size to 64 for Gigachat35 (dense full-attn layers "
                     "use the flashmla plain-MLA backend)."
                 )
-                self._use_gigachat35_dsa_extra_buffer_mamba_cache(hf_config)
+                self._use_gigachat35_dsa_extra_buffer_mamba_cache(language_config)
 
             else:
                 # DeepSeek V3/R1/V3.1

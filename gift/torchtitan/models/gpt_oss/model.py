@@ -7,12 +7,13 @@
 import math
 from typing import TypeAlias, cast
 
-from torchtitan.config.schema.components.lora import unwrap_frozen
-
 import torch
+
+from torchtitan.protocols.batch import BatchMetadata
 import torch.nn as nn
 from torch.nn.attention.flex_attention import BlockMask, and_masks
 
+from torchtitan.config.schema.components.lora import unwrap_frozen
 from torchtitan.config.schema.models.gpt_oss.model import (
     AttentionConfig,
     GptOssModelConfig,
@@ -32,12 +33,35 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.decoder_blocks import Decoder, ResidualTransformerBlock
 from torchtitan.models.common.embeddings.rope import apply_rotary_emb_cos_sin
 from torchtitan.protocols.model import ModelRuntimeConfig
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    MatrixSplitSpec,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 
-class Attention(SoftmaxAttention):
+class Attention(SoftmaxAttention, IOptimSpecProvider):
     """
     Multi-head attention (MLA) module with sink attention.
     """
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        split = None
+        if (
+            options.head_split_grouping is not None
+            and options.head_split_output_projection
+        ):
+            split = MatrixSplitSpec(
+                self.n_heads, dim=1, group_size=options.head_split_group_size
+            )
+        return ModuleOptimSpec(
+            policies=(
+                OptimParamSpec("sinks", "adam"),
+                OptimParamSpec("wo.weight", "muon", split),
+            )
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = AttentionConfig
@@ -140,8 +164,9 @@ class GptOssTransformerBlock(ResidualTransformerBlock):
         x: torch.Tensor,
         rope_cache: torch.Tensor,
         attention_masks: AttentionMasksType | None = None,
-        positions: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
+        *,
+        batch_metadata: BatchMetadata,
+        expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Extract the appropriate mask for this layer
         assert isinstance(attention_masks, dict)
@@ -154,7 +179,13 @@ class GptOssTransformerBlock(ResidualTransformerBlock):
             layer_mask = attention_masks.get("basic_mask", None)
         assert layer_mask is not None
 
-        return super().forward(x, rope_cache, layer_mask, positions, token_mask)
+        return super().forward(
+            x,
+            rope_cache,
+            layer_mask,
+            batch_metadata=batch_metadata,
+            expert_indices=expert_indices,
+        )
 
 
 class GptOssModel(Decoder):

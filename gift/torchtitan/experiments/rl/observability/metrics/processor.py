@@ -73,6 +73,11 @@ class MetricsProcessor(Configurable):
                 TensorBoardLogger(log_dir=log_dir, rotate_mib=TB_ROTATE_MIB_DEFAULT)
             )
 
+    def log_config(self, config: dict[str, Any]) -> None:
+        """Record launch configuration through the enabled backends."""
+        for backend in self._backends:
+            backend.log_config(config)
+
     @classmethod
     def _aggregate_metrics(cls, metrics: Iterable[Metric]) -> dict[str, float]:
         """Reduces a list of `Metric` records into a single float per metric key.

@@ -6,14 +6,16 @@ the sequential embedding-roll semantics, where head ``k`` sees the input
 embeddings rolled left by ``k+1`` with the tail zeroed).
 """
 
+from typing import Any, cast
+
 import copy
 import dataclasses
-import os
+from functools import partial
 import unittest
-from unittest.mock import patch
 
+import pytest
 import torch
-from torchtitan.components.loss import ChunkedCELoss, IGNORE_INDEX, MTPLoss
+from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
 
 from torchtitan.models.common.attention import (
     GQAttention,
@@ -40,6 +42,9 @@ from torchtitan.models.common.nn_modules import Linear
 from torchtitan.models.common.norms import GatedRMSNorm, RMSNorm
 from torchtitan.models.gift_moe._base.state_dict_adapter import GiftMoEStateDictAdapter
 
+from tests.utils import make_batch_metadata
+from torchtitan.protocols.batch import BatchMetadata
+from tests.utils import make_loss_metadata
 
 _VOCAB = 16
 
@@ -95,12 +100,12 @@ def _module_config(*, in_features: int = 2 * _DIM) -> "MTPBlock.Config":
 
 
 class TestMTPBlock(unittest.TestCase):
-    def test_input_proj_dim_validation(self):
+    def test_input_proj_dim_validation(self) -> None:
         # in_features must be 2*dim (concat of hidden + embedding).
         with self.assertRaises(ValueError):
             _module_config(in_features=_DIM).build()
 
-    def test_flops_is_block_plus_proj(self):
+    def test_flops_is_block_plus_proj(self) -> None:
         cfg = _module_config()
         expected = cfg.block.fwd_flops_per_token(
             _SEQ_LEN
@@ -110,22 +115,24 @@ class TestMTPBlock(unittest.TestCase):
 
 
 class TestMTPContainer(unittest.TestCase):
-    def test_flops_sum_over_heads(self):
+    def test_flops_sum_over_heads(self) -> None:
         cfg = MTP.Config(layers=[_module_config() for _ in range(2)])
         self.assertEqual(
             cfg.fwd_flops_per_token(_SEQ_LEN),
             sum(m.fwd_flops_per_token(_SEQ_LEN) for m in cfg.layers),
         )
 
-    def test_embedding_roll_semantics(self):
+    def test_embedding_roll_semantics(self) -> None:
         """Head k must receive the embeddings rolled left by (k+1), tail zeroed."""
         num_heads = 3
         mtp = MTP.Config(layers=[_module_config() for _ in range(num_heads)]).build()
 
         captured: list[torch.Tensor] = []
 
-        def make_stub():
-            def stub(prev_hidden, token_emb, *args, **kwargs):
+        def make_stub() -> Any:
+            def stub(
+                prev_hidden: Any, token_emb: Any, *args: Any, **kwargs: Any
+            ) -> Any:
                 captured.append(token_emb.clone())
                 return prev_hidden  # pass hidden through unchanged
 
@@ -135,7 +142,12 @@ class TestMTPContainer(unittest.TestCase):
             layer.forward = make_stub()
 
         emb = torch.randn(_BSZ, _SEQ_LEN, _DIM)
-        mtp(torch.randn(_BSZ, _SEQ_LEN, _DIM), emb, rope_cache=None)
+        mtp(
+            torch.randn(_BSZ, _SEQ_LEN, _DIM),
+            emb,
+            rope_cache=None,
+            batch_metadata=make_batch_metadata(emb),
+        )
 
         self.assertEqual(len(captured), num_heads)
         for k, seen in enumerate(captured):
@@ -166,16 +178,79 @@ def _make_tiny_decoder(num_mtp: int, *, n_layers: int = 2) -> "Decoder":
     return cfg.materialize().build()
 
 
+def _forward_context_owner(kind):
+    hidden = torch.randn(_BSZ, _SEQ_LEN, _DIM)
+    if kind == "decoder":
+        model = _make_tiny_decoder(0)
+        model.eval()
+        return model, (torch.zeros(_BSZ, _SEQ_LEN, dtype=torch.long), None)
+    if kind == "block":
+        return _block_config().build(), (hidden, None)
+    if kind == "mtp_block":
+        return _module_config().build(), (hidden, hidden, None)
+    if kind == "mtp":
+        return MTP.Config(layers=[_module_config()]).build(), (hidden, hidden, None)
+
+    from torchtitan.models.gpt_oss.model import GptOssTransformerBlock
+    from torchtitan.models.llama4.model import Llama4TransformerBlock
+    from torchtitan.models.qwen3_vl.model import Qwen3VLModel
+
+    owner = {
+        "llama4": Llama4TransformerBlock,
+        "gpt_oss": GptOssTransformerBlock,
+        "qwen3_vl": Qwen3VLModel,
+    }[kind]
+    # Argument rejection happens before the model-specific forward body.
+    if kind == "qwen3_vl":
+        return partial(owner.forward, None, special_tokens={}), (None,)
+    return partial(owner.forward, None), (None, None)
+
+
+@pytest.mark.parametrize(
+    "kind", ["decoder", "block", "mtp_block", "mtp", "llama4", "gpt_oss", "qwen3_vl"]
+)
+@pytest.mark.parametrize("field", ["token_mask", "token_labels_mask", "positions"])
+def test_forward_rejects_batch_fields_outside_metadata(kind, field):
+    model, args = _forward_context_owner(kind)
+    with pytest.raises(TypeError, match=field):
+        model(*args, batch_metadata=BatchMetadata(), **{field: None})
+
+
+@pytest.mark.parametrize(
+    "kind", ["decoder", "block", "mtp_block", "mtp", "llama4", "gpt_oss", "qwen3_vl"]
+)
+def test_forward_metadata_is_required_and_keyword_only(kind):
+    import inspect
+
+    model, _ = _forward_context_owner(kind)
+    forward = model.forward if isinstance(model, torch.nn.Module) else model
+    parameter = inspect.signature(forward).parameters["batch_metadata"]
+    assert parameter.kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
+
+
+@pytest.mark.parametrize(
+    "kind", ["decoder", "block", "mtp_block", "mtp", "llama4", "gpt_oss", "qwen3_vl"]
+)
+def test_forward_rejects_positional_batch_metadata(kind):
+    model, args = _forward_context_owner(kind)
+    with pytest.raises(TypeError, match="positional"):
+        model(*args, None, None, None)
+
+
 class TestDecoderMTPIntegration(unittest.TestCase):
-    def test_eval_returns_main_logits(self):
+    def test_eval_returns_main_logits(self) -> None:
         model = _make_tiny_decoder(2)
         model.eval()
         tokens = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        out = model(tokens)
+        out = model(
+            tokens,
+            batch_metadata=make_batch_metadata(tokens),
+        )
         # Eval skips MTP -> standard [B, S, vocab] logits.
         self.assertEqual(out.shape, (_BSZ, _SEQ_LEN, _VOCAB))
 
-    def test_end_to_end_with_loss(self):
+    def test_end_to_end_with_loss(self) -> None:
         num_mtp = 2
         model = _make_tiny_decoder(num_mtp)
         model.train()
@@ -185,10 +260,22 @@ class TestDecoderMTPIntegration(unittest.TestCase):
 
         tokens = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        gvt = (labels != IGNORE_INDEX).sum()
 
-        pred = model(tokens)
-        loss = loss_fn(pred, labels, gvt)
+        pred = model(
+            tokens,
+            batch_metadata=make_batch_metadata(tokens),
+        )
+        loss = loss_fn(
+            pred,
+            loss_fn.pack_targets(
+                labels, pre_shift_target_counts=(labels != -100).sum(-1)
+            ),
+            batch_metadata=make_loss_metadata(
+                loss_fn.pack_targets(
+                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
+                )
+            ),
+        )
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
         # Gradient must reach the MTP modules and the trunk.
@@ -198,137 +285,133 @@ class TestDecoderMTPIntegration(unittest.TestCase):
         self.assertTrue(
             any(
                 p.grad is not None and p.grad.abs().sum() > 0
-                for p in model.mtp.parameters()
+                for p in cast(Any, model.mtp).parameters()
             )
         )
 
 
 class TestMTPLoss(unittest.TestCase):
-    def _make_loss(self, weights):
+    def _make_loss(self, weights: Any) -> Any:
         loss = MTPLoss.Config(num_chunks=2, loss_weights=weights).build()
         loss.set_lm_head(Linear.Config(in_features=_DIM, out_features=_VOCAB).build())
         return loss
 
-    def _stacked_pred(self, num_mtp, *, requires_grad=True):
+    def _stacked_pred(self, num_mtp: Any, *, requires_grad: Any = True) -> Any:
         return torch.randn(
             num_mtp + 1, _BSZ, _SEQ_LEN, _DIM, requires_grad=requires_grad
         )
 
-    def test_scalar_loss_and_grad_routing(self):
+    def test_scalar_loss_and_grad_routing(self) -> None:
         num_mtp = 2
         loss = self._make_loss([0.3, 0.3])
         pred = self._stacked_pred(num_mtp)
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        gvt = (labels != IGNORE_INDEX).sum()
-        out = loss(pred, labels, gvt)
+        out = loss(
+            pred,
+            loss.pack_targets(labels, pre_shift_target_counts=(labels != -100).sum(-1)),
+            batch_metadata=make_loss_metadata(
+                loss.pack_targets(
+                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
+                )
+            ),
+        )
         self.assertEqual(out.shape, ())
         self.assertTrue(torch.isfinite(out))
         out.backward()
+        assert pred.grad is not None
         self.assertIsNotNone(pred.grad)
+        assert pred.grad is not None
         self.assertEqual(pred.grad.shape, (num_mtp + 1, _BSZ, _SEQ_LEN, _DIM))
         # Every head should receive gradient.
         for head in range(num_mtp + 1):
+            assert pred.grad is not None
             self.assertGreater(pred.grad[head].abs().sum().item(), 0.0)
 
-    def test_folded_ce_opt_in_preserves_cpu_fallback(self):
-        flag = "GIFT_STABLE_CE_FOLDED_BACKWARD"
-        with patch.dict(os.environ, {flag: "0"}):
-            baseline = self._make_loss([0.3])
-        with patch.dict(os.environ, {flag: "1"}):
-            folded = self._make_loss([0.3])
-        folded.lm_head.load_state_dict(baseline.lm_head.state_dict())
-
-        pred = self._stacked_pred(1)
-        other_pred = pred.detach().clone().requires_grad_()
-        labels = torch.arange(_SEQ_LEN).expand(_BSZ, -1).clone()
-        labels[0, -1] = IGNORE_INDEX
-        expected = baseline(pred, labels, 31.5)
-        actual = folded(other_pred, labels, 31.5)
-        expected.backward()
-        actual.backward()
-        self.assertTrue(torch.equal(expected, actual))
-        self.assertTrue(torch.equal(pred.grad, other_pred.grad))
-        self.assertTrue(
-            torch.equal(baseline.lm_head.weight.grad, folded.lm_head.weight.grad)
-        )
-
-    def test_zero_weights_equals_main_only(self):
+    def test_zero_weights_equals_main_only(self) -> None:
         """With all MTP weights 0, the total equals the main head's CE alone."""
         num_mtp = 2
         torch.manual_seed(0)
         pred = self._stacked_pred(num_mtp, requires_grad=False)
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        gvt = (labels != IGNORE_INDEX).sum()
 
         full = self._make_loss([0.0, 0.0])
         # Reuse the same lm_head weights for a fair comparison.
         main_only = self._make_loss([0.0, 0.0])
         main_only.lm_head.load_state_dict(full.lm_head.state_dict())
 
-        total = full(pred, labels, gvt)
-        main = main_only._chunked_loss_and_grad(pred[0], labels, gvt)[0]
+        total = full(
+            pred,
+            full.pack_targets(
+                labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
+            ),
+            batch_metadata=make_loss_metadata(
+                full.pack_targets(
+                    labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
+                )
+            ),
+        )
+        main = main_only(
+            pred[0],
+            main_only.pack_targets(
+                labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
+            ),
+            batch_metadata=make_loss_metadata(
+                main_only.pack_targets(
+                    labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
+                )
+            ),
+        )
         torch.testing.assert_close(total, main)
 
-    def test_loss_weights_length_validation(self):
-        loss = self._make_loss([0.3])  # 1 weight
-        pred = self._stacked_pred(2)  # but 2 MTP heads
-        labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        with self.assertRaises(ValueError):
-            loss(pred, labels, (labels != IGNORE_INDEX).sum())
-
-    def test_eval_3d_fallback(self):
+    def test_eval_3d_fallback(self) -> None:
         """In eval the model returns [B, S, D] (no MTP); MTPLoss falls back to
         the main-only chunked CE rather than erroring on the missing head dim."""
         loss = self._make_loss([0.3, 0.3])
         hidden = torch.randn(_BSZ, _SEQ_LEN, _DIM)
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        out = loss(hidden, labels, (labels != IGNORE_INDEX).sum())
+        out = loss(
+            hidden,
+            loss.pack_targets(labels, pre_shift_target_counts=(labels != -100).sum(-1)),
+            batch_metadata=make_loss_metadata(
+                loss.pack_targets(
+                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
+                )
+            ),
+        )
         self.assertEqual(out.shape, ())
         self.assertTrue(torch.isfinite(out))
 
-    def test_shift_labels(self):
+    def test_hidden_loss_requires_each_physical_mtp_head_mask(self) -> None:
+        from torchtitan.models.common.regularization import declare_aux_loss
+
+        loss = self._make_loss([0.3, 0.3])
+        declare_aux_loss(loss.lm_head, "hidden_z_loss")
+        pred = self._stacked_pred(2)
+        labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
+        metadata = BatchMetadata(
+            token_mask=torch.ones_like(labels, dtype=torch.bool),
+            pre_shift_target_counts=(labels != IGNORE_INDEX).sum(-1),
+            mtp_heads=(
+                BatchMetadata(token_mask=torch.ones_like(labels, dtype=torch.bool)),
+                BatchMetadata(),
+            ),
+        )
+        targets = loss.pack_targets(
+            labels, pre_shift_target_counts=metadata.pre_shift_target_counts
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "MTP heads require physical token masks"
+        ):
+            loss(pred, targets, batch_metadata=metadata)
+
+    def test_shift_labels(self) -> None:
         labels = torch.arange(_SEQ_LEN).unsqueeze(0).expand(_BSZ, _SEQ_LEN).contiguous()
+        labels[:, -1] = IGNORE_INDEX
         shifted = MTPLoss._shift_labels(labels, 2)
         # Position i now holds the label originally at i+2; last 2 are ignored.
         torch.testing.assert_close(shifted[:, :-2], labels[:, 2:])
         self.assertTrue((shifted[:, -2:] == IGNORE_INDEX).all())
-
-    def test_shift_labels_drops_targets_across_a_document_boundary(self):
-        # Two documents of 4 in an 8-long sequence, so positions restart at 4.
-        labels = torch.arange(8).unsqueeze(0)
-        positions = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]])
-        shifted = MTPLoss._shift_labels(labels, 2, positions)
-        # Positions 2 and 3 would predict into the next document; 6 and 7 wrap.
-        self.assertEqual(
-            shifted[0].tolist(),
-            [2, 3, IGNORE_INDEX, IGNORE_INDEX, 6, 7, IGNORE_INDEX, IGNORE_INDEX],
-        )
-
-    def test_shift_labels_without_boundaries_matches_the_plain_roll(self):
-        labels = torch.arange(_SEQ_LEN).unsqueeze(0).expand(_BSZ, _SEQ_LEN).contiguous()
-        positions = torch.arange(_SEQ_LEN).unsqueeze(0).expand(_BSZ, _SEQ_LEN)
-        for k in (1, 2, 3):
-            torch.testing.assert_close(
-                MTPLoss._shift_labels(labels, k, positions.contiguous()),
-                MTPLoss._shift_labels(labels, k),
-            )
-
-    def test_pack_targets_round_trips_positions(self):
-        loss = self._make_loss([0.3])
-        labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        positions = torch.arange(_SEQ_LEN).unsqueeze(0).expand(_BSZ, _SEQ_LEN)
-        packed = loss.pack_targets(labels, {"positions": positions})
-        self.assertEqual(packed.shape, (_BSZ, 2, _SEQ_LEN))
-        torch.testing.assert_close(packed[:, 0], labels)
-        torch.testing.assert_close(packed[:, 1], positions.to(labels.dtype))
-        # Nothing to fold without positions, and a plain CE never folds.
-        torch.testing.assert_close(loss.pack_targets(labels, {}), labels)
-        torch.testing.assert_close(
-            ChunkedCELoss(ChunkedCELoss.Config(num_chunks=2)).pack_targets(
-                labels, {"positions": positions}
-            ),
-            labels,
-        )
 
 
 class TestMTPPipelineParallel(unittest.TestCase):
@@ -339,7 +422,7 @@ class TestMTPPipelineParallel(unittest.TestCase):
     modules in sequence and comparing to the unsplit forward.
     """
 
-    def test_fqn_split_places_mtp_in_last_stage(self):
+    def test_fqn_split_places_mtp_in_last_stage(self) -> None:
         from torchtitan.distributed.pipeline_parallel import (
             _generate_fqn_per_model_part,
             _partition_segments,
@@ -357,7 +440,7 @@ class TestMTPPipelineParallel(unittest.TestCase):
             _partition_segments(_make_tiny_decoder(0))[2], ["norm", "lm_head"]
         )
 
-        kwargs = dict(input_module_fqns=stem, output_module_fqns=output)
+        kwargs: dict[str, Any] = dict(input_module_fqns=stem, output_module_fqns=output)
         # Single stage gets everything including the heads.
         single = _generate_fqn_per_model_part(1, body, **kwargs)
         self.assertIn("mtp.layers.1", single[0])
@@ -374,7 +457,7 @@ class TestMTPPipelineParallel(unittest.TestCase):
         )
         self.assertTrue(all(not f.startswith("mtp") for s in no_mtp for f in s))
 
-    def test_carry_through_split_stages_matches_single(self):
+    def test_carry_through_split_stages_matches_single(self) -> None:
         """Splitting into PP stages and threading the embedding carry reproduces
         the unsplit MTP forward exactly."""
         from torchtitan.distributed.pipeline_parallel import (
@@ -389,7 +472,10 @@ class TestMTPPipelineParallel(unittest.TestCase):
         model._skip_lm_head = True
         tokens = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
 
-        reference = model(tokens)  # unsplit stacked output
+        reference = model(
+            tokens,
+            batch_metadata=make_batch_metadata(tokens),
+        )  # unsplit stacked output
         self.assertEqual(reference.shape, (num_mtp + 1, _BSZ, _SEQ_LEN, _DIM))
 
         stem, body, output, _ = _partition_segments(model)
@@ -400,14 +486,20 @@ class TestMTPPipelineParallel(unittest.TestCase):
         stage1 = _split_module(model, stage_fqns[1])
         for stage in (stage0, stage1):
             stage.train()
-            stage._skip_lm_head = True
+            cast(Any, stage)._skip_lm_head = True
 
         # First stage emits the (hidden, input_embeds) carry tuple ...
-        out0 = stage0(tokens)
+        out0 = stage0(
+            tokens,
+            batch_metadata=make_batch_metadata(tokens),
+        )
         self.assertIsInstance(out0, tuple)
         self.assertEqual(len(out0), 2)
         # ... which the last stage consumes to produce the stacked output.
-        out1 = stage1(*out0)
+        out1 = stage1(
+            *out0,
+            batch_metadata=make_batch_metadata(out0[0]),
+        )
         torch.testing.assert_close(out1, reference)
 
 
@@ -422,14 +514,14 @@ class TestMTPStateDictAdapter(unittest.TestCase):
             {"config": {"mtp": {"layers": [{"block": head, "repeat": 2}]}}},
         )
         cfg = spec.model
-        adapter = GiftMoEStateDictAdapter(cfg, None)
+        adapter = GiftMoEStateDictAdapter(cast(Any, cfg), None)
         model = cfg.build()
         model.init_states()
         sd = model.state_dict()
         mtp_sd = {k: v for k, v in sd.items() if k.startswith("mtp.")}
         return cfg, adapter, mtp_sd
 
-    def test_dense_round_trip(self):
+    def test_dense_round_trip(self) -> None:
         """to_hf -> from_hf recovers every MTP weight exactly (dense block)."""
         cfg, adapter, mtp_sd = self._adapter_and_mtp_sd(dense_head=True)
         n_main = len(cfg.layers)
@@ -449,7 +541,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         for k, v in mtp_sd.items():
             torch.testing.assert_close(back[k], v)
 
-    def test_main_expert_round_trip(self):
+    def test_main_expert_round_trip(self) -> None:
         """to_hf -> from_hf round-trips the main (non-MTP) MoE experts exactly.
 
         Regression guard for the adapter map matching the real ``GroupedExperts``
@@ -457,7 +549,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         map (the state introduced by #3425) KeyErrors here."""
         spec = load_model_spec("gift_moe/debugmodel.yaml")
         cfg = spec.model
-        adapter = GiftMoEStateDictAdapter(cfg, None)
+        adapter = GiftMoEStateDictAdapter(cast(Any, cfg), None)
         model = cfg.build()
         model.init_states()
         sd = model.state_dict()
@@ -469,7 +561,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         for k, v in main_experts.items():
             torch.testing.assert_close(back[k], v)
 
-    def test_grouped_expert_helpers_round_trip(self):
+    def test_grouped_expert_helpers_round_trip(self) -> None:
         """The shared ``_grouped_experts_{to,from}_hf`` helpers (used by both the
         main and MTP conversion paths) round-trip a grouped-expert weight on the
         offline path: split into per-expert HF tensors, then concat back."""
@@ -509,7 +601,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         for k, v in mtp_sd.items():
             torch.testing.assert_close(back[k], v)
 
-    def test_a_checkpoint_of_the_other_head_kind_is_rejected(self):
+    def test_a_checkpoint_of_the_other_head_kind_is_rejected(self) -> None:
         """The maps hold both kinds, so a mismatch would otherwise leave the head
         at its init (dense model, MoE checkpoint reads ``num_experts`` off None)."""
         for from_dense, into_dense in ((True, False), (False, True)):
@@ -520,7 +612,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     loader.from_hf(hf)
 
-    def test_eh_proj_half_swap(self):
+    def test_eh_proj_half_swap(self) -> None:
         """input_proj <-> eh_proj swaps the two input-feature halves (involution)."""
         _, adapter, mtp_sd = self._adapter_and_mtp_sd(dense_head=True)
         w = mtp_sd["mtp.layers.0.input_proj.weight"]
@@ -528,7 +620,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         self.assertFalse(torch.equal(w, swapped))
         torch.testing.assert_close(adapter._swap_eh_proj_halves(swapped), w)
 
-    def test_shared_clones_skipped_on_load(self):
+    def test_shared_clones_skipped_on_load(self) -> None:
         """HF embed_tokens / shared_head.head clones per MTP layer are dropped."""
         cfg, adapter, _ = self._adapter_and_mtp_sd(dense_head=True)
         n_main = len(cfg.layers)
@@ -538,7 +630,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         }
         self.assertEqual(adapter.from_hf(fake_hf), {})
 
-    def test_shared_clones_emitted_on_export(self):
+    def test_shared_clones_emitted_on_export(self) -> None:
         """to_hf emits per-MTP-layer embed_tokens / shared_head.head clones from
         the shared main tensors, so the exported HF checkpoint is loadable, and
         from_hf drops them again (full round trip)."""
@@ -565,7 +657,7 @@ class TestMTPStateDictAdapter(unittest.TestCase):
         for k, v in mtp_sd.items():
             torch.testing.assert_close(back_mtp[k], v)
 
-    def test_moe_block_expert_key_mapping(self):
+    def test_moe_block_expert_key_mapping(self) -> None:
         """MoE MTP block reuses the main expert convention under mtp.*.block.*."""
         _, adapter, _ = self._adapter_and_mtp_sd(dense_head=False)
         self.assertEqual(
@@ -588,7 +680,7 @@ class TestGift35MTP(unittest.TestCase):
         )
         return spec.model
 
-    def test_heads_are_mla_dense_blocks_with_gated_norms(self):
+    def test_heads_are_mla_dense_blocks_with_gated_norms(self) -> None:
         cfg = self._mtp_config()
         self.assertIsNotNone(cfg.mtp)
         self.assertEqual(len(cfg.mtp.layers), 2)
@@ -610,7 +702,7 @@ class TestGift35MTP(unittest.TestCase):
             ):
                 self.assertIsInstance(norm, GatedRMSNorm.Config)
 
-    def test_update_from_config_reaches_mtp_heads(self):
+    def test_update_from_config_reaches_mtp_heads(self) -> None:
         """The rope contract and the sharding plan both reach the MTP heads.
 
         A head is an ordinary block behind ``mtp.layers``, so anything the trunk
@@ -660,7 +752,7 @@ class TestGift35MTP(unittest.TestCase):
         for module_cfg in model_cfg.mtp.layers:
             self.assertEqual(module_cfg.block.attention.yarn_factor, 40.0)
 
-    def test_gdn_mtp_head_builds_and_shards(self):
+    def test_gdn_mtp_head_builds_and_shards(self) -> None:
         """A head may use GDN (linear) attention instead of MLA: the head is a
         config the caller writes, so swapping its attention is enough. The
         non-RoPE GDN attention gets no TP plan (like a trunk GDN layer) while the
@@ -684,7 +776,7 @@ class TestGift35MTP(unittest.TestCase):
             self.assertIsNotNone(module_cfg.final_norm.sharding_config)
             self.assertIsNotNone(module_cfg.block.feed_forward.w1.sharding_config)
 
-    def test_ep_mtp_experts_match_main_sharding(self):
+    def test_ep_mtp_experts_match_main_sharding(self) -> None:
         """A head given a MoE explicitly must have its experts sharded exactly
         like the main layers' (same mesh axes + placements), so the FSDP expert
         placement fn agrees with the params' EP-DTensor sharding (no mismatch).

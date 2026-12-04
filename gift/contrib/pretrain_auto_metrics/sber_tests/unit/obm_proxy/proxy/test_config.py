@@ -3,6 +3,7 @@ import os
 import pytest
 
 from node_runner.src.obm_proxy.proxy.config import (
+    EgressTarget,
     ProxySettings,
     env,
     env_bool,
@@ -109,6 +110,7 @@ class TestProxyConfigLoading:
             chat_completions_url="http://127.0.0.1:30000/v1/chat/completions",
             completions_url="http://127.0.0.1:30000/v1/completions",
             generate_url="http://127.0.0.1:30000/generate",
+            use_default_sampling_params=False,
         )
 
     def test_load_settings_applies_overrides_and_derived_fields(
@@ -128,9 +130,22 @@ class TestProxyConfigLoading:
         monkeypatch.setenv("OBM_PROXY_STATS_INTERVAL_SEC", "0")
         monkeypatch.setenv("OBM_PROXY_CHAT_HANDLERS_MODE", "opensource")
         monkeypatch.setenv("OBM_PROXY_LOGGING_LEVEL", "debug")
+        monkeypatch.setenv("OBM_PROXY_USE_DEFAULT_SAMPLING_PARAMS", "true")
+        monkeypatch.setenv(
+            "OBM_PROXY_EGRESS_TARGETS",
+            '{"terminal_bench": {"rli": {"url": "https://rli.test", "verify": true, "proxy_host": "127.0.0.2"}}}',
+        )
 
         settings = load_settings()
+        assert settings.use_default_sampling_params is True
 
+        assert settings.egress_targets == {
+            "terminal_bench": {
+                "rli": EgressTarget(
+                    "https://rli.test", verify=True, proxy_host="127.0.0.2"
+                )
+            }
+        }
         assert settings.sglang_port == 30123
         assert settings.reasoning_token_budget == 256
         assert settings.template_version_override == "v4"

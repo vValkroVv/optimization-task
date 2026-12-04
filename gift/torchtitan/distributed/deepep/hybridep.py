@@ -29,8 +29,10 @@ from torch.fx.experimental.symbolic_shapes import guard_or_true
 
 from torchtitan.distributed.deepep.capacity import non_blocking_buffer_capacity
 from torchtitan.distributed.deepep.fp8_state import FP8DispatchState
-from torchtitan.distributed.deepep.routing import gather_route_gradients
-from torchtitan.experiments.four_fusion.routing_metadata import indices_to_map
+from torchtitan.distributed.deepep.routing import (
+    gather_route_gradients,
+    indices_to_map,
+)
 from torchtitan.ops.float8.fp8_tensor import (
     bf16_grad_edge,
     Float8BlockwiseQTensor,
@@ -134,8 +136,9 @@ class DispatchHandle(CustomClassBase):
     the need for a global handle cache.
     """
 
-    def __init__(self, value=None):
+    def __init__(self, value=None, hidden_dim: int = 0):
         self.value = value
+        self.hidden_dim = hidden_dim
 
     def __eq__(self, other):
         if not isinstance(other, DispatchHandle):
@@ -156,6 +159,13 @@ class DispatchHandle(CustomClassBase):
 
 # make unvisible code inside handle for torch.compile
 register_opaque_type(DispatchHandle, typ="reference")
+
+
+def _pad_hidden(x: torch.Tensor, hidden_dim: int) -> torch.Tensor:
+    """Pad the hidden width and make the communication payload contiguous."""
+    if x.shape[1] != hidden_dim:
+        x = torch.nn.functional.pad(x, (0, hidden_dim - x.shape[1]))
+    return x.contiguous()
 
 
 @dataclass
@@ -277,6 +287,12 @@ def _dispatch_impl(
     """
     num_local_experts = num_experts // ep_size
 
+    model_dim = x.shape[1]
+    # FP8 scale TMA requires four 128-column blocks on the wire.
+    if use_fp8_dispatch:
+        x = _pad_hidden(x, (model_dim + 511) // 512 * 512)
+    else:
+        x = x.contiguous()
     group = dist.distributed_c10d._resolve_process_group(group_name)
     get_buffer(
         group=group,
@@ -302,7 +318,6 @@ def _dispatch_impl(
             pad_multiple=pad_multiple,
         )
     device = x.device
-    x = x if x.is_contiguous() else x.contiguous()
     if use_fp8_dispatch:
         from torchtitan.ops.float8.triton_kernels import row_quant_fn
 
@@ -310,18 +325,8 @@ def _dispatch_impl(
     else:
         hidden_in, scaling_factor = x, None
 
-    (
-        (
-            hidden,
-            probs,
-            recv_scale,
-            tokens_per_expert,
-            handle,
-        ),
-        weights_quantized,
-        _join_dispatch,
-    ) = _launch_on_comm_stream(
-        lambda: _buffer.dispatch_with_permute(
+    def dispatch():
+        return _buffer.dispatch_with_permute(
             hidden=hidden_in,
             routing_map=routing_map,
             probs=probs,
@@ -332,7 +337,14 @@ def _dispatch_impl(
             num_permuted_tokens=num_permuted_tokens,
             non_blocking=non_blocking,
             fuse_permute_dispatch=_fuse_permute_enabled(),
-        ),
+        )
+
+    (
+        (hidden, probs, recv_scale, tokens_per_expert, handle),
+        weights_quantized,
+        _join_dispatch,
+    ) = _launch_on_comm_stream(
+        dispatch,
         hidden_in,
         scaling_factor,
         routing_map,
@@ -350,7 +362,10 @@ def _dispatch_impl(
     # TODO: accumulate the flag into a GPU counter the metrics processor can read
     # at its own (already synchronizing) cadence.
 
-    dispatch_handle = DispatchHandle(value=handle)
+    dispatch_handle = DispatchHandle(value=handle, hidden_dim=x.shape[1])
+    if x.shape[1] != model_dim:
+        hidden = hidden[:, :model_dim].contiguous()
+        recv_scale = recv_scale[:, : model_dim // 128].contiguous()
 
     # csrc/hybrid_ep/executor/executor.cu:165
     # // Both paths: handle.tokens_per_expert is raw int32 on GPU.
@@ -383,23 +398,15 @@ def _dispatch_impl(
         hidden_grad_edge = bf16_grad_edge(
             hidden.shape[0], hidden.shape[1], device=device
         )
+        # The handle retains raw counts for combine's backward. Copy them so
+        # this custom-op output does not alias the opaque handle's buffer.
+        unpadded_tokens_per_expert = handle[7].to(
+            device=device, dtype=torch.int32, copy=True
+        )
     else:
         recv_scale = hidden.new_empty(0, dtype=torch.float32)
         hidden_grad_edge = hidden.new_empty(0)
-
-    # handle[7] of the fused layout is the scan kernel's tokens_per_expert, the
-    # counts HybridEP then pads in place -- the original, not something read
-    # back from the rounded numbers. The standalone layout is a different tuple
-    # with no unpadded counts at all. deep_ep/hybrid_ep_buffer.py
-    # (returned_handle), csrc/hybrid_ep/executor/executor.cu:127,150.
-    unpadded = handle[7] if _fuse_permute_enabled() else tokens_per_expert
-    # Copied because the handle keeps reading this buffer -- the fused dispatch
-    # kernel takes it as an input (executor.cu:279) and combine's backward
-    # replays that dispatch. Nothing writes to it today, so this holds an
-    # invariant the compiler cannot see: inside the graph the handle is opaque.
-    unpadded_tokens_per_expert = unpadded.to(
-        device=device, dtype=torch.int32, copy=True
-    )
+        unpadded_tokens_per_expert = hidden.new_empty(0, dtype=torch.int32)
 
     return (
         hidden,
@@ -496,7 +503,9 @@ def _dispatch_fake(
     padded_group_sizes_cpu = torch.empty(
         0 if non_blocking else num_local_experts, dtype=torch.int32, device="cpu"
     )
-    unpadded_tokens_per_expert = x.new_empty(num_local_experts, dtype=torch.int32)
+    unpadded_tokens_per_expert = x.new_empty(
+        num_local_experts if use_fp8_dispatch else 0, dtype=torch.int32
+    )
     return (
         hidden,
         scale,
@@ -524,7 +533,8 @@ def _combine_impl(
     if _buffer is None:
         raise RuntimeError("HybridEP buffer not initialized.")
 
-    x = x if x.is_contiguous() else x.contiguous()
+    model_dim = x.shape[1]
+    x = _pad_hidden(x, handle.hidden_dim)
     combined, _ = _run_on_comm_stream(
         lambda: _buffer.combine_with_unpermute(
             hidden=x,
@@ -533,7 +543,7 @@ def _combine_impl(
         ),
         x,
     )
-    return combined
+    return combined[:, :model_dim].contiguous()
 
 
 @_combine_impl.register_fake
@@ -570,7 +580,8 @@ def _dispatch_bwd_impl(
 
     # dispatch_with_permute asserts hidden.is_contiguous(); autograd hands back
     # non-contiguous grads often enough that deepep guards the same spots.
-    grad_combined = grad_combined.contiguous()
+    model_dim = grad_combined.shape[1]
+    grad_combined = _pad_hidden(grad_combined, handle.hidden_dim)
     if use_fp8_dispatch:
         from torchtitan.ops.float8.triton_kernels import row_quant_fn
 
@@ -596,6 +607,9 @@ def _dispatch_bwd_impl(
     # hybridep::dispatch's return -- functionalization drops the wrapper.
     if not use_fp8_dispatch:
         grad_scale = grad_x.new_empty(0, dtype=torch.float32)
+    elif grad_scale.shape[1] != model_dim // 128:
+        grad_scale = grad_scale[:, : model_dim // 128].contiguous()
+    grad_x = grad_x[:, :model_dim].contiguous()
     return grad_x, grad_scale
 
 
@@ -643,7 +657,8 @@ def _combine_bwd_impl(
 
     # combine_with_unpermute asserts hidden.is_contiguous(), and for probs both
     # is_contiguous() and dtype == kFloat32.
-    grad_hidden = grad_hidden.contiguous()
+    model_dim = grad_hidden.shape[1]
+    grad_hidden = _pad_hidden(grad_hidden, handle.hidden_dim)
     # An empty receiver can still own source tokens sent to another rank.
     # Keep the probs channel enabled to receive their routing-score gradients.
     probs_in = grad_probs.float().contiguous()
@@ -662,7 +677,7 @@ def _combine_bwd_impl(
         grad_probs_dense = torch.zeros(
             num_tokens, num_experts, device=grad_hidden.device, dtype=torch.float32
         )
-    return grad_x, grad_probs_dense
+    return grad_x[:, :model_dim].contiguous(), grad_probs_dense
 
 
 @_combine_bwd_impl.register_fake
@@ -895,6 +910,9 @@ def get_buffer(
     """
     global _buffer, _buffer_use_fp8, _buffer_num_sms
 
+    # Pre-initialization and lazy dispatch must allocate the same wire layout.
+    if use_fp8_dispatch:
+        hidden_dim = (hidden_dim + 511) // 512 * 512
     # The JIT template's static assert needs capacity % 64 == 0; unrounded
     # lazy growth lands on 16-aligned counts and fails nvcc.
     max_tokens_per_rank = (max(num_tokens, _reserved_tokens_per_rank) + 63) // 64 * 64
@@ -952,6 +970,8 @@ def dispatch_tokens(
 ) -> tuple[torch.Tensor, torch.Tensor, DispatchState]:
     """Dispatch tokens to experts via HybridEP all-to-all.
 
+    Source padding must already have expert IDs of -1 and zero routing weights.
+
     Args:
         hidden_states: [num_tokens, hidden_dim]
         selected_experts_indices: [num_tokens, top_k]
@@ -964,8 +984,8 @@ def dispatch_tokens(
             float in (0, 1] = non-blocking mode; pre-sizes the permute output
             tensor as num_tokens × ep_size × min(num_local_experts, top_k) × cf,
             aligned to pad_multiple.
-        pad_multiple: Pad per-expert token groups to this multiple (e.g. 32 for
-            MXFP8). None means no padding.
+        pad_multiple: FP8 alignment for per-expert token groups. BF16 accepts
+            only None or 1 (no padding).
 
     Returns:
         (permuted_hidden, tokens_per_expert, state)

@@ -78,8 +78,15 @@ class MultiModalCollator:
     def collate_text(
         self,
         batch: list[dict[str, Any]],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Process text inputs, labels, and positions from batch."""
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Process text and preserve physical lengths through padding."""
         # Pad sequences to the longest in the batch
         input_ids = pad_sequence(
             [s["input_ids"] for s in batch],
@@ -131,7 +138,30 @@ class MultiModalCollator:
                 value=0,
             )
 
-        return input_ids[:, :-1], labels[:, 1:], positions[:, :-1]
+        lengths = [sample["input_ids"].shape[0] for sample in batch] + [0] * (
+            self.batch_size - len(batch)
+        )
+        token_mask = None
+        if any(length < self.seq_len for length in lengths):
+            lengths_tensor = torch.tensor(
+                lengths, dtype=torch.int64, device=input_ids.device
+            )
+            token_mask = (
+                torch.arange(self.seq_len, device=input_ids.device)[None, :]
+                < lengths_tensor[:, None]
+            )
+        token_labels_mask = labels[:, :-1] != IGNORE_INDEX
+        if token_mask is not None:
+            token_labels_mask &= token_mask
+        raw_counts = token_labels_mask.sum(dim=-1, dtype=torch.int64)
+        return (
+            input_ids[:, :-1],
+            labels[:, 1:],
+            positions[:, :-1],
+            token_mask,
+            token_labels_mask,
+            raw_counts,
+        )
 
     def __call__(
         self, batch: list[dict[str, Any]]
@@ -172,10 +202,15 @@ class MultiModalCollator:
             self.collate_images(all_videos) if all_videos else (None, None)
         )
 
-        input_ids, labels, positions = self.collate_text(batch)
+        input_ids, labels, positions, token_mask, token_labels_mask, raw_counts = (
+            self.collate_text(batch)
+        )
         input_dict = {
             "input": input_ids,
             "positions": positions,
+            "token_mask": token_mask,
+            "token_labels_mask": token_labels_mask,
+            "pre_shift_target_counts": raw_counts,
             "pixel_values": patches,
             "grid_thw": grids,
             "pixel_values_videos": video_patches,

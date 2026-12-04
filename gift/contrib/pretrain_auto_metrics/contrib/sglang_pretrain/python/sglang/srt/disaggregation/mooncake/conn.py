@@ -1829,6 +1829,7 @@ class MooncakeKVSender(CommonKVSender):
             elif status == KVPoll.Bootstrapping:
                 timeout_result = self._check_bootstrap_timeout()
                 if timeout_result is not None:
+                    self.trace_ctx.trace_req_finish()
                     return timeout_result
 
             return status

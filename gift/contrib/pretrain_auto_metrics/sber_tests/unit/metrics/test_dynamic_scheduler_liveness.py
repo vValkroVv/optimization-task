@@ -4,7 +4,11 @@ import time
 
 import pytest
 
-from node_runner.src.metrics.metrics_manager import EVALUATED, DynamicScheduler
+from node_runner.src.metrics.metrics_manager import (
+    EVALUATED,
+    DynamicScheduler,
+    PendingOp,
+)
 from sber_tests.unit.metrics.scheduler_fakes import (
     BUSY,
     IDLE,
@@ -169,6 +173,101 @@ def test_failed_down_is_not_retried_and_the_scheduler_finishes(log):
 
     assert log.of("down") == [("down", EVALUATED, ((0,), (1,)))]
     assert_clean_finish(log)
+
+
+@pytest.mark.parametrize("failed_start", [False, True])
+def test_pd_stop_quarantine_is_recovered_only_after_confirmation(log, failed_start):
+    class OpLog(FakeOpLog):
+        group_stopped = False
+
+        def _ok(self, action, key, unit):
+            if action == "is_stopped":
+                return self.group_stopped
+            return super()._ok(action, key, unit)
+
+    anchor = units((0, 2))[0]
+    engine = FakeEngine(log, EVALUATED, [anchor])
+    op_log = OpLog(log, fail={("down", EVALUATED, anchor.ranks)})
+    scheduler = DynamicScheduler(op_log, {EVALUATED: engine}, [])
+    if failed_start:
+        scheduler._attach(
+            scheduler._slots[EVALUATED],
+            [PendingOp(EVALUATED, anchor, None, succeeded=False)],
+        )
+    else:
+        scheduler._slots[EVALUATED].up = [anchor]
+        scheduler._release({EVALUATED: [anchor]})
+
+    scheduler._recheck_stops()
+    assert not scheduler._placeable(nodes(0)[0])
+    assert not scheduler._placeable(nodes(2)[0])
+
+    op_log.group_stopped = True
+    scheduler._recheck_stops()
+    assert scheduler._placeable(anchor) is not failed_start
+    assert log.of("down") == [("down", EVALUATED, ((0, 2),))]
+    if not failed_start:
+        scheduler._grow({"judge": [anchor]})
+        assert log.of("up", key="judge") == [("up", "judge", ((0, 2),))]
+
+
+@pytest.mark.parametrize("eventually_stopped", [False, True])
+def test_pending_judge_waits_for_stop_recovery_or_its_deadline(
+    log, monkeypatch, eventually_stopped
+):
+    class OpLog(FakeOpLog):
+        probes = 0
+
+        def _ok(self, action, key, unit):
+            if action == "is_stopped":
+                self.probes += 1
+                return eventually_stopped and self.probes >= 2
+            return super()._ok(action, key, unit)
+
+    monkeypatch.setattr(DynamicScheduler, "DRAIN_TIMEOUT_SECONDS", 0.1)
+    fakes = engines(
+        FakeEngine(log, EVALUATED, nodes(0)),
+        FakeEngine(log, "judge", nodes(0)),
+    )
+    generate = task(log, "generate", (EVALUATED,))
+    score = task(log, "score", ("judge",), after=generate)
+    op_log = OpLog(log, fail={("down", EVALUATED, (0,))})
+
+    run_scheduler(op_log, fakes, [generate, score])
+
+    assert score.state == ("done" if eventually_stopped else "failed")
+    assert log.started() == (
+        ["generate", "score"] if eventually_stopped else ["generate"]
+    )
+    assert log.of("down", key=EVALUATED) == [("down", EVALUATED, ((0,),))]
+    assert_clean_finish(log)
+
+
+def test_recovering_one_unit_keeps_the_other_pending_stop(log):
+    class OpLog(FakeOpLog):
+        stopped = {(0,)}
+
+        def _ok(self, action, key, unit):
+            if action == "is_stopped":
+                return unit.ranks in self.stopped
+            return super()._ok(action, key, unit)
+
+    workers = nodes(0, 1)
+    op_log = OpLog(log, fail={("down", EVALUATED, unit.ranks) for unit in workers})
+    scheduler = DynamicScheduler(
+        op_log, engines(FakeEngine(log, EVALUATED, workers)), []
+    )
+    scheduler._slots[EVALUATED].up = workers.copy()
+    scheduler._release({EVALUATED: workers})
+
+    scheduler._recheck_stops()
+    assert scheduler._placeable(workers[0]) is True
+    assert scheduler._placeable(workers[1]) is False
+
+    op_log.stopped.add((1,))
+    scheduler._recheck_stops()
+    assert scheduler._placeable(workers[1]) is True
+    assert log.of("down") == [("down", EVALUATED, ((0,), (1,)))]
 
 
 @pytest.mark.usefixtures("no_cooldown")

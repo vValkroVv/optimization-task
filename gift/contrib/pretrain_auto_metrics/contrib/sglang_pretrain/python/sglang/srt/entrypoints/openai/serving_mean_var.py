@@ -1,4 +1,6 @@
+import hashlib
 import json
+import math
 import uuid
 from pathlib import Path
 
@@ -39,10 +41,29 @@ class OpenAIServingMeanVar(OpenAIServingBase):
         }
         if tokenizer_manager.is_generation:
             raise ValueError("Mean-Var requires --is-embedding")
-        if tokenizer_manager.model_config.context_len < self.protocol["max_length"]:
-            raise ValueError(
-                "Mean-Var context-length is smaller than protocol.max_length"
-            )
+        self.protocol["max_length"] = tokenizer_manager.model_config.context_len
+        self.baseline_rewards = {}
+        if cache_path := tokenizer_manager.server_args.mean_var_baseline_cache:
+            cache = json.loads(Path(cache_path).read_text())
+            manifest = json.loads((checkpoint / "export_manifest.json").read_text())
+            identity = {
+                "output_shards_sha256": manifest["output_shards_sha256"],
+                "runtime_sha256": {
+                    name: self.protocol["runtime_sha256"][name]
+                    for name in ("config.json", "mean_var_head.safetensors")
+                },
+                "sigma_floor": self.protocol["sigma_floor"],
+            }
+            if not identity["output_shards_sha256"] or cache["model"] != identity:
+                raise ValueError("Mean-Var baseline cache belongs to a different model")
+            self.baseline_rewards = cache["rewards"]
+            if any(
+                len(row) != 2
+                or not all(math.isfinite(value) for value in row)
+                or row[1] < self.protocol["sigma_floor"]
+                for row in self.baseline_rewards.values()
+            ):
+                raise ValueError("Mean-Var baseline cache contains invalid rewards")
 
     def _request_id_prefix(self):
         return "chatcmpl-"
@@ -117,8 +138,19 @@ class OpenAIServingMeanVar(OpenAIServingBase):
         request, results, is_batch, received_time = processed_request
         prompt_tokens = 0
         if tokenized:
+            cached = [
+                self.baseline_rewards.get(
+                    hashlib.sha256(json.dumps(pair[0]).encode()).hexdigest()
+                )
+                for _, pair in tokenized
+            ]
+            inputs = [
+                ids
+                for (_, pair), baseline in zip(tokenized, cached)
+                for ids in (pair if baseline is None else pair[1:])
+            ]
             adapted = EmbeddingReqInput(
-                input_ids=[ids for _, pair in tokenized for ids in pair],
+                input_ids=inputs,
                 priority=request.priority,
                 routing_key=self.extract_routing_key(raw_request),
                 received_time=received_time,
@@ -126,14 +158,16 @@ class OpenAIServingMeanVar(OpenAIServingBase):
             rows = await self.tokenizer_manager.generate_request(
                 adapted, raw_request
             ).__anext__()
-            if not isinstance(rows, list) or len(rows) != 2 * len(tokenized):
+            if not isinstance(rows, list) or len(rows) != len(inputs):
                 raise RuntimeError("Mean-Var backend returned incomplete embeddings")
             prompt_tokens = sum(
                 row["meta_info"].get("prompt_tokens", 0) for row in rows
             )
-            for offset, (index, _) in enumerate(tokenized):
+            rows = iter(rows)
+            for (index, _), baseline in zip(tokenized, cached):
                 outputs = [
-                    row["embedding"] for row in rows[2 * offset : 2 * offset + 2]
+                    next(rows)["embedding"] if baseline is None else baseline,
+                    next(rows)["embedding"],
                 ]
                 results[index] = {
                     **decode_pair(outputs, self.protocol),

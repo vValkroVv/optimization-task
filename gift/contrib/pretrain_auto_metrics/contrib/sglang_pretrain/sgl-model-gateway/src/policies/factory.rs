@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::{
     BucketConfig, BucketPolicy, CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy,
-    LoadBalancingPolicy, ManualConfig, ManualPolicy, PowerOfTwoPolicy, PrefixHashConfig,
-    PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
+    LeastTokensPolicy, LoadBalancingPolicy, ManualConfig, ManualPolicy, PowerOfTwoPolicy,
+    PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
 };
 use crate::config::PolicyConfig;
 
@@ -16,6 +16,7 @@ impl PolicyFactory {
     /// Create a policy from configuration
     pub fn create_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
         match config {
+            PolicyConfig::LeastTokens => Arc::new(LeastTokensPolicy::new()),
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
@@ -76,6 +77,7 @@ impl PolicyFactory {
     /// Create a policy by name (for dynamic loading)
     pub fn create_by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
+            "least_tokens" => Some(Arc::new(LeastTokensPolicy::new())),
             "random" => Some(Arc::new(RandomPolicy::new())),
             "round_robin" | "roundrobin" => Some(Arc::new(RoundRobinPolicy::new())),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
@@ -94,6 +96,26 @@ impl PolicyFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn least_tokens_config_round_trip_and_factory() {
+        let config: PolicyConfig = serde_json::from_str(r#"{"type":"least_tokens"}"#).unwrap();
+        assert_eq!(config.name(), "least_tokens");
+        assert_eq!(
+            PolicyFactory::create_from_config(&config).name(),
+            "least_tokens"
+        );
+        assert_eq!(
+            PolicyFactory::create_by_name("least_tokens")
+                .unwrap()
+                .name(),
+            "least_tokens"
+        );
+        assert_eq!(
+            serde_json::to_string(&config).unwrap(),
+            r#"{"type":"least_tokens"}"#
+        );
+    }
 
     #[tokio::test]
     async fn test_create_from_config() {

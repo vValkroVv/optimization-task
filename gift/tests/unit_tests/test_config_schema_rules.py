@@ -197,7 +197,7 @@ def test_no_field_defaults_to_an_abstract_family_base():
     assert _run("fields_defaulting_to_abstract_family_bases") == []
 
 
-def test_only_model_spec_and_documented_fp8_flags_are_set_programmatically():
+def test_only_documented_runtime_fields_are_set_programmatically():
     """``init=False`` takes a field off the YAML surface, so the set is pinned."""
     found = _run("non_init_fields")
     assert [f for f in found if f.endswith(".model_spec")] == [
@@ -248,7 +248,11 @@ def test_only_model_spec_and_documented_fp8_flags_are_set_programmatically():
             assert field.metadata["config_source"] == f"fp8.{source}"
             assert field_types[name] == fp8_types[source]
             expected.add(f"{cls.__module__}.{cls.__qualname__}.{name}")
-    # Runtime trees are separate schemas. No other hidden schema state is allowed.
+    # Tokenizer EOS is bound before model construction, outside the YAML surface.
+    expected.add(
+        "torchtitan.config.schema.models.common.embeddings.token_embeddings.EmbeddingConfig._tokenizer_eos_id"
+    )
+    # Runtime trees are separate schemas; only documented hidden state is allowed.
     assert {name for name in found if not name.endswith(".model_spec")} == expected
 
 

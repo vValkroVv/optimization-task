@@ -55,6 +55,7 @@ class _FakeHttpTokenizerManager:
 
     def __init__(self, loads):
         self.loads = loads
+        self.server_args = SimpleNamespace(dp_size=len(loads))
 
     async def get_loads(self, include=None, dp_rank=None):
         results = []

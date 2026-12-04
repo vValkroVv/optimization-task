@@ -119,7 +119,16 @@ def test_interleaved_sources_prepare_serialize_decode_and_save(tmp_path, loader_
     reloaded = prepare_document(load_raw_document(path))
     assert reloaded.trainer_config.dataloader == loader
     result = run_pre_submit(path)
-    assert result.ok, result.report.issues
+    if loader_data["type"] == "hf_chat_interleaved":
+        assert [(issue.path, issue.message) for issue in result.report.errors] == [
+            (
+                "dataloader.type",
+                "HF chat SFT is unsupported; use streaming_text with "
+                "sft_mode=True and stored tokens/labels",
+            )
+        ]
+    else:
+        assert result.ok, result.report.issues
 
     prepared.trainer_config.dump_folder = str(tmp_path / "launch")
     loaded = LoadedConfig(

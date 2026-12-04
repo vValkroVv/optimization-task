@@ -7,6 +7,8 @@ from torchtitan.models.common.attention import FusedQKVLinear, QKVLinear
 from torchtitan.models.qwen3.sharding import set_qwen3_sharding_config
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
 
+from torchtitan.protocols.batch import BatchMetadata
+
 
 def _moe_model_config(*, fuse_qkv: bool):
     """A debugmodel_moe-shaped config, two layers, with the chosen Q/K/V."""
@@ -41,7 +43,12 @@ def test_fused_moe_model_shards_and_runs():
 
     model = config.build()
     tokens = torch.randint(0, config.tok_embeddings.num_embeddings, (2, 16))
-    assert model(tokens).shape == (2, 16, config.lm_head.out_features)
+    assert model(
+        tokens,
+        batch_metadata=BatchMetadata(
+            token_mask=torch.ones_like(tokens, dtype=torch.bool)
+        ),
+    ).shape == (2, 16, config.lm_head.out_features)
 
 
 def test_fused_moe_state_dict_round_trips_through_hf():

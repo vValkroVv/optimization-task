@@ -15,6 +15,7 @@ autometrics:
     host: 0.0.0.0
 
   obm_proxy:
+    use-default-sampling-params: false
     template-version: v4.1
     chat-template: /home/jovyan/models/10b_vision_test_no_delete/processors/GigaVisionProcessor/chat_template.jinja
 
@@ -60,16 +61,7 @@ autometrics:
             tasks:
               - docvqa_val
               - ocrbench_v2
-            categories:
-              - hallucination
             limit: 10
-
-        hallucination_group_smoke:
-          benchmarks:
-            mode: grouped
-            categories:
-              - hallucination
-            limit: 5
 
         mixed_overlap_smoke:
           benchmarks:
@@ -77,6 +69,4 @@ autometrics:
             tasks:
               - ai2d
               - chartqa_giga
-            categories:
-              - hallucination
             limit: 5

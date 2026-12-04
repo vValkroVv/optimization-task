@@ -10,11 +10,15 @@ class AutometricsJobLLMF(AutometricsJob):
     def llm_f_root(self) -> Path:
         return Path(__file__).absolute().parent.parent.parent.parent.parent.parent
 
+    @property
+    def pam_root(self) -> Path:
+        return self.llm_f_root / "contrib" / "pretrain_auto_metrics"
+
     def _script(self) -> str:
         if self.submission_type == "slurm":
-            return f"cd {self.llm_f_root}/contrib/pretrain_auto_metrics/node_runner && python3 node_runner.py --checkpoint {self.checkpoint_dir} --mode {self.mode}"
+            return f"cd {self.pam_root}/node_runner && python3 node_runner.py --checkpoint {self.checkpoint_dir} --mode {self.mode}"
         else:
-            return f"--wdir {self.llm_f_root}/contrib/pretrain_auto_metrics/node_runner python3 node_runner.py --checkpoint {self.checkpoint_dir} --mode {self.mode}"
+            return f"--wdir {self.pam_root}/node_runner python3 node_runner.py --checkpoint {self.checkpoint_dir} --mode {self.mode}"
 
     def _external_code_libraries(self) -> list[str]:
         no_sglang_libs = [

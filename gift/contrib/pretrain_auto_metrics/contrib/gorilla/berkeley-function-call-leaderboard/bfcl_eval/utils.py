@@ -1,6 +1,5 @@
 import json
 import os
-import hashlib
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -26,11 +25,10 @@ def _get_file_lock(filepath: str) -> FileLock:
     """
     Get a file lock for a given file path.
     This function returns a cross-process file lock (using the `filelock` library) to prevent multiple
-    processes or threads from writing to the same target file at the same time. All lock files are
-    colocated in the hidden directory `LOCK_DIR` so they don’t clutter the actual data folders.
+    processes or threads from writing to the same target file at the same time. Locks live next
+    to their target files so independent measurements do not need to write to the shared package.
     """
-    digest = hashlib.sha1(os.path.abspath(filepath).encode()).hexdigest()
-    lock_path = str(LOCK_DIR / f"{digest}.lock")
+    lock_path = os.path.abspath(filepath) + ".lock"
     with _FILE_LOCK_REGISTRY_LOCK:
         lock = _FILE_LOCK_REGISTRY.get(lock_path)
         if lock is None:
@@ -392,8 +390,8 @@ def clean_invalid_json_lines_in_file(path: Path, *, dry_run: bool = False) -> in
     Returns the number of lines removed.
     """
     with _get_file_lock(path):
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        lines = raw.splitlines(keepends=True)
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            lines = stream.readlines()
         kept: list[str] = []
         deleted = 0
         for line in lines:
@@ -402,6 +400,8 @@ def clean_invalid_json_lines_in_file(path: Path, *, dry_run: bool = False) -> in
             else:
                 deleted += 1
         if deleted and not dry_run:
+            if kept and not kept[-1].endswith("\n"):
+                kept[-1] += "\n"
             path.write_text("".join(kept), encoding="utf-8")
         return deleted
 
@@ -454,6 +454,10 @@ def sort_file_content_by_id(file_path: Path) -> None:
             write_list_of_dicts_to_file(file_path, sorted_entries, use_lock=False)
 
 
+def is_failed_result(entry: dict) -> bool:
+    return bool(entry.get("traceback") or entry.get("infrastructure_error"))
+
+
 def load_dataset_entry(
     test_category: str,
     include_prereq: bool = True,
@@ -472,12 +476,12 @@ def load_dataset_entry(
     elif is_web_search(test_category):
         # Web search categories
         file_name = f"{VERSION_PREFIX}_web_search.json"
-        all_entries = load_file(PROMPT_PATH / file_name)
+        all_entries = load_file(PROMPT_PATH / file_name, use_lock=False)
         all_entries = process_web_search_test_case(all_entries, test_category)
 
     elif is_memory(test_category):
         # Memory categories
-        all_entries = load_file(PROMPT_PATH / f"{VERSION_PREFIX}_memory.json")
+        all_entries = load_file(PROMPT_PATH / f"{VERSION_PREFIX}_memory.json", use_lock=False)
         for scenario in MEMORY_SCENARIO_NAME:
             all_entries = process_memory_test_case(
                 all_entries, test_category, scenario, include_prereq=include_prereq
@@ -486,7 +490,7 @@ def load_dataset_entry(
     else:
         # All other categories, we don't need any special handling
         file_name = f"{VERSION_PREFIX}_{test_category}.json"
-        all_entries = load_file(PROMPT_PATH / file_name)
+        all_entries = load_file(PROMPT_PATH / file_name, use_lock=False)
 
     all_entries = process_agentic_test_case(all_entries)
     all_entries = populate_test_cases_with_predefined_functions(all_entries)
@@ -506,13 +510,19 @@ def load_ground_truth_entry(test_category: str) -> list[dict]:
         return load_format_sensitivity_ground_truth_entry()
 
     elif is_memory(test_category):
-        return load_file(POSSIBLE_ANSWER_PATH / f"{VERSION_PREFIX}_memory.json")
+        return load_file(
+            POSSIBLE_ANSWER_PATH / f"{VERSION_PREFIX}_memory.json", use_lock=False
+        )
 
     elif is_web_search(test_category):
-        return load_file(POSSIBLE_ANSWER_PATH / f"{VERSION_PREFIX}_web_search.json")
+        return load_file(
+            POSSIBLE_ANSWER_PATH / f"{VERSION_PREFIX}_web_search.json", use_lock=False
+        )
 
     else:
-        return load_file(POSSIBLE_ANSWER_PATH / f"{VERSION_PREFIX}_{test_category}.json")
+        return load_file(
+            POSSIBLE_ANSWER_PATH / f"{VERSION_PREFIX}_{test_category}.json", use_lock=False
+        )
 
 
 def write_list_of_dicts_to_file(filename, data, subdir=None, use_lock: bool = True) -> None:
@@ -780,7 +790,8 @@ def process_memory_test_case(
     all_test_cases = []
 
     pre_req_entries = load_file(
-        MEMORY_PREREQ_CONVERSATION_PATH / f"memory_{memory_scenario_name}.json"
+        MEMORY_PREREQ_CONVERSATION_PATH / f"memory_{memory_scenario_name}.json",
+        use_lock=False,
     )
 
     backend_type = extract_memory_backend_type(test_category)
@@ -836,7 +847,8 @@ def populate_test_cases_with_predefined_functions(test_cases: list[dict]) -> lis
         for func_collection in involved_classes:
             # func_doc is a list of dict
             func_doc = load_file(
-                MULTI_TURN_FUNC_DOC_PATH / MULTI_TURN_FUNC_DOC_FILE_MAPPING[func_collection]
+                MULTI_TURN_FUNC_DOC_PATH / MULTI_TURN_FUNC_DOC_FILE_MAPPING[func_collection],
+                use_lock=False,
             )
             entry["function"].extend(func_doc)
 

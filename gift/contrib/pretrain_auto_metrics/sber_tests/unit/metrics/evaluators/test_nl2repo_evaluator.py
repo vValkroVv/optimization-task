@@ -201,7 +201,7 @@ class TestRun:
         calls: list[str] = []
 
         class FakeSubprocessManager:
-            def __init__(self, cmd, log, cwd, run_name, env):
+            def __init__(self, cmd, log, cwd, run_name, env, timeout=None):
                 calls.append("init")
                 assert cmd == evaluator._build_cmd()
                 assert log == evaluator.log_file
@@ -247,7 +247,7 @@ class TestRun:
         payload["complete"] = False
 
         class FakeSubprocessManager:
-            def __init__(self, cmd, log, cwd, run_name, env):
+            def __init__(self, cmd, log, cwd, run_name, env, timeout=None):
                 pass
 
             def start(self):

@@ -50,6 +50,7 @@ def _check_group_timeouts(rank, world_size, store_path, pp, tp, cp, timeout):
             context_parallel_degree=cp,
         )
         with (
+            mock.patch("torch._C._get_accelerator", return_value=torch.device("cpu")),
             mock.patch("torchtitan.distributed.parallel_dims.device_type", "cpu"),
             mock.patch(
                 "torchtitan.distributed.utils.init_distributed", return_value=world_size
@@ -152,6 +153,7 @@ def _check_epoch_wait(rank, store_path, old_timeout, loaded_step, scale):
 
         trainer.train_step = train_step
         with (
+            mock.patch("torch._C._get_accelerator", return_value=torch.device("cpu")),
             mock.patch("torchtitan.distributed.parallel_dims.device_type", "cpu"),
             mock.patch("torchtitan.distributed.utils.init_distributed", return_value=2),
             mock.patch(

@@ -5,32 +5,37 @@ dataset_kwargs:
   data_files:
     train: class_violations_low_mcq.json
 
-validation_split: train
+test_split: train
+process_docs: !function utils.process_class_low
 
 output_type: generate_until
 
-doc_to_text: "Ты — эксперт по юриспруденции и логическому анализу.\nТебе даны:\n1) статья;\n2) текст статьи;\n3) ситуация.\nПроанализируй данные и выбери, нарушает ли описанная ситуация статью.\n\nСтатья:\n{{article}}\n\nТекст статьи:\n{{clause}}\n\nСитуация:\n{{situation}}\n\nВарианты ответа:\nA) {{options[0]}}\nB) {{options[1]}}\nC) {{options[2]}}\n\nОтветь ТОЛЬКО буквой: A, B или C.\nНе пиши ничего кроме буквы.\n\n{{answer_key}}"
+description: "Ты — эксперт по юриспруденции и логическому анализу. Тебе даны статья, текст статьи и ситуация.\nОпредели смысловой класс:\n- \"Да\": статья применима к ситуации и в ситуации есть нарушение или несоблюдение требований статьи.\n- \"Нет\": статья применима к ситуации, но нарушения требований статьи нет.\n- \"Не применимо\": статья по предмету регулирования не относится к ситуации.\nЗатем выбери букву варианта (A, B или C), в котором стоит этот класс.\n\n"
+doc_to_text: "Статья:\n{{article}}\n\nТекст статьи:\n{{clause}}\n\nСитуация:\n{{situation}}\n\nВарианты ответа:\nA) {{options[0]}}\nB) {{options[1]}}\nC) {{options[2]}}\nОтвет:"
 doc_to_target: "{{answer_key}}"
 
-num_fewshot: 0
+num_fewshot: 4
+fewshot_config:
+  sampler: first_n
+  samples: !function utils.class_low_fewshot
 repeats: 1
 
 generation_kwargs:
   until:
+    - "\n"
     - "</s>"
     - "<|im_end|>"
     - "<|eot_id|>"
-
-  max_gen_toks: 10
+  max_gen_toks: 5
   do_sample: false
   temperature: 0
   top_p: 0.95
 
 filter_list:
-  - name: extract_abc_k
+  - name: extract
     filter:
       - function: regex
-        regex_pattern: '(?is)\b([ABC])\b'
+        regex_pattern: '(?is)\b([ABCАВС])\b'
       - function: take_first_k
         k: 1
 process_results: !function utils.process_results_passk_mcq
@@ -40,7 +45,5 @@ metric_list:
     aggregation: mean
     higher_is_better: true
 
-
-
 metadata:
-  version: 1.0
+  version: 2.0

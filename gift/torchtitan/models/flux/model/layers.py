@@ -6,12 +6,13 @@
 
 # imported from black-forest-labs/FLUX
 import math
-from typing import TypeAlias
 from dataclasses import dataclass
+from typing import TypeAlias
 
 import torch
 from einops import rearrange
-from torch import nn, Tensor
+from torch import Tensor, nn
+
 from torchtitan.config.schema.models.common.validation import require_completed
 from torchtitan.config.schema.models.flux.model.layers import (
     DoubleStreamBlockConfig,
@@ -28,6 +29,13 @@ from torchtitan.models.common.nn_modules import GELU, SiLU
 from torchtitan.models.common.norms import LayerNorm
 from torchtitan.protocols.blocks import Block
 from torchtitan.protocols.module import Module, Sequential
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    MatrixSplitSpec,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 
 def rope(pos: Tensor, dim: int, theta: int) -> Tensor:
@@ -130,7 +138,29 @@ class QKNorm(Module):
         return q.to(v), k.to(v)
 
 
-class SelfAttention(Module):
+class SelfAttention(Module, IOptimSpecProvider):
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        qkv_split = output_split = None
+        if options.head_split_grouping is not None:
+            if options.head_split_group_size != 1:
+                raise ValueError(
+                    "Packed Flux QKV splitting requires head_split_group_size=1"
+                )
+            head_dim = self.qkv.out_features // (3 * self.num_heads)
+            qkv_split = MatrixSplitSpec(
+                1, sub_splits=(head_dim,) * (3 * self.num_heads)
+            )
+            if options.head_split_output_projection:
+                output_split = MatrixSplitSpec(
+                    self.num_heads, dim=1, group_size=options.head_split_group_size
+                )
+        return ModuleOptimSpec(
+            policies=(
+                OptimParamSpec("qkv.weight", "muon", qkv_split),
+                OptimParamSpec("proj.weight", "muon", output_split),
+            )
+        )
+
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = SelfAttentionConfig
 
@@ -290,11 +320,38 @@ class DoubleStreamBlock(Block):
         return img, txt
 
 
-class SingleStreamBlock(Block):
+class SingleStreamBlock(Block, IOptimSpecProvider):
     """
     A DiT block with parallel linear layers as described in
     https://arxiv.org/abs/2302.05442 and adapted modulation interface.
     """
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        input_split = output_split = None
+        if options.head_split_grouping is not None:
+            if options.head_split_group_size != 1:
+                raise ValueError(
+                    "Packed Flux attention/MLP splitting requires head_split_group_size=1"
+                )
+            head_dim = self.hidden_size // self.num_heads
+            input_split = MatrixSplitSpec(
+                1,
+                sub_splits=(
+                    (head_dim,) * (3 * self.num_heads) + (self.mlp_hidden_dim,)
+                ),
+            )
+            if options.head_split_output_projection:
+                output_split = MatrixSplitSpec(
+                    1,
+                    dim=1,
+                    sub_splits=((head_dim,) * self.num_heads + (self.mlp_hidden_dim,)),
+                )
+        return ModuleOptimSpec(
+            policies=(
+                OptimParamSpec("linear1.weight", "muon", input_split),
+                OptimParamSpec("linear2.weight", "muon", output_split),
+            )
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = SingleStreamBlockConfig

@@ -80,6 +80,8 @@ We look forward to your contributions!
     - convert original Llama 3 checkpoints into the expected DCP format
     - estimate FSDP/HSDP memory usage without materializing the model
     - run distributed inference with Tensor Parallel
+20. [Module-owned Muon support](docs/muon_module_contract.md): parameter policies,
+    matrix layouts, extension examples, and runtime behavior.
 
 We report [performance](benchmarks/llama3_h100_202412_torchtitan.md) on up to 512 GPUs, and verify [loss converging](docs/converging.md) correctness of various techniques.
 

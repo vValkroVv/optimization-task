@@ -6,6 +6,8 @@
 
 import torch
 
+from torchtitan.protocols.batch import BatchMetadata
+
 
 def multinomial_sample_one(
     probs: torch.Tensor, rng: torch.Generator | None = None
@@ -38,7 +40,7 @@ def generate_next_token(
     top_k: int | None = None,
     rng: torch.Generator | None = None,
 ) -> torch.Tensor:
-    logits = model(x)  # (B, T, vocab_size)
+    logits = model(x, batch_metadata=BatchMetadata())  # (B, T, vocab_size)
     probs = logits_to_probs(logits[:, -1, :], temperature, top_k)
     next_token = multinomial_sample_one(probs, rng=rng)
     return next_token

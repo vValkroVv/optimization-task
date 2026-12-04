@@ -1,9 +1,8 @@
 """Null mapping values reset keys regardless of the selected field schema."""
 
-from pathlib import Path
-
 import pytest
 
+from tests.unit_tests.config_helpers import write_chat_schema_experiment
 from torchtitan.config.build import build_trainer_config
 from torchtitan.config.cli import load_document
 from torchtitan.config.loader import load_raw_document
@@ -11,14 +10,13 @@ from torchtitan.config.save import check_round_trip, dump_yaml, get_typed_docume
 
 
 def _experiment(tmp_path, options):
+    base = write_chat_schema_experiment(tmp_path)
     path = tmp_path / "experiment.yaml"
     path.write_text(
         dump_yaml(
             {
                 "config_version": 1,
-                "imports": [
-                    str(Path("configs/experiments/sft_llama3_debug.yaml").resolve())
-                ],
+                "imports": [str(base)],
                 "dataloader": {"load_dataset_kwargs": options},
             }
         )
@@ -58,7 +56,7 @@ def test_open_mapping_can_be_reset_as_a_whole(tmp_path):
 
 def test_reset_kwargs_survives_resolved_bundle_round_trip(tmp_path):
     document, _ = load_document(
-        "configs/experiments/sft_llama3_debug.yaml",
+        str(write_chat_schema_experiment(tmp_path)),
         [("dataloader.load_dataset_kwargs.split", "null")],
     )
     config = build_trainer_config(document, with_model_spec=False)

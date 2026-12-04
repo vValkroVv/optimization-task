@@ -19,7 +19,7 @@ class _RecordingLoss(ChunkedCELoss):
         super().__init__(ChunkedCELoss.Config())
         self.synchronizations = []
 
-    def __call__(self, pred, labels, global_valid_tokens=None, *, sync_all_reduce=True):
+    def __call__(self, pred, labels, *, sync_all_reduce=True, batch_metadata=None):
         self.synchronizations.append(sync_all_reduce)
         return pred.sum()
 

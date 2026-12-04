@@ -107,6 +107,18 @@ _GIGAOMNI_AUDIO_PATH = (
     Path(__file__).parent / "fixtures" / "gigaomni" / "test_audio_1.wav"
 )
 
+# two short Video-MME clips as (file type, path): the first frames only, the second with
+# its soundtrack
+_GIGAOMNI_VIDEO_FILES = tuple(
+    (file_type, Path(__file__).parent / "fixtures" / "gigaomni" / f"test_video_{index}.mp4")
+    for index, file_type in ((1, "video"), (2, "video_audio"))
+)
+
+# a frame of the second clip, at 3 s
+_GIGAOMNI_VIDEO_STILL_PATH = (
+    Path(__file__).parent / "fixtures" / "gigaomni" / "test_image_2.jpg"
+)
+
 @pytest.fixture(scope="session")
 def gigaomni_checkpoint():
     checkpoint = Path(
@@ -134,7 +146,48 @@ def gigaomni_audio_path():
 
 
 @pytest.fixture(scope="session")
+def gigaomni_video_files():
+    for _, path in _GIGAOMNI_VIDEO_FILES:
+        assert path.exists(), f"missing fixture: {path}"
+    return _GIGAOMNI_VIDEO_FILES
+
+
+@pytest.fixture(scope="session")
+def gigaomni_video_still_path():
+    assert _GIGAOMNI_VIDEO_STILL_PATH.exists(), f"missing fixture: {_GIGAOMNI_VIDEO_STILL_PATH}"
+    return _GIGAOMNI_VIDEO_STILL_PATH
+
+
+@pytest.fixture(scope="session")
 def gigaomni_tokenizer(gigaomni_checkpoint):
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(str(gigaomni_checkpoint))
+
+
+@pytest.fixture(scope="session")
+def gigaomni_video_checkpoint(gigaomni_checkpoint, gigaomni_tokenizer):
+    """The checkpoint; skips without a video modality."""
+    config = json.loads((gigaomni_checkpoint / "config.json").read_text())
+    video_token_id = gigaomni_tokenizer.convert_tokens_to_ids("[video_image_token]")
+    placeholder_ids = {
+        modality["modality_output"]["placeholder_token_id"]
+        for modality in config.get("modalities", [])
+    }
+    if video_token_id not in placeholder_ids:
+        pytest.skip(f"{gigaomni_checkpoint} has no video modality")
+    return gigaomni_checkpoint
+
+
+@pytest.fixture(scope="session")
+def gigaomni_video_tokens(gigaomni_video_checkpoint, gigaomni_video_files):
+    """{video path: tokens the checkpoint's video processor writes for it, as the tests send it}."""
+    from transformers import AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(
+        str(gigaomni_video_checkpoint / "processors" / "GigaOmniVideoProcessor"), trust_remote_code=True
+    )
+    return {
+        str(path): processor.get_num_tokens([{"type": file_type, "path": str(path)}])
+        for file_type, path in gigaomni_video_files
+    }

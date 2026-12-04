@@ -2,6 +2,7 @@ import re
 import string
 from functools import partial
 
+
 _PUNCT = str.maketrans("", "", string.punctuation + "«»—–…")
 
 
@@ -13,18 +14,18 @@ def _normalize(s: str) -> str:
 
 
 def doc_to_text(doc) -> str:
-    return (
-        f"Вопрос: {doc['question'].strip()}\n\n"
-        "Рассуждай шаг за шагом. Последняя строка твоего вывода должна "
-        "иметь вид:\nОтвет: <финальный ответ>\n"
-    )
+    return f"Вопрос: {doc['question'].strip()}\nРассуждение:"
+
+
+def fewshot_to_target(doc) -> str:
+    return f"{doc['reasoning']}\nОтвет: {doc['answer']}"
 
 
 def extract_answer(text: str) -> str:
     m = re.findall(r"(?im)^[^а-яa-z]*ответ\b[\s:*—–-]*(.+)$", text)
     if m:
         return m[-1]
-    lines = [l for l in text.strip().splitlines() if l.strip()]
+    lines = [ln for ln in text.strip().splitlines() if ln.strip()]
     return lines[-1] if lines else ""
 
 

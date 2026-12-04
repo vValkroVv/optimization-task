@@ -22,6 +22,12 @@ from torchtitan.distributed.fsdp import _build_shard_units
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.blocks import Block, walk_segments
 
+from tests.utils import make_batch_metadata
+from torchtitan.protocols.batch import BatchMetadata
+
+
+pytestmark = pytest.mark.usefixtures("gated_rmsnorm_build")
+
 
 def _spec(preset, **model_overrides):
     return load_model_spec(preset, model_overrides)
@@ -48,12 +54,16 @@ CASES = {
 
 @pytest.fixture(scope="module")
 def built():
-    models = {}
-    for name, make in CASES.items():
-        spec = make()
-        with torch.device("meta"):
-            models[name] = (spec.model, spec.model.build())
-    return models
+    class BuiltModels(dict):
+        def __missing__(self, name):
+            # Optional model dependencies must not block unrelated cases.
+            spec = CASES[name]()
+            with torch.device("meta"):
+                model = (spec.model, spec.model.build())
+            self[name] = model
+            return model
+
+    return BuiltModels()
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -146,9 +156,24 @@ NO_FORWARD_ORDER_COVERAGE = {"flux", "gpt_oss"}
 
 def _meta_text_forward(model):
     """Tokens alone fire every segment of a text model."""
-    with torch.device("meta"):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    with (
+        FakeTensorMode(
+            allow_non_fake_inputs=True,
+            shape_env=ShapeEnv(allow_dynamic_output_shape_ops=True),
+        ),
+        torch.device("meta"),
+    ):
         tokens = torch.zeros(1, 8, dtype=torch.long)
-        model(tokens, positions=torch.zeros(1, 8, dtype=torch.int32))
+        model(
+            tokens,
+            batch_metadata=BatchMetadata(
+                token_mask=torch.ones_like(tokens, dtype=torch.bool),
+                positions=torch.zeros(1, 8, dtype=torch.int32),
+            ),
+        )
 
 
 def _qwen3_vl_with_one_image():
@@ -176,6 +201,7 @@ def _qwen3_vl_with_one_image():
                 pixel_values=torch.randn(1, int(grid_thw.prod()), patch_dim),
                 grid_thw=grid_thw,
                 special_tokens={"image_id": image_id, "video_id": video_id},
+                batch_metadata=make_batch_metadata(tokens),
             )
 
     return model, run_forward

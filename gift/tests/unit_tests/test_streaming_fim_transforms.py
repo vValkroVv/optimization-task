@@ -34,11 +34,24 @@ def _make_transform(fim_rates, *, seed=1234, tokenizer=None) -> FIMTransform:
 
 
 @pytest.mark.parametrize("variant", FIM_VARIANTS)
-def test_same_seed_epoch_idx_is_bit_identical(variant):
+def test_same_seed_epoch_idx_is_bit_identical(
+    variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     Randomness must come only from (seed, epoch, idx), so independent
     transform instances produce the same sample bit for bit on every rank
     """
+    if variant == "syntax_aware_fim":
+        import tree_sitter_python
+        from tree_sitter import Language, Parser
+
+        # The sample is Python. Load its real grammar from the test wheel offline.
+        monkeypatch.setattr(transforms_module, "_ALL_LANGUAGES", ("python",))
+        monkeypatch.setattr(
+            transforms_module,
+            "get_parser",
+            lambda lang: Parser(Language(tree_sitter_python.language())),
+        )
     tokens = _code_tokens()
     first = _make_transform({variant: 1.0})
     second = _make_transform({variant: 1.0})

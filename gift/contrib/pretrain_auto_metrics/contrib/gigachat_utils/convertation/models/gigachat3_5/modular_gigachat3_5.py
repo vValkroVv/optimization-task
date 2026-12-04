@@ -263,6 +263,7 @@ class Gigachat35GatedDeltaNetWrapper(Qwen3NextGatedDeltaNet):
 
         self.linear_gating_type = getattr(config, "linear_gating_type", "gated_rmsnorm")
         self.linear_sigmoid_gate_scale = getattr(config, "linear_sigmoid_gate_scale", 1.0)
+        self.output_mult = float(getattr(config, "linear_attn_output_mult", 1.0))
 
         o_norm_eps = getattr(config, "linear_attn_o_norm_eps", None)
         if o_norm_eps is None:
@@ -421,7 +422,10 @@ class Gigachat35GatedDeltaNetWrapper(Qwen3NextGatedDeltaNet):
             cache_params.recurrent_states[self.layer_idx] = last_recurrent_state
 
         core_attn_out = self._apply_output_gate(core_attn_out, z)
-        return self.out_proj(core_attn_out)
+        output = self.out_proj(core_attn_out)
+        if self.output_mult != 1.0:
+            output = output * self.output_mult
+        return output
 
 
 class Gigachat35KimiDeltaAttentionWrapper(nn.Module):
@@ -430,6 +434,7 @@ class Gigachat35KimiDeltaAttentionWrapper(nn.Module):
     def __init__(self, config: Gigachat35Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
+        self.output_mult = float(getattr(config, "linear_attn_output_mult", 1.0))
         self.num_k_heads = config.linear_num_key_heads
         self.num_v_heads = config.linear_num_value_heads
         self.head_k_dim = config.linear_key_head_dim
@@ -678,6 +683,8 @@ class Gigachat35KimiDeltaAttentionWrapper(nn.Module):
         )
         output = output.reshape(batch_size, seq_len, -1)
         output = self.o_proj(output)
+        if self.output_mult != 1.0:
+            output = output * self.output_mult
         return _apply_linear_attention_padding_mask(output, padding_mask)
 
 
@@ -749,8 +756,8 @@ class Gigachat35Attention(nn.Module):
         self.scaling = self.qk_head_dim ** (-0.5)
         if self.config.rope_scaling is not None:
             mscale_all_dim = self.config.rope_scaling.get("mscale_all_dim", 0)
-            scaling_factor = self.config.rope_scaling["factor"]
             if mscale_all_dim:
+                scaling_factor = self.config.rope_scaling["factor"]
                 mscale = yarn_get_mscale(scaling_factor, mscale_all_dim)
                 self.scaling = self.scaling * mscale * mscale
 
@@ -889,6 +896,7 @@ class Gigachat35DecoderLayer(DeepseekV3DecoderLayer):
     def __init__(self, config: Gigachat35Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
+        self._branch_scale = float(getattr(config, "branch_multiplier", 1.0))
 
         if layer_idx >= config.first_k_dense_replace:
             self.mlp = Gigachat35MoE(config)
@@ -961,6 +969,8 @@ class Gigachat35DecoderLayer(DeepseekV3DecoderLayer):
 
         if self._use_post_layernorm:
             hidden_states = self.post_self_attn_layernorm(hidden_states)
+        if self._branch_scale != 1.0:
+            hidden_states = hidden_states * self._branch_scale
         hidden_states = residual + hidden_states
 
         # Fully Connected
@@ -970,6 +980,8 @@ class Gigachat35DecoderLayer(DeepseekV3DecoderLayer):
         hidden_states = self.mlp(hidden_states)
         if self._use_post_layernorm:
             hidden_states = self.post_feedforward_layernorm(hidden_states)
+        if self._branch_scale != 1.0:
+            hidden_states = hidden_states * self._branch_scale
         hidden_states = residual + hidden_states
         return hidden_states
 

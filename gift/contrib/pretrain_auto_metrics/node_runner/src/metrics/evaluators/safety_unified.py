@@ -19,7 +19,7 @@ from ...job_dispatcher import JD
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...pam_proxies.models import SGLangChatCompletionRequest
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from .interface import ParallelInferenceEvaluator
 
 
@@ -107,7 +107,9 @@ class SafetyUnifiedEvaluator(ParallelInferenceEvaluator):
             json.dumps(overrides, default=str),
         ]
         Logger.info(f"SafetyUnified run phase={phase}")
-        sm = SubprocessManager(cmd, self.log_file, str(self._runner_root))
+        sm = SubprocessManager(
+            cmd, self.log_file, str(self._runner_root), timeout=SHOOTER_TIMEOUT_SECONDS
+        )
         sm.start()
         sm.wait_for_completion()
         sm.log_error()

@@ -348,6 +348,79 @@ class TestIFTRequestMapping:
         )
         assert IFTToolConfig.from_sglang(_request()) is None
 
+    @pytest.mark.parametrize("reasoning", [None, ""])
+    def test_request_omits_empty_reasoning_history(self, reasoning):
+        request = _request(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "answer",
+                    "reasoning_content": reasoning,
+                },
+                {"role": "user", "content": "continue"},
+            ]
+        )
+
+        messages = IFTChatCompletionRequest.from_sglang(
+            request, model="ift-model"
+        ).to_ift_request_dict()["messages"]
+
+        assert messages == [
+            {"role": "user", "content": [{"text": "hi"}]},
+            {"role": "assistant", "content": [{"text": "answer"}]},
+            {"role": "user", "content": [{"text": "continue"}]},
+        ]
+
+    def test_request_preserves_reasoning_before_its_assistant_and_tool_result(self):
+        request = _request(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "checking",
+                    "reasoning_content": "first thought",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": {"id": 1}},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"ok": true}'},
+                {
+                    "role": "assistant",
+                    "content": "done",
+                    "reasoning_content": "second thought",
+                },
+            ]
+        )
+
+        messages = IFTChatCompletionRequest.from_sglang(
+            request, model="ift-model"
+        ).to_ift_request_dict()["messages"]
+
+        assert messages == [
+            {"role": "user", "content": [{"text": "hi"}]},
+            {"role": "reasoning", "content": [{"text": "first thought"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"text": "checking"},
+                    {"function_call": {"name": "lookup", "arguments": {"id": 1}}},
+                ],
+            },
+            {
+                "role": "tool",
+                "content": [
+                    {"function_result": {"name": "lookup", "result": '{"ok": true}'}}
+                ],
+            },
+            {"role": "reasoning", "content": [{"text": "second thought"}]},
+            {"role": "assistant", "content": [{"text": "done"}]},
+        ]
+
     def test_chat_completion_request_maps_messages_and_tool_results(self):
         request = _request(
             messages=[
@@ -574,6 +647,81 @@ class TestIFTRequestMapping:
 
 
 class TestIFTResponseMapping:
+    def test_response_does_not_mix_reasoning_from_other_turns(self):
+        response = IFTChatCompletionResponse.model_validate(
+            {
+                "messages": [
+                    {"role": "reasoning", "content": [{"text": "old thought"}]},
+                    {"role": "assistant", "content": [{"text": "old answer"}]},
+                    {"role": "user", "content": [{"text": "next"}]},
+                    {"role": "reasoning", "content": [{"text": "new thought"}]},
+                    {"role": "assistant", "content": [{"text": "new answer"}]},
+                    {"role": "reasoning", "content": [{"text": "trailing thought"}]},
+                ]
+            }
+        )
+
+        message = (
+            response.to_openai(headers={}, prefer_tool_calls=True).choices[0].message
+        )
+
+        assert message.content == "new answer"
+        assert message.reasoning_content == "new thought"
+
+    def test_response_does_not_reuse_previous_turn_reasoning(self):
+        response = IFTChatCompletionResponse.model_validate(
+            {
+                "messages": [
+                    {"role": "reasoning", "content": [{"text": "old thought"}]},
+                    {"role": "assistant", "content": [{"text": "old answer"}]},
+                    {"role": "assistant", "content": [{"text": "new answer"}]},
+                ]
+            }
+        )
+
+        message = (
+            response.to_openai(headers={}, prefer_tool_calls=True).choices[0].message
+        )
+
+        assert message.content == "new answer"
+        assert message.reasoning_content == ""
+
+    def test_response_preserves_reasoning_and_replays_it_in_next_request(self):
+        response = IFTChatCompletionResponse.model_validate(
+            {
+                "messages": [
+                    {
+                        "role": "reasoning",
+                        "content": [{"text": "first "}, {"text": "part"}],
+                    },
+                    {"role": "reasoning", "content": [{"text": " second"}]},
+                    {"role": "assistant", "content": [{"text": "answer"}]},
+                ]
+            }
+        )
+
+        assistant = (
+            response.to_openai(headers={}, prefer_tool_calls=True).choices[0].message
+        )
+        assert assistant.reasoning_content == "first part second"
+        request = _request(
+            messages=[
+                {"role": "user", "content": "hi"},
+                assistant.model_dump(exclude_none=True),
+                {"role": "user", "content": "continue"},
+            ]
+        )
+        messages = IFTChatCompletionRequest.from_sglang(
+            request, model="ift-model"
+        ).to_ift_request_dict()["messages"]
+
+        assert messages == [
+            {"role": "user", "content": [{"text": "hi"}]},
+            {"role": "reasoning", "content": [{"text": "first part second"}]},
+            {"role": "assistant", "content": [{"text": "answer"}]},
+            {"role": "user", "content": [{"text": "continue"}]},
+        ]
+
     def test_response_maps_assistant_message_usage_and_metadata(self):
         response = IFTChatCompletionResponse.model_validate(
             {

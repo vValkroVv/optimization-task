@@ -60,7 +60,7 @@ def test_base_and_safety_alignment_configs_use_registered_production_judge(path)
         checkpoint_model_name="candidate",
         checkpoint_path=Path("checkpoints/candidate"),
     )
-    assert overrides["judge"]["parallel"] == 8
+    assert overrides["judge"]["parallel"] == 128
     assert overrides["judge"]["max_tokens"] == 1536
     assert overrides["judge"]["temperature"] == 0.0
     assert overrides["judge"]["seed"] == 12345

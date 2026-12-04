@@ -279,8 +279,10 @@ class TestBaseJobSlurmResolvers:
         assert "MLS_NTB_WORKSPACE_NAME" not in cfg.env_variables
 
     def test_resolve_partition_processes_and_allocation_helpers(self) -> None:
-        slurm_job = make_slurm_job(region="o5", priority_class="high")
-        assert slurm_job._resolve_partition() == "main"
+        slurm_job = make_slurm_job(
+            region="o5", queue_name="pretrain", priority_class="high"
+        )
+        assert slurm_job._resolve_partition() == "pretrain"
         assert slurm_job._resolve_processes_per_worker() == 1
         assert slurm_job._resolve_allocation_name() is None
 
@@ -308,7 +310,7 @@ class TestBaseJobSlurmResolvers:
             ("leads", ("leads", "leads", "leads")),
         ],
     )
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_team_qos_priority_class_maps_to_team_partition_qos_and_account(
         self, region, priority_class: str, expected: tuple[str, str, str]
     ) -> None:
@@ -324,12 +326,12 @@ class TestBaseJobSlurmResolvers:
 
         assert resolved == expected
 
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_team_qos_unknown_priority_class_resolves_no_qos(self, region) -> None:
         job = make_slurm_job(region=region, queue_name="data", priority_class="weird")
         assert job._resolve_slurm_qos() is None
 
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_team_qos_defaults_to_slurm_default_account(
         self, region, monkeypatch
     ) -> None:
@@ -348,20 +350,7 @@ class TestBaseJobSlurmResolvers:
         assert job.queue_name == "pretrain"
         assert commands == ["sacctmgr -nP show user me format=defaultaccount"]
 
-    def test_legacy_account_follows_priority_class(self) -> None:
-        high = make_slurm_job(region="o5", priority_class="high", queue_name="pretrain")
-        assert high._resolve_slurm_account() == "pretrain"
-        assert high._resolve_slurm_qos() == "pretrain"
-        assert (
-            make_slurm_job(
-                region="o5", priority_class="medium"
-            )._resolve_slurm_account()
-            is None
-        )
-        assert (
-            make_slurm_job(region="o5", priority_class="leads")._resolve_slurm_account()
-            == "leads"
-        )
+    def test_cloud_has_no_slurm_account(self) -> None:
         assert make_cloud_job()._resolve_slurm_account() is None
 
 
@@ -1406,6 +1395,23 @@ class TestBusinessScenariosEndToEnd:
 
 @pytest.mark.unit
 class TestBusinessScenariosRegionalPolicy:
+    @pytest.mark.parametrize("workspace_name", ["giga-audio", "wm-train"])
+    def test_tmp_vision_queue_uses_giga_audio_allocation(
+        self, monkeypatch: pytest.MonkeyPatch, workspace_name: str
+    ) -> None:
+        monkeypatch.setattr(
+            "job_submitter.asserts.base.MattermostClient.from_env", lambda: None
+        )
+        job = make_cloud_job(
+            region="SR008", queue_name="tmp-vision", workspace_name=workspace_name
+        )
+
+        cfg = job.to_config()
+        job.assert_job(job, cfg)
+
+        assert cfg.queue_name == "tmp-vision"
+        assert cfg.allocation_name == "alloc-giga-audio-h100-sr008"
+
     @pytest.mark.parametrize(
         ("region", "expected_queue", "expected_allocation"),
         [
@@ -1508,7 +1514,7 @@ class TestBusinessScenariosRegionalPolicy:
         assert cfg.region == region
         assert cfg.gpu_type == expected_gpu_type
 
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_team_qos_config_carries_team_partition_qos_and_account(
         self, region, monkeypatch
     ) -> None:
@@ -1527,7 +1533,7 @@ class TestBusinessScenariosRegionalPolicy:
         assert cfg.account == "alignment"
         assert cfg.env_variables["PAM_QUEUE_NAME"] == "alignment"
 
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_team_qos_config_without_queue_uses_slurm_default_account(
         self, region, monkeypatch
     ) -> None:
@@ -1547,20 +1553,6 @@ class TestBusinessScenariosRegionalPolicy:
         assert cfg.partition == "data"
         assert cfg.qos == "data_low"
         assert cfg.account == "data"
-
-    def test_legacy_slurm_config_has_no_qos_or_account_for_middle(
-        self, monkeypatch
-    ) -> None:
-        monkeypatch.setenv("SLURM_CLUSTER_NAME", "o5")
-        monkeypatch.setenv("SLURM_JWT_TOKEN", "jwt")
-        monkeypatch.setenv("SLURMRESTD_URLS", "http://a:6820")
-        job = make_slurm_job(region="o5")
-
-        cfg = job.to_config()
-
-        assert cfg.partition == "middle"
-        assert cfg.qos is None
-        assert cfg.account is None
 
 
 @pytest.mark.unit

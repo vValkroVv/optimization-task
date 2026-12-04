@@ -4,6 +4,7 @@ import traceback
 from pathlib import Path
 
 from src.arg_parser import parse_arguments
+from src.checkpoint_transfer import GigaFSDPCheckpointTransfer
 from src.config_manager import ConfigManager
 from src.convertation_manager import ConvertationManager
 from src.inference.engine import InferenceEngine
@@ -26,6 +27,7 @@ class NodeRunner:
         orkestration_manager: FastApiOrkestrationManager,
         auto_metrics_manager: AutoMetricsManager,
         convertation_manager: ConvertationManager,
+        checkpoint_transfer: GigaFSDPCheckpointTransfer,
     ) -> None:
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
         self.config_path = Path(config_path) if config_path else None
@@ -36,12 +38,14 @@ class NodeRunner:
         self.auto_metrics_manager = auto_metrics_manager
         self.convertation_manager = convertation_manager
         self.base_inference_engine: InferenceEngine | None = None
+        self.checkpoint_transfer = checkpoint_transfer
 
-    def _setup_managers(self):
+    def _setup_managers(self) -> None:
         self.config_manager.setup(
             self.checkpoint_path,
             config_path=self.config_path,
         )
+        assert self.config_manager.config is not None
         JD.reports_to_jd = not self.config_manager.config.is_replay_mode
 
         self.logger.setup(
@@ -50,7 +54,7 @@ class NodeRunner:
             self.config_manager.is_master,
             self.config_manager.is_slurm,
         )
-        Trace.setup(self.config_manager)
+        Trace.setup(self.config_manager, mode=self.mode)
         self.orkestration_manager.setup(
             self.config_manager.node_name,
             self.config_manager.config.autometrics.globals.orkestration_port,
@@ -65,6 +69,8 @@ class NodeRunner:
             )
             return
 
+        assert self.checkpoint_path is not None
+        assert self.logger.convertation_log_file is not None
         self.convertation_manager.setup(
             checkpoint_path=self.checkpoint_path,
             artifacts_path=self.config_manager.artifacts_path,
@@ -79,7 +85,8 @@ class NodeRunner:
             is_master=self.orkestration_manager.is_master,
         )
 
-    def _setup_runtime_managers(self):
+    def _setup_runtime_managers(self) -> None:
+        assert self.config_manager.config is not None
         self._setup_inference_manager()
         if self.mode == "inference":
             self.base_inference_engine = InferenceManager.setup_inference_engine()
@@ -92,6 +99,7 @@ class NodeRunner:
             )
 
     def _setup_inference_manager(self) -> None:
+        assert self.config_manager.config is not None
         autometrics_config = self.config_manager.config.autometrics
         InferenceManager.setup(
             inference_config=autometrics_config.inference,
@@ -107,6 +115,7 @@ class NodeRunner:
 
     def _start_base_inference(self) -> None:
         engine = self.base_inference_engine
+        assert engine is not None
         om = self.orkestration_manager
         engine_units = engine.units()
         runs_on_nodes = any(unit.ranks for unit in engine_units)
@@ -118,7 +127,8 @@ class NodeRunner:
         om.wait_barrier("ROUTER_START")
         Logger.info("Base inference engine started (inference mode)")
 
-    def _cleanup_artifacts(self):
+    def _cleanup_artifacts(self) -> None:
+        assert self.config_manager.config is not None
         if self.config_manager.config.runs_without_checkpoint:
             Logger.info("Artifact cleanup skipped: nothing was converted")
             return
@@ -143,8 +153,9 @@ class NodeRunner:
             shutil.rmtree(self.convertation_manager.hf_checkpoint_path)
             Logger.info("Artifact cleanup: removed converted HF checkpoint")
 
-    def run(self):
+    def run(self) -> None:
         self._setup_managers()
+        assert self.config_manager.config is not None
         om = self.orkestration_manager
         om.wait_barrier("REGISTRATION")
         if not self.config_manager.config.runs_without_checkpoint:
@@ -159,12 +170,24 @@ class NodeRunner:
             while True:
                 time.sleep(3600)
         if self.mode == "autometrics":
+            if (
+                om.is_master
+                and not self.config_manager.config.runs_without_checkpoint
+                and not self.convertation_manager.originaly_hf
+                and not self.convertation_manager.originally_fsdp
+            ):
+                self.checkpoint_transfer.start(
+                    self.checkpoint_path,
+                    self.config_manager.config.autometrics.globals.gigafsdp_checkpoint_transfer,
+                    self.auto_metrics_manager.run_uuid,
+                    is_slurm=self.config_manager.is_slurm,
+                )
             self.auto_metrics_manager.run_pipeline()
         if self.mode == "convertation":
             Logger.info("Convertation done, stopping node runner...")
         om.wait_barrier("CLEANUP")
 
-    def cleanup(self, status: EventStatus = "ok"):
+    def cleanup(self, status: EventStatus = "ok") -> None:
         if self.orkestration_manager.is_master:
             time.sleep(5)
         try:
@@ -184,7 +207,7 @@ class NodeRunner:
         Logger.info("Cleanup finished")
 
 
-def main():
+def main() -> None:
     checkpoint_path, mode, config_path = parse_arguments()
     node_runner = NodeRunner(
         checkpoint_path=checkpoint_path,
@@ -195,6 +218,7 @@ def main():
         orkestration_manager=FastApiOrkestrationManager(),
         auto_metrics_manager=AutoMetricsManager(),
         convertation_manager=ConvertationManager(),
+        checkpoint_transfer=GigaFSDPCheckpointTransfer(),
     )
     status: EventStatus = "ok"
     try:

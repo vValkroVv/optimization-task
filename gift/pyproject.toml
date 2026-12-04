@@ -81,9 +81,13 @@ build-backend = "setuptools.build_meta"
 where = [""]
 include = ["torchtitan*"]
 
+[tool.setuptools.package-data]
+"torchtitan.ops" = ["*.cu", "*.cuh"]
+
 [tool.pytest.ini_options]
 addopts = ["--showlocals"]  # show local variables in tracebacks
 testpaths = ["tests"]
+markers = ["ep_transport: real two-rank EP payload mapping", "ep_fsdp: four-rank expert FSDP numerical gradients"]
 
 [tool.pyrefly]
 project-excludes = ["contrib", "torchtitan/experiments", "**/tests/**"]

@@ -14,7 +14,9 @@ autometrics:
 
   router:
     host: 0.0.0.0
-    prefill-policy: consistent_hashing
+    prefill-policy: manual
+    assignment-mode: min_load
+    max-idle-secs: 0
     decode-policy: round_robin
 
   convertation:
@@ -60,6 +62,7 @@ autometrics:
       disable-prefill-cuda-graph: true
     prefill_fraction: 0.5
     prefill:
+      load-balance-method: sticky_least_loaded
       tp: 2
       ep: 2
       dp: 2
@@ -77,7 +80,7 @@ autometrics:
       tp: 8
       ep: 8
       dp: 8
-      mem-fraction-static: 0.80
+      mem-fraction-static: 0.75
       max-running-requests: 1536
       max-mamba-cache-size: 3072
       auto-mtp: true
@@ -90,6 +93,7 @@ autometrics:
     username: ${user}
 
   obm_proxy:
+    use-default-sampling-params: true
     chat-template-kwargs:
       reasoning: true
       use_devsystem: false
@@ -108,6 +112,8 @@ autometrics:
           log_samples: true
 
     terminal_bench:
+      backend: yt
+      job-name: terminal-bench-2.0
       agent: mini-swe-agent
       pass-at-k: 1
       max-tokens: 16384
@@ -115,22 +121,27 @@ autometrics:
       agent-timeout: 25200
       n-concurrent: 89
 
-    harbor_rli:
-      runs:
-        - benchmark: terminal-bench-2.1
-          agent: mini-swe-agent
-          pass-at-k: 1
-          max-tokens: 16384
-          agent-timeout: 25200
-          n-concurrent: 89
-        - benchmark: swe-bench-multilingual
-          agent: mini-swe-agent
-          pass-at-k: 1
-          max-tokens: 16384
-          agent-timeout: 25200
-          n-concurrent: 64
+    terminal_bench_2_1:
+      backend: yt
+      job-name: terminal-bench-2.1
+      agent: mini-swe-agent
+      pass-at-k: 1
+      max-tokens: 16384
+      agent-timeout: 25200
+      n-concurrent: 89
+
+    swe_bench_multilingual:
+      backend: yt
+      job-name: swe-bench-multilingual
+      agent: mini-swe-agent
+      pass-at-k: 1
+      max-tokens: 16384
+      agent-timeout: 25200
+      n-concurrent: 64
 
     pier_rli:
+      backend: yt
+      job-name: deepswe
       benchmark: deepswe
       pass-at-k: 1
       command-timeout: 30
@@ -140,6 +151,8 @@ autometrics:
       n-concurrent: 64
 
     swe_bench:
+      backend: yt
+      job-name: swe-bench-verified
       agent: mini-swe-agent
       pass-at-k: 1
       max-tokens: 16384

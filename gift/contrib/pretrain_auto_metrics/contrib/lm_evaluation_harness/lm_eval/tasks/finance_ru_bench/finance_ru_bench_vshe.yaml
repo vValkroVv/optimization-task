@@ -1,0 +1,11 @@
+include: _finance_ru_template_yaml
+task: finance_ru_bench_vshe
+dataset_kwargs:
+  data_files:
+    test: finance_ru_vshe_questions.jsonl
+process_docs: !function utils.process_vshe
+doc_to_text: "{{question.strip()}}"
+num_fewshot: 4
+fewshot_config:
+  sampler: first_n
+  samples: !function utils.vshe_fewshot

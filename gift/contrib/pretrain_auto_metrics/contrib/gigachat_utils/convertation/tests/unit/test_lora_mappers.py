@@ -2,13 +2,24 @@ import pytest
 import torch
 import math
 from pathlib import Path
-from mappers import map_merge_lora, map_fsdp_lora_to_hf, map_fsdp_lora_atapter_to_hf
+from mappers import map_merge_lora, map_fsdp_lora_adapter_to_hf
 from unittest.mock import Mock, patch
+
+
+def _with_lora_args(checkpoint):
+    config = checkpoint["state"]["integrations"]["huggingface"]["model"]["config"]["content"]
+    config["lora"] = {"args": config.pop("lora_config")}
+    return checkpoint
 
 
 @pytest.mark.unit
 class TestMergeLora:
     """Тесты для map_merge_lora"""
+
+    def test_legacy_lora_args(self, mock_args):
+        checkpoint = _with_lora_args(self._create_lora_checkpoint())
+        result = map_merge_lora(checkpoint, args=mock_args)
+        assert "model.layers.0.self_attn.q_proj.weight" in result["state"]["model"]
 
     def test_merge_simple_lora_layer(self, mock_args):
         """Тест базового слияния LoRA адаптера с base layer"""
@@ -339,154 +350,63 @@ class TestMergeLora:
 
 
 @pytest.mark.unit
-class TestFsdpLoraToHf:
-    """Tests for map_fsdp_lora_to_hf"""
-
-    def test_basic_lora_merge_and_convert(self, temp_dir, mock_args):
-        """Test basic LoRA merge and HF conversion"""
-        checkpoint = self._create_lora_checkpoint()
-        mock_args.output_checkpoint_path = str(temp_dir / "output")
-        mock_args.tokenizer_path = None
-        mock_args.input_tp_size = 1
-
-        with patch("mappers.map_fsdp_to_hf") as mock_convert:
-            map_fsdp_lora_to_hf(checkpoint, args=mock_args)
-            mock_convert.assert_called_once()
-
-    def test_lora_merged_before_hf_conversion(self, temp_dir, mock_args):
-        """Test that LoRA is merged before HF conversion"""
-        checkpoint = self._create_lora_checkpoint()
-        mock_args.output_checkpoint_path = str(temp_dir / "output")
-        mock_args.input_tp_size = 1
-
-        with patch("mappers.map_fsdp_to_hf") as mock_convert:
-            map_fsdp_lora_to_hf(checkpoint, args=mock_args)
-
-            # Check that merged checkpoint was passed
-            call_args = mock_convert.call_args[0][0]
-            model = call_args["state"]["model"]
-
-            # After merge, should have regular weights not base_layer
-            assert any(
-                "q_proj.weight" in k and "base_layer" not in k for k in model.keys()
-            )
-
-    def test_tp_size_handled(self, temp_dir, mock_args):
-        """Test handling of TP>1 checkpoints"""
-        checkpoint = self._create_lora_checkpoint()
-        mock_args.output_checkpoint_path = str(temp_dir / "output")
-        mock_args.input_tp_size = 2
-
-        with patch("mappers.map_fsdp_to_hf") as mock_convert:
-            # Pass list of checkpoints for TP=2
-            map_fsdp_lora_to_hf([checkpoint, checkpoint], args=mock_args)
-            mock_convert.assert_called_once()
-
-    def _create_lora_checkpoint(self):
-        hidden_size = 512
-        return {
-            "state": {
-                "model": {
-                    "model.embed_tokens.weight": torch.randn(1000, hidden_size),
-                    "model.layers.0.self_attn.q_proj.base_layer.weight": torch.randn(
-                        hidden_size, hidden_size
-                    ),
-                    "model.layers.0.self_attn.q_proj.lora_A.default.weight": torch.randn(
-                        8, hidden_size
-                    ),
-                    "model.layers.0.self_attn.q_proj.lora_B.default.weight": torch.randn(
-                        hidden_size, 8
-                    ),
-                    "model.lm_head.weight": torch.randn(1000, hidden_size),
-                },
-                "integrations": {
-                    "huggingface": {
-                        "model": {
-                            "config": {
-                                "content": {
-                                    "model_type": "gigar",
-                                    "hidden_size": hidden_size,
-                                    "num_attention_heads": 8,
-                                    "num_key_value_heads": 8,
-                                    "tp_size": 1,
-                                    "lora_config": {
-                                        "r": 8,
-                                        "lora_alpha": 16,
-                                        "target_modules": ["q_proj"],
-                                    },
-                                    "_name_or_path": "test_model",
-                                }
-                            }
-                        }
-                    }
-                },
-            }
-        }
-
-
-@pytest.mark.unit
 class TestFsdpLoraAdapterToHf:
-    """Тесты для map_fsdp_lora_atapter_to_hf - сохранение только адаптера"""
+    """Тесты для map_fsdp_lora_adapter_to_hf - сохранение только адаптера"""
 
     def test_save_adapter_only(self, temp_dir, mock_args):
-        """Тест сохранения только LoRA адаптера без base модели"""
+        from safetensors.torch import load_file
+
         checkpoint = self._create_lora_checkpoint()
+        source = {k: v.clone() for k, v in checkpoint["state"]["model"].items()}
         mock_args.output_checkpoint_path = str(temp_dir / "adapter_output")
-        mock_args.tokenizer_path = None
-        mock_args.save_full_model = False
         mock_args.input_tp_size = 1
 
-        with patch("mappers.get_peft_model") as mock_peft, patch(
-            "mappers.AutoModelForCausalLM"
-        ), patch("mappers.AutoTokenizer"), patch("mappers.AutoConfig"):
-            mock_model = Mock()
-            mock_model.save_pretrained = Mock()
-            mock_peft.return_value = mock_model
-
-            map_fsdp_lora_atapter_to_hf(checkpoint, args=mock_args)
-
-            # Проверяем что save_pretrained был вызван
-            mock_model.save_pretrained.assert_called_once()
-
-    def test_save_full_merged_model(self, temp_dir, mock_args):
-        """Тест сохранения полной модели с слитыми весами"""
-        checkpoint = self._create_lora_checkpoint()
-        mock_args.output_checkpoint_path = str(temp_dir / "full_output")
-        mock_args.tokenizer_path = None
-        mock_args.save_full_model = True
-        mock_args.input_tp_size = 1
-
-        with patch("mappers.get_peft_model") as mock_peft, patch(
-            "mappers.AutoModelForCausalLM"
-        ), patch("mappers.AutoTokenizer"), patch("mappers.AutoConfig"):
-            mock_model = Mock()
-            mock_merged = Mock()
-            mock_model.merge_and_unload.return_value = mock_merged
-            mock_peft.return_value = mock_model
-
-            map_fsdp_lora_atapter_to_hf(checkpoint, args=mock_args)
-
-            # Проверяем что merge_and_unload был вызван
-            mock_model.merge_and_unload.assert_called_once()
-            mock_merged.save_pretrained.assert_called_once()
+        map_fsdp_lora_adapter_to_hf(checkpoint, args=mock_args)
+        adapter = load_file(temp_dir / "adapter_output" / "adapter_model.safetensors")
+        assert set(adapter) == {
+            "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+            "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+        }
+        for name in ("lora_A", "lora_B"):
+            assert torch.equal(
+                adapter[f"base_model.model.layers.0.self_attn.q_proj.{name}.weight"],
+                source[f"model.layers.0.self_attn.q_proj.{name}.default.weight"],
+            )
+        assert (temp_dir / "adapter_output" / "adapter_config.json").is_file()
 
     def test_qkv_unpacking_for_adapter(self, temp_dir, mock_args):
-        """Тест распаковки qkv_proj в q/k/v для PEFT"""
+        from safetensors.torch import load_file
+
         checkpoint = self._create_lora_checkpoint_with_qkv()
+        source = {k: v.clone() for k, v in checkpoint["state"]["model"].items()}
         mock_args.output_checkpoint_path = str(temp_dir / "adapter_output")
-        mock_args.save_full_model = False
         mock_args.input_tp_size = 1
 
-        with patch("mappers.get_peft_model") as mock_peft, patch(
-            "mappers.AutoModelForCausalLM"
-        ), patch("mappers.AutoTokenizer"), patch("mappers.AutoConfig"):
-            mock_model = Mock()
-            mock_peft.return_value = mock_model
+        map_fsdp_lora_adapter_to_hf(checkpoint, args=mock_args)
+        adapter = load_file(temp_dir / "adapter_output" / "adapter_model.safetensors")
+        prefix = "model.layers.0.self_attn."
+        a = source[prefix + "qkv_proj.lora_A.default.weight"]
+        b = source[prefix + "qkv_proj.lora_B.default.weight"]
+        for projection, part in zip(("q_proj", "k_proj", "v_proj"), b.split(512, dim=0)):
+            assert torch.equal(adapter["base_model." + prefix + projection + ".lora_A.weight"], a)
+            assert torch.equal(adapter["base_model." + prefix + projection + ".lora_B.weight"], part)
+        assert not any("qkv_proj" in key for key in adapter)
 
-            map_fsdp_lora_atapter_to_hf(checkpoint, args=mock_args)
+    def test_unknown_packed_qkv_lora_tensor_is_rejected(self, temp_dir, mock_args):
+        checkpoint = self._create_lora_checkpoint_with_qkv()
+        checkpoint["state"]["model"]["model.layers.0.self_attn.qkv_proj.lora_magnitude.default.weight"] = torch.ones(8)
+        mock_args.output_checkpoint_path = str(temp_dir / "adapter_output")
+        mock_args.input_tp_size = 1
+        with pytest.raises(ValueError, match="Unsupported packed QKV LoRA tensor"):
+            map_fsdp_lora_adapter_to_hf(checkpoint, args=mock_args)
 
-            # Проверяем что модель была создана
-            mock_peft.assert_called_once()
+    def test_duplicate_qkv_lora_output_is_rejected(self, temp_dir, mock_args):
+        checkpoint = self._create_lora_checkpoint_with_qkv()
+        checkpoint["state"]["model"]["model.layers.0.self_attn.qkv_proj.q_proj.lora_A.default.weight"] = torch.ones(8, 512)
+        mock_args.output_checkpoint_path = str(temp_dir / "adapter_output")
+        mock_args.input_tp_size = 1
+        with pytest.raises(ValueError, match="Duplicate QKV LoRA output keys"):
+            map_fsdp_lora_adapter_to_hf(checkpoint, args=mock_args)
 
     def test_target_modules_converted(self, temp_dir, mock_args):
         """Тест конвертации target_modules (qkv_proj -> q,k,v)"""
@@ -504,7 +424,7 @@ class TestFsdpLoraAdapterToHf:
         ), patch("mappers.AutoTokenizer"), patch("mappers.AutoConfig"), patch(
             "mappers.LoraConfig"
         ) as mock_lora_config:
-            map_fsdp_lora_atapter_to_hf(checkpoint, args=mock_args)
+            map_fsdp_lora_adapter_to_hf(checkpoint, args=mock_args)
 
             # Проверяем что LoraConfig был создан с правильными target_modules
             call_args = mock_lora_config.call_args
@@ -532,25 +452,7 @@ class TestFsdpLoraAdapterToHf:
             mock_peft.return_value = mock_model
 
             # Should not raise
-            map_fsdp_lora_atapter_to_hf(checkpoint, args=mock_args)
-
-    def test_model_type_conversion(self, temp_dir, mock_args):
-        """Тест конвертации model_type для HF совместимости"""
-        checkpoint = self._create_lora_checkpoint()
-        mock_args.output_checkpoint_path = str(temp_dir / "adapter_output")
-        mock_args.save_full_model = False
-        mock_args.input_tp_size = 1
-
-        with patch("mappers.get_peft_model") as mock_peft, patch(
-            "mappers.AutoModelForCausalLM"
-        ), patch("mappers.AutoTokenizer"), patch("mappers.AutoConfig") as mock_config:
-            mock_model = Mock()
-            mock_peft.return_value = mock_model
-
-            map_fsdp_lora_atapter_to_hf(checkpoint, args=mock_args)
-
-            # AutoConfig should be called
-            mock_config.from_pretrained.assert_called()
+            map_fsdp_lora_adapter_to_hf(checkpoint, args=mock_args)
 
     def _create_lora_checkpoint(self):
         hidden_size = 512

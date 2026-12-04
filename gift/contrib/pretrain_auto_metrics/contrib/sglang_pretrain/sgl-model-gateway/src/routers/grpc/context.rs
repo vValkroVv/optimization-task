@@ -167,20 +167,6 @@ pub(crate) enum LoadGuards {
     },
 }
 
-impl LoadGuards {
-    pub fn new(selection: &WorkerSelection, headers: Option<&HeaderMap>) -> Self {
-        match selection {
-            WorkerSelection::Single { worker } => LoadGuards::Single {
-                _guard: WorkerLoadGuard::new(worker.clone(), headers),
-            },
-            WorkerSelection::Dual { prefill, decode } => LoadGuards::Dual {
-                _prefill: WorkerLoadGuard::new(prefill.clone(), headers),
-                _decode: WorkerLoadGuard::new(decode.clone(), headers),
-            },
-        }
-    }
-}
-
 /// Response processing state (Step 6)
 #[derive(Default)]
 pub(crate) struct ResponseState {

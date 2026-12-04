@@ -158,6 +158,9 @@ to create them. Changing any of these requires regenerating the artifacts.
 Stale artifacts are detected automatically via config fingerprinting and
 will raise an error at load time. Delete old artifacts and re-run
 precompile when upgrading PyTorch or changing the model/parallelism setup.
+The traced step's input signature must also match. Regenerate artifacts created
+before removal of the token-denominator argument; the step now takes four user
+inputs instead of five.
 
 #### Llama3 (dense model)
 

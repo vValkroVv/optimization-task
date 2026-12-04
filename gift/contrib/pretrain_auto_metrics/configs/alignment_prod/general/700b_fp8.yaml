@@ -14,7 +14,9 @@ autometrics:
 
   router:
     host: 0.0.0.0
-    prefill-policy: consistent_hashing
+    prefill-policy: manual
+    assignment-mode: min_load
+    max-idle-secs: 0
     decode-policy: round_robin
 
   convertation:
@@ -34,6 +36,7 @@ autometrics:
       disable-prefill-cuda-graph: true
     prefill_fraction: 0.75
     prefill:
+      load-balance-method: sticky_least_loaded
       tp: 8
       ep: 8
       dp: 8
@@ -87,6 +90,7 @@ autometrics:
     username: ${user}
 
   obm_proxy:
+    use-default-sampling-params: true
     chat-template-kwargs:
       reasoning: true
       use_devsystem: false
@@ -137,7 +141,14 @@ autometrics:
 
     dredd:
       judge:
-        model_name: "minimax-m2.7"
+        model_name: "gemma4-meanvar"
+        input_format: "structured_sbs_json"
+        parallel_api_calls: 16
+        request_timeout: 500
+        num_retries: 3
+        missing_verdict_retries: 0
+        pam_mode: false
+        fail_on_error: true
       datasets:
         - name: "arena-hard-logs-v3"
           baseline:

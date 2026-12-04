@@ -1,0 +1,38 @@
+# Stored signed-label SFT baseline. Supply the sft stream local or remote path.
+config_version: 1
+imports:
+  - ../presets/models/gift_moe/gift_3_5/debugmodel.yaml
+  - ../presets/train/debug.yaml
+loss:
+  type: chunked_cross_entropy
+model:
+  config:
+    tok_embeddings:
+      zero_padded_inputs: true
+dataloader:
+  type: streaming_text
+  dataset:
+    streams: [{name: sft}]
+    fim_rates:
+      vanilla_fim: 0.0
+      inline_fim: 0.0
+      multiline_fim: 0.0
+      syntax_aware_fim: 0.0
+  sft_mode: true
+  padding_multiple: 128
+training:
+  local_batch_size: 2
+  global_batch_size: 4
+  seq_len: 128
+  steps: 10
+parallelism:
+  fsdp_backend: fsdp2
+  expert_parallel_degree: 1
+  pipeline_parallel_degree: 1
+  tensor_parallel_degree: 1
+  context_parallel_degree: 1
+  enable_sequence_parallel: false
+activation_checkpoint:
+  mode: selective
+compile:
+  enable: false

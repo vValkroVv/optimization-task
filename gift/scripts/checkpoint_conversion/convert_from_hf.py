@@ -62,7 +62,7 @@ if __name__ == "__main__":
         type=str,
         default="configs/experiments/llama3_8b.yaml",
         help="Experiment YAML the checkpoint was trained with. Prefer the run's "
-        "<dump_folder>/config/resolved_config.yaml so the rebuilt model matches "
+        "<dump_folder>/profiling/config/resolved_config.yaml so the rebuilt model matches "
         "the checkpoint exactly.",
     )
     args = parser.parse_args()

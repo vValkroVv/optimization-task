@@ -30,25 +30,13 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
 from torchtitan.callbacks.metrics.stats import _local_tensor, MetricPipeline
 from torchtitan.ops.float8.fp8_tensor import Float8BlockwiseQTensor
 from torchtitan.tools.logging import logger
+from torchtitan.tools.parameter_names import canonical_fqn
 
 __all__ = [
     "canonical_fqn",
     "FilteredSourceConfig",
     "MonitorSource",
 ]
-
-_WRAPPER_FQN_PARTS = {
-    "_checkpoint_wrapped_module",
-    "_fsdp_wrapped_module",
-    "_orig_mod",
-}
-
-
-def canonical_fqn(name: str) -> str:
-    """Return a stable user-facing FQN by stripping framework wrapper segments."""
-    return ".".join(
-        part for part in name.split(".") if part and part not in _WRAPPER_FQN_PARTS
-    )
 
 
 def iter_logical_weights(

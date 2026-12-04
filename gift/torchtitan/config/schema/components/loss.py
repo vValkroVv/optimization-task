@@ -12,6 +12,9 @@ class BaseLossConfig(Configurable.Config):
 class CrossEntropyLossConfig(BaseLossConfig):
     _owner_spec: ClassVar[str] = "torchtitan.components.loss:CrossEntropyLoss"
 
+    z_loss_eps: float = 0.0
+    """Coefficient for squared log-normalizer of vocabulary logits."""
+
 
 @config(type="mse")
 class MSELossConfig(BaseLossConfig):
@@ -19,22 +22,22 @@ class MSELossConfig(BaseLossConfig):
 
 
 @config(type="chunked_cross_entropy")
-class ChunkedCELossConfig(BaseLossConfig):
+class ChunkedCELossConfig(CrossEntropyLossConfig):
     _owner_spec: ClassVar[str] = "torchtitan.components.loss:ChunkedCELoss"
 
     num_chunks: int = 8
     """Number of chunks to split the sequence into."""
 
-    num_chunks_on_monitoring_steps: int | None = None
-    """Chunk count on active monitoring steps; None keeps num_chunks."""
+    use_cuda_ce: bool = False
+    """Use in-place CUDA CE and the eligible LM-head gradient optimizations.
+
+    The fused CE supports the main head and up to one MTP head. Other loss
+    modes use the reference CE.
+    """
 
     def __post_init__(self) -> None:
-        for name in ("num_chunks", "num_chunks_on_monitoring_steps"):
-            value = getattr(self, name)
-            if value is None and name != "num_chunks":
-                continue
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
+        if self.num_chunks < 1:
+            raise ValueError("ChunkedCELoss.num_chunks must be positive")
 
 
 @config(type="mtp")

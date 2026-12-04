@@ -67,7 +67,7 @@ class TestAppWorldConfig:
         assert cfg.dataset == "test_normal"
         assert cfg.num_processes is None
         assert cfg.max_steps == 50
-        assert cfg.request_timeout == pytest.approx(21600.0)
+        assert cfg.request_timeout == pytest.approx(7200.0)
         assert cfg.max_retries == 20
         assert dict(EvaluatorsConfig(appworld={})) == {"appworld": cfg}
         assert EVALUATORS["appworld"] is AppWorldEvaluator
@@ -194,7 +194,7 @@ class TestAppWorldRuntimeConfig:
         captured: dict[str, object] = {}
 
         class FakeManager:
-            def __init__(self, args, log_file, cwd, run_name, env):
+            def __init__(self, args, log_file, cwd, run_name, env, timeout=None):
                 captured.update(
                     args=args, log_file=log_file, cwd=cwd, run_name=run_name, env=env
                 )

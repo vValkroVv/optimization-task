@@ -20,10 +20,14 @@ from job_submitter.core.job_templates.region_configs import (
     JOB_DISPATCHER_BASE_URL_ENV,
     JOB_DISPATCHER_TIMEOUT_SECONDS_ENV,
 )
-from job_submitter.core.cloud_api import CloudApi
+from job_submitter.core.cloud_api import CloudApi, CloudJobReference
 from job_submitter.core.job_templates.slurm_client_lib import submit_slurm_job
 from job_submitter.core.slurm_rest import SlurmRestClient
 from job_submitter.infrastructure.mlspace import MlSpaceClient
+from job_submitter.infrastructure.mlspace.job_handle import (
+    GatewayJobHandle,
+    MlSpaceJobHandle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +302,14 @@ class CloudBackend(JobBackend):
             else import_module("job_submitter.c_lib.client_lib")
         )
         self.last_submitted_job: Optional[Any] = None
+
+    @staticmethod
+    def attach(reference: CloudJobReference) -> MlSpaceJobHandle | GatewayJobHandle:
+        if reference.api is CloudApi.PUBLIC:
+            return MlSpaceJobHandle(
+                MlSpaceClient.from_env(reference.region), reference.job_id
+            )
+        return GatewayJobHandle(reference.job_id, reference.region)
 
     @staticmethod
     def _resolve_dispatcher_timeout_seconds(env_variables: dict[str, str]) -> float:

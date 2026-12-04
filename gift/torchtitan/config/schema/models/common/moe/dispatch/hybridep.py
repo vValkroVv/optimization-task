@@ -30,7 +30,8 @@ class HybridEPTokenDispatcherConfig(BaseTokenDispatcherConfig):
             ``min(108, sm_count - num_sms_dispatch)`` permute blocks.
         pad_multiple: Alignment of the permuted layout in ``dispatch`` and
             ``combine``. ``None`` keeps HybridEP's default of 1 (no padding);
-            the fp8 grouped GEMMs need 128.
+            BF16 allows only ``None`` or 1. The fp8 grouped GEMMs need a
+            multiple of 128.
         comm_stream: Run the all-to-all on a side stream so the expert weight
             quantization overlaps it.
         fuse_permute: Fold permute into ``dispatch`` and unpermute into

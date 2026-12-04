@@ -14,6 +14,7 @@ from torchtitan.config.schema.components.freeze import FreezeConverterConfig
 from torchtitan.config.schema.components.lora import FrozenConfig, unwrap_frozen
 from torchtitan.config.schema.models.common.attention.qkv import FusedQKVLinearConfig
 
+from tests.utils import make_batch_metadata
 
 _GQA_PRESETS = [
     "llama3/debugmodel.yaml",
@@ -77,6 +78,7 @@ def test_frozen_gqa_containers_prepare_and_build_without_changing_names(
 
 
 @pytest.mark.parametrize("preset", _MOE_PRESETS)
+@pytest.mark.usefixtures("gated_rmsnorm_build")
 def test_frozen_moe_containers_prepare_and_build(preset):
     model = _prepare_and_build(_spec(preset, ["layers.*.moe"]))
     experts = [p for name, p in model.named_parameters() if ".moe." in name]
@@ -157,6 +159,7 @@ def test_frozen_fused_qkv_export_ignores_legacy_rope_buffers(preset):
         "gift_moe/gift_3_5/debugmodel.yaml",
     ],
 )
+@pytest.mark.usefixtures("gated_rmsnorm_build")
 def test_frozen_mla_and_hybrid_attention_prepare_and_build(preset):
     model = _prepare_and_build(_spec(preset, ["layers.*.attention"]))
     attention = [p for name, p in model.named_parameters() if ".attention." in name]
@@ -217,7 +220,14 @@ def test_cpu_forward_and_unfrozen_gradients_match_baseline(selector):
     ).model.build()
     frozen.load_state_dict(baseline.state_dict())
     tokens = torch.tensor([[0, 1, 2, 3], [4, 3, 2, 1]])
-    expected, actual = baseline(tokens), frozen(tokens)
+    expected = baseline(
+        tokens,
+        batch_metadata=make_batch_metadata(tokens),
+    )
+    actual = frozen(
+        tokens,
+        batch_metadata=make_batch_metadata(tokens),
+    )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     expected.sum().backward()
     actual.sum().backward()

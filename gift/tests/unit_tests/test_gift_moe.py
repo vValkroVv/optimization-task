@@ -52,30 +52,25 @@ def test_base_varlen_backend_mismatch_raises():
         load_model_spec(BASE, {"config": _blocks(("mla_moe",), VARLEN)})
 
 
-def test_hybridep_rejects_varlen():
-    # HybridEP dispatch has never been run against varlen attention; the
-    # decoder config rejects the pair rather than training something unverified.
-    with pytest.raises(ConfigSchemaError, match="model.config: .*HybridEP"):
-        load_model_spec(
-            BASE,
-            {
-                "config": {
-                    "blocks": {
-                        "mla_dense": VARLEN,
-                        "mla_moe": {
-                            **VARLEN,
-                            "moe": {
-                                "experts": {"token_dispatcher": {"type": "hybridep"}}
-                            },
-                        },
-                    }
+def test_hybridep_accepts_varlen():
+    spec = load_model_spec(
+        BASE,
+        {
+            "config": {
+                "blocks": {
+                    "mla_dense": VARLEN,
+                    "mla_moe": {
+                        **VARLEN,
+                        "moe": {"experts": {"token_dispatcher": {"type": "hybridep"}}},
+                    },
                 }
-            },
-        )
+            }
+        },
+    )
+    assert spec.model.document_packing
 
 
 def test_hybridep_accepts_non_varlen():
-    # The guard is about varlen, not about HybridEP: the ordinary pairing stands.
     spec = load_model_spec(
         BASE,
         {
@@ -198,6 +193,7 @@ def test_gift_4_differs_from_gift_3_5_only_in_its_recipe():
         assert dump_4[key] == dump_3_5[key], key
 
 
+@pytest.mark.usefixtures("gated_rmsnorm_build")
 def test_gift_4_post_attn_norms_start_at_zero():
     model = load_model_spec(GIFT_4, {"config": ONE_MTP}).model.build()
     model.init_weights()
@@ -319,6 +315,7 @@ def test_gift_4_projection_z_loss_resolves(size):
     )
 
 
+@pytest.mark.usefixtures("gated_rmsnorm_build")
 def test_gift_4_projection_z_loss_is_inert_at_zero():
     """The presets wire the points but leave the coefficient at 0.0, so nothing
     is hooked until someone picks a value."""

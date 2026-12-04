@@ -5,19 +5,25 @@ it into the attention output (in fp32) before the output projection:
 ``out = attn_output * sigmoid(gate_proj(x))``.
 """
 
-import torch
-
 from typing import TypeAlias
+
+import torch
 
 from torchtitan.config.schema.models.common.attention.softmax.gate import (
     SigmoidGateConfig,
 )
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    DeclarativeOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = ["SigmoidGate"]
 
 
-class SigmoidGate(Module):
+class SigmoidGate(Module, DeclarativeOptimSpec):
+    optim_policies = (OptimParamSpec("gate_proj", "adam"),)
+
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = SigmoidGateConfig
 

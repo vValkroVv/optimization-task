@@ -84,7 +84,11 @@ def test_peak_quota_does_not_mutate_shared_config(backend):
     scores = torch.ones(3, 2)
     ids = torch.tensor([0, 1]).expand(3, 2)
     _, _, keep = dispatcher._drop_routes(
-        scores, ids, num_experts=4, ep_group=SimpleNamespace(size=lambda: 2)
+        scores,
+        ids,
+        num_experts=4,
+        ep_group=SimpleNamespace(size=lambda: 2),
+        capacity_mask=torch.ones(3, dtype=torch.bool),
     )
     assert keep.all()  # quota 4 from the bound; current-input sizing would give 1
     with pytest.raises(ValueError, match="exceeding the configured peak"):
@@ -93,6 +97,7 @@ def test_peak_quota_does_not_mutate_shared_config(backend):
             torch.tensor([0, 1]).expand(8, 2),
             num_experts=4,
             ep_group=SimpleNamespace(size=lambda: 2),
+            capacity_mask=torch.ones(8, dtype=torch.bool),
         )
 
 

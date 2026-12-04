@@ -19,6 +19,7 @@ pub struct BasicWorkerBuilder {
     connection_mode: ConnectionMode,
     runtime_type: RuntimeType,
     labels: HashMap<String, String>,
+    load_report_dp_size: Option<usize>,
     models: Vec<ModelCard>,
     health_config: HealthConfig,
     circuit_breaker_config: CircuitBreakerConfig,
@@ -35,6 +36,7 @@ impl BasicWorkerBuilder {
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
             labels: HashMap::new(),
+            load_report_dp_size: None,
             models: Vec::new(),
             health_config: HealthConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
@@ -51,6 +53,7 @@ impl BasicWorkerBuilder {
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
             labels: HashMap::new(),
+            load_report_dp_size: None,
             models: Vec::new(),
             health_config: HealthConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
@@ -85,6 +88,11 @@ impl BasicWorkerBuilder {
     /// Set labels for worker identification
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
         self.labels = labels;
+        self
+    }
+
+    pub fn load_report_dp_size(mut self, dp_size: Option<usize>) -> Self {
+        self.load_report_dp_size = dp_size;
         self
     }
 
@@ -168,6 +176,7 @@ impl BasicWorkerBuilder {
             connection_mode: self.connection_mode,
             runtime_type: self.runtime_type,
             labels: self.labels,
+            load_report_dp_size: self.load_report_dp_size,
             health_config: self.health_config,
             bootstrap_host,
             bootstrap_port,

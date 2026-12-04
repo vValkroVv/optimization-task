@@ -4,17 +4,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import os
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from typing import Any, TypeAlias
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from functools import partial
+from typing import TypeAlias
 
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
-from torch.distributed.tensor.experimental import local_map
+from torch.distributed.tensor import DTensor
+from torch.nn.modules import module as nn_module
 
 from torchtitan.config import CompileConfig, Configurable
 from torchtitan.config.schema.components.loss import (
@@ -24,7 +25,15 @@ from torchtitan.config.schema.components.loss import (
     MSELossConfig,
     MTPLossConfig,
 )
+from torchtitan.distributed.fsdp import (
+    deferred_head_groups,
+    get_fsdp_param_groups,
+    shares_fsdp_group_outside_head,
+)
+from torchtitan.ops.cuda_ce import cuda_ce, cuda_ce_supported, prepare_cuda_ce
 from torchtitan.tools.logging import logger
+from torchtitan.models.common.aux_loss_math import vocabulary_z_loss_per_token
+from torchtitan.protocols.batch import BatchMetadata
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -32,93 +41,68 @@ IGNORE_INDEX = -100
 LossFunction: TypeAlias = Callable[..., torch.Tensor]
 
 
-def cross_entropy_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Cross-entropy loss with sum reduction for token-based normalization."""
-    if isinstance(pred, DTensor) and isinstance(labels, DTensor):
-        return _cross_entropy_via_local_map(pred, labels)
+def cross_entropy_loss(
+    pred: torch.Tensor,
+    labels: torch.Tensor,
+    valid_target_counts: torch.Tensor,
+    z_loss_eps: float = 0.0,
+) -> torch.Tensor:
+    """Sum row-normalized CE using pre-shift target counts or shifted MTP counts."""
+    logits = pred.float()
+    token_losses = _cross_entropy_per_token(logits, labels)
+    if z_loss_eps != 0.0:
+        token_losses = token_losses + z_loss_eps * vocabulary_z_loss_per_token(
+            logits, labels, ignore_index=IGNORE_INDEX
+        )
+    return _sum_row_normalized_losses(token_losses, valid_target_counts)
 
+
+def _cross_entropy_per_token(
+    logits: torch.Tensor, labels: torch.Tensor
+) -> torch.Tensor:
     return torch.nn.functional.cross_entropy(
-        pred.flatten(0, 1).float(),
+        logits.flatten(0, 1),
         labels.flatten(0, 1),
-        reduction="sum",
+        reduction="none",
         ignore_index=IGNORE_INDEX,
-    )
+    ).view_as(labels)
 
 
-def _cross_entropy_via_local_map(pred: DTensor, labels: DTensor) -> torch.Tensor:
-    mesh = pred.device_mesh
-    # Labels don't have a vocab dim.
-    expected_labels_placements = tuple(
-        Replicate() if isinstance(p, Shard) and p.dim == 2 else p
-        for p in pred.placements
-    )
-    if labels.placements != expected_labels_placements:
-        raise ValueError(
-            f"cross_entropy_loss: expected labels placements {expected_labels_placements}, "
-            f"got {labels.placements}"
-        )
-
-    # After local flatten(0, 1), tensor dims are [batch*seq, vocab].
-    # Per-axis placement:
-    #   Shard on batch/seq -> Shard(0) (valid because reduction is sum)
-    #   Shard on vocab -> Shard(1)
-    def _flatten_placement(p):
-        if isinstance(p, Shard):
-            return Shard(0 if p.dim == 0 else p.dim - 1)
-        return p
-
-    vocab_sharded = any(isinstance(p, Shard) and p.dim == 2 for p in pred.placements)
-
-    # Per-axis output placement for sum reduction:
-    #   Shard on non-vocab-dim -> Partial
-    #   Shard on vocab-dim -> Replicate
-    out_placements = [
-        Partial() if isinstance(p, Shard) and p.dim != 2 else Replicate()
-        for p in pred.placements
-    ]
-
-    @local_map(
-        out_placements=out_placements,
-        in_placements=(pred.placements, labels.placements),
-        in_grad_placements=(pred.placements, labels.placements),
-        device_mesh=mesh,
-    )
-    def _local_cross_entropy(
-        pred_local: torch.Tensor, labels_local: torch.Tensor
-    ) -> torch.Tensor:
-        flat_pred = pred_local.flatten(0, 1).float()
-        flat_labels = labels_local.flatten(0, 1)
-        if not vocab_sharded:
-            return torch.nn.functional.cross_entropy(
-                flat_pred,
-                flat_labels,
-                reduction="sum",
-                ignore_index=IGNORE_INDEX,
-            )
-
-        # vocab_sharded == True => loss parallel case
-        # TODO: rewrite the entire loss parallel using megatron style.
-        flat_pred_placements = tuple(_flatten_placement(p) for p in pred.placements)
-        flat_labels_placements = tuple(_flatten_placement(p) for p in labels.placements)
-        pred_dtensor = DTensor.from_local(
-            flat_pred, mesh, flat_pred_placements, run_check=False
-        )
-        labels_dtensor = DTensor.from_local(
-            flat_labels, mesh, flat_labels_placements, run_check=False
-        )
-        loss_dtensor = torch.nn.functional.cross_entropy(
-            pred_dtensor,
-            labels_dtensor,
-            reduction="sum",
-            ignore_index=IGNORE_INDEX,
-        )
-        assert isinstance(loss_dtensor, DTensor)
-        return loss_dtensor.to_local()
-
-    return _local_cross_entropy(pred, labels)
+def _sum_row_normalized_losses(
+    token_losses: torch.Tensor, valid_target_counts: torch.Tensor
+) -> torch.Tensor:
+    return (token_losses.sum(dim=-1) / valid_target_counts.clamp_min(1)).sum()
 
 
-def mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+def _ce_gradient_scales(
+    valid_target_counts: torch.Tensor, scale: float, mtp_weight: float | None
+) -> torch.Tensor:
+    counts = valid_target_counts.clamp_min(1).float()
+    numerator = counts.new_full((), scale)
+    if mtp_weight is None:
+        return numerator / counts
+    main_counts, mtp_counts = counts.chunk(2)
+    return torch.cat((numerator / main_counts, numerator * mtp_weight / mtp_counts))
+
+
+def unpack_language_targets(
+    labels: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Decode aligned labels, optional packed positions, and raw row counts."""
+    if labels.ndim == 3:
+        if labels.shape[1] not in (2, 3):
+            raise ValueError("Language targets must have two or three dense planes")
+        positions = labels[:, 2] if labels.shape[1] == 3 else None
+        return labels[:, 0], positions, labels[:, 1, 0]
+    return labels, None, None
+
+
+def _row_counts(labels: torch.Tensor) -> torch.Tensor:
+    """Count aligned valid targets per row."""
+    return (labels != IGNORE_INDEX).sum(dim=-1)
+
+
+def _mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """MSE loss with sum reduction for Transformer models training."""
     return torch.nn.functional.mse_loss(
         pred.float(), labels.float().detach(), reduction="sum"
@@ -128,8 +112,8 @@ def mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 class BaseLoss(ABC, Configurable):
     """Abstract base class for all loss functions.
 
-    Provides compile support and a unified ``__call__`` signature:
-    ``(pred, labels, global_valid_tokens) -> scaled_loss``.
+    Returns the raw ``fn`` value; callers own any outer normalization.
+    Language losses average local rows, then apply the executor's scale.
     Subclasses must implement ``__init__``, call this one first and set
     ``self.fn``.
     """
@@ -147,11 +131,9 @@ class BaseLoss(ABC, Configurable):
     ) -> None:
         del config, compile_config
         self.reset_components()
-        self._step_targets: list[torch.Tensor] = []
-        self._step_target_storages: set[int] = set()
-        # ``schedule.step`` calls that registered targets, so far this run.
-        self._armed_steps = 0
-        self._saw_shape_probe = False
+        self._final_hidden_z_loss_provider: Callable[[], torch.Tensor] | None = None
+        self._in_metadata_probe = False
+        self.execution_scale = 1.0
 
     def _maybe_compile(self, compile_config: CompileConfig | None) -> None:
         if (
@@ -163,25 +145,28 @@ class BaseLoss(ABC, Configurable):
             self.fn = torch.compile(self.fn, backend=compile_config.backend)
 
     def pack_targets(
-        self, labels: torch.Tensor, extra_kwargs: dict[str, Any]
+        self,
+        labels: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        *,
+        pre_shift_target_counts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Fold what this loss needs out of the batch into ``labels``.
 
         A pipeline schedule microbatches the target tensor and nothing else.
         """
-        del extra_kwargs
+        del pre_shift_target_counts, positions
         return labels
 
     def __call__(
         self,
         pred: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None = None,
+        *,
+        batch_metadata: BatchMetadata | None = None,
     ) -> torch.Tensor:
         self._begin_call()
         loss = self.fn(pred, labels)
-        if global_valid_tokens is not None:
-            loss = loss / global_valid_tokens
         self.add_component(self.component_name, loss.detach())
         return self._finish_call(loss)
 
@@ -195,6 +180,12 @@ class BaseLoss(ABC, Configurable):
         what lets ``keep_microbatches`` drop the probe.
         """
         self._calls.append({})
+
+    def bind_final_hidden_z_loss(
+        self, provider: Callable[[], torch.Tensor] | None
+    ) -> None:
+        """Bind the model's local final-hidden penalty, already execution-scaled."""
+        self._final_hidden_z_loss_provider = provider
 
     def _finish_call(self, loss: torch.Tensor) -> torch.Tensor:
         """Close the current call, stamped with the identity of its return.
@@ -210,6 +201,13 @@ class BaseLoss(ABC, Configurable):
         """
         if len(self._calls) <= len(self._call_outputs):
             self._begin_call()  # a call that recorded no components still counts
+        if (
+            self._final_hidden_z_loss_provider is not None
+            and not self._in_metadata_probe
+        ):
+            penalty = self._final_hidden_z_loss_provider()
+            loss = loss + penalty
+            self.add_component(self.component_name, penalty.detach())
         self._call_outputs.append(weakref.ref(loss))
         return loss
 
@@ -276,65 +274,15 @@ class BaseLoss(ABC, Configurable):
         self._call_outputs = outputs[:mark] + [out for _, out in kept]
         self._committed_calls = len(self._calls)
 
-    def set_step_targets(self, targets: Any) -> None:
-        """Register the targets of this ``schedule.step``, by storage.
-
-        Microbatch targets are views of what the trainer passed, while the
-        schedule's metadata probe brings a target of its own -- so an unknown
-        storage is the probe. Registering arms the test, ``None`` disarms it.
-        The tensors are held, not just their addresses: a freed storage is
-        handed straight back out and would read as a microbatch.
-        """
-        pinned: list[torch.Tensor] = []
-        storages: set[int] = set()
-        stack: list[Any] = [targets]
-        while stack:
-            item = stack.pop()
-            if isinstance(item, (list, tuple)):
-                stack.extend(item)
-            elif isinstance(item, torch.Tensor):
-                local = item.to_local() if isinstance(item, DTensor) else item
-                pinned.append(local)
-                storages.add(local.untyped_storage().data_ptr())
-        self._step_targets = pinned
-        self._step_target_storages = storages
-        if storages:
-            self._armed_steps += 1
-
-    def _is_step_target(self, labels: torch.Tensor) -> bool:
-        """Whether ``labels`` is a view of a target registered for this step."""
-        local = labels.to_local() if isinstance(labels, DTensor) else labels
-        return local.untyped_storage().data_ptr() in self._step_target_storages
-
-    def is_shape_probe_target(self, labels: torch.Tensor) -> bool:
-        """Whether ``labels`` came from the schedule's metadata probe.
-
-        Consumes the one probe this run is allowed. Taking a real microbatch
-        for the probe would silently drop its parameter gradients, so an
-        unknown target outside the one window where a probe is possible is an
-        error rather than an assumption.
-        """
-        if not self._step_target_storages or self._is_step_target(labels):
-            return False
-        # The schedule infers gradient metadata while it initializes its
-        # stages, which happens inside the first ``schedule.step`` of the run.
-        if self._armed_steps > 1:
-            raise RuntimeError(
-                "loss called with a target belonging to no microbatch, on "
-                f"step {self._armed_steps} of this run. The schedule runs its "
-                "metadata probe only while it initializes its stages, on the "
-                "first step, so microbatch targets have stopped being views "
-                "of the target passed to step() and the probe test is unsound."
-            )
-        if self._saw_shape_probe:
-            raise RuntimeError(
-                "loss called with a target belonging to no microbatch of this "
-                "step, after the schedule's one metadata probe was already "
-                "seen: the schedule probes more than once now and the probe "
-                "test is unsound."
-            )
-        self._saw_shape_probe = True
-        return True
+    @contextmanager
+    def metadata_probe(self) -> Iterator[None]:
+        """Mark calls used only to infer pipeline gradient shapes."""
+        previous = self._in_metadata_probe
+        self._in_metadata_probe = True
+        try:
+            yield
+        finally:
+            self._in_metadata_probe = previous
 
     def components(self) -> dict[str, torch.Tensor]:
         """Terms accumulated since the last reset. Must sum to the total loss."""
@@ -347,23 +295,65 @@ class BaseLoss(ABC, Configurable):
 
 
 class CrossEntropyLoss(BaseLoss):
-    """Cross-entropy loss with sum reduction for token-based normalization."""
+    """Row-averaged CE for aligned targets with optional pre-shift target counts."""
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = CrossEntropyLossConfig
 
     def __init__(self, config: Config, *, compile_config: CompileConfig | None = None):
         super().__init__(config, compile_config=compile_config)
-        from torchtitan.experiments.four_fusion.stable_ce import (
-            cross_entropy_loss as stable_ce,
+        self.fn: LossFunction = (
+            cross_entropy_loss
+            if config.z_loss_eps == 0.0
+            else partial(cross_entropy_loss, z_loss_eps=config.z_loss_eps)
         )
-
-        self.fn: LossFunction = stable_ce
         self._maybe_compile(compile_config)
+
+    def _normalization(self, labels, raw_counts):
+        if self._in_metadata_probe:
+            return labels.new_ones((labels.shape[0],))
+        return raw_counts if raw_counts is not None else _row_counts(labels)
+
+    def pack_targets(
+        self,
+        labels: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        *,
+        pre_shift_target_counts: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Keep row loss metadata in the target tensor across microbatching."""
+        if pre_shift_target_counts is None:
+            if positions is not None:
+                raise ValueError("Packed positions require pre_shift_target_counts")
+            return labels
+        count_plane = (
+            pre_shift_target_counts.to(labels.dtype).unsqueeze(-1).expand_as(labels)
+        )
+        planes = (labels, count_plane)
+        if positions is not None:
+            planes += (positions.to(labels.dtype),)
+        return torch.stack(planes, dim=1)
+
+    def __call__(
+        self,
+        pred: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        batch_metadata: BatchMetadata | None = None,
+    ) -> torch.Tensor:
+        self._begin_call()
+        labels, _, pre_shift_target_counts = unpack_language_targets(labels)
+        if batch_metadata is not None:
+            pre_shift_target_counts = batch_metadata.pre_shift_target_counts
+        counts = self._normalization(labels, pre_shift_target_counts)
+        loss = self.fn(pred, labels, counts)
+        loss = loss * (self.execution_scale / labels.shape[0])
+        self.add_component(self.component_name, loss.detach())
+        return self._finish_call(loss)
 
 
 class MSELoss(BaseLoss):
-    """MSE loss with sum reduction for Transformer models training (e.g. Flux)."""
+    """Sum-reduction MSE; callers normalize by element count when needed."""
 
     component_name = "mse"
 
@@ -372,7 +362,7 @@ class MSELoss(BaseLoss):
 
     def __init__(self, config: Config, *, compile_config: CompileConfig | None = None):
         super().__init__(config, compile_config=compile_config)
-        self.fn: LossFunction = mse_loss
+        self.fn: LossFunction = _mse_loss
         self._maybe_compile(compile_config)
 
 
@@ -408,7 +398,6 @@ class GradAccumulator:
         num_chunks: int,
         seq_dim: int = 1,
         dtype: torch.dtype,
-        direct_bf16: bool = False,
     ):
         from torch.distributed.device_mesh import DeviceMesh
         from torch.distributed.tensor import DTensor, Placement
@@ -416,7 +405,7 @@ class GradAccumulator:
         self.num_chunks = num_chunks
         self.seq_dim = seq_dim
         self._next_idx = 0
-        self._next_seq_offset = 0
+        self._next_offset = 0
         self._device_mesh: DeviceMesh | None = None
         # Captured from the first added chunk; see __init__ docstring.
         self._placements: tuple[Placement, ...] | None = None
@@ -427,14 +416,7 @@ class GradAccumulator:
         else:
             local = reference
 
-        # DTensor partial gradients retain their original accumulation contract.
-        self._direct = (
-            direct_bf16 and self._device_mesh is None and local.dtype == torch.bfloat16
-        )
-        if self._direct:
-            self._buffer = torch.empty_like(local)
-        else:
-            self._buffer = torch.zeros_like(local, dtype=dtype)
+        self._buffer = torch.zeros_like(local, dtype=dtype)
 
     def add(self, chunk_grad: torch.Tensor) -> None:
         """Add the next chunk gradient sequentially.
@@ -470,14 +452,14 @@ class GradAccumulator:
             chunk_grad = chunk_grad.to(self._buffer.dtype)
 
         chunk_seq_len = chunk_grad.shape[self.seq_dim]
-        start = self._next_seq_offset
+        start = self._next_offset
         end = start + chunk_seq_len
 
         slices = [slice(None)] * self._buffer.ndim
         slices[self.seq_dim] = slice(start, end)
         self._buffer[tuple(slices)] = chunk_grad
 
-        self._next_seq_offset = end
+        self._next_offset = end
         self._next_idx += 1
 
     def result(self) -> torch.Tensor:
@@ -489,8 +471,6 @@ class GradAccumulator:
         """
         from torch.distributed.tensor import DTensor
 
-        if self._direct and self._next_seq_offset != self._buffer.shape[self.seq_dim]:
-            raise ValueError("Chunk writes did not cover the hidden gradient")
         if self._device_mesh is not None:
             if self._placements is None:
                 raise ValueError(
@@ -506,15 +486,6 @@ class GradAccumulator:
         return self._buffer
 
 
-def _fsdp_flags(module: nn.Module) -> tuple[bool, bool]:
-    state = module._get_fsdp_state()  # type: ignore[operator]
-    groups = getattr(state, "_fsdp_param_groups", None)
-    if groups is None:
-        group = getattr(state, "_fsdp_param_group", None)
-        groups = [group] if group is not None else []
-    return state._state_ctx.is_last_backward, all(g.reduce_grads for g in groups)
-
-
 def _is_plain_fsdp(module: nn.Module) -> bool:
     """Torch FSDP2, excluding the gfsdp backend: GFSDPModule subclasses
     FSDPModule on purpose, and its buffer lifecycle must stay untouched by
@@ -524,7 +495,29 @@ def _is_plain_fsdp(module: nn.Module) -> bool:
     return isinstance(module, FSDPModule) and not isinstance(module, GFSDPModule)
 
 
-class ChunkedCELoss(BaseLoss):
+def _head_exposes_logits(head: nn.Module) -> bool:
+    if (
+        nn_module._global_forward_hooks
+        or nn_module._global_backward_hooks
+        or nn_module._global_backward_pre_hooks
+        or head._backward_hooks
+        or head._backward_pre_hooks
+    ):
+        return True
+    native_hook = None
+    if isinstance(head, FSDPModule):
+        state = head._get_fsdp_state()
+        policy = getattr(state, "_mp_policy", None)
+        if getattr(policy, "output_dtype", None) not in (None, torch.bfloat16):
+            return True
+        native_hook = getattr(state, "_post_forward_hook_handle", None)
+    return any(
+        native_hook is None or hook_id != native_hook.id
+        for hook_id in head._forward_hooks
+    )
+
+
+class ChunkedCELoss(CrossEntropyLoss):
     """Chunked cross-entropy loss that splits the sequence dimension to reduce peak memory.
 
     Instead of materializing the full [B, L, V] logits tensor at once, this splits
@@ -545,19 +538,8 @@ class ChunkedCELoss(BaseLoss):
         The lm_head's FSDP reshard-after-forward and reshard-after-backward are
         temporarily disabled during the chunked loop so that the weight stays
         unsharded across all chunks (avoiding repeated all-gathers). Reduce-scatter
-        fires per-chunk, and FSDP2 accumulates the sharded gradients correctly.
-
-    TP / SP composability:
-        Hidden states are redistributed to ``Replicate()`` on the TP mesh
-        before chunking, so each chunk enters the lm_head as ``Replicate()``
-        input regardless of whether SP is enabled. With SP, this is an
-        all-gather from ``Shard(1)``; without SP, it's a no-op.
-
-        When loss parallel is applied, each TP rank
-        computes partial CE on its ``V/tp`` slice, with an internal
-        all-reduce for the correct log-sum-exp.
-
-    CP: Further chunks the local sequence dimension. Works out of the box.
+        fires on the final chunk with the caller reduction policy restored.
+        Groups shared with decoder modules reshard after decoder backward.
 
     Compile: ce_loss can be compiled independently; lm_head is not compiled.
     """
@@ -572,26 +554,25 @@ class ChunkedCELoss(BaseLoss):
         compile_config: CompileConfig | None = None,
     ):
         super().__init__(config, compile_config=compile_config)
-        from torchtitan.experiments.four_fusion.stable_ce import (
-            cross_entropy_loss as stable_ce,
-        )
-
-        self.fn: LossFunction = stable_ce
-        self._maybe_compile(compile_config)
-        direct_bf16 = os.environ.get("GIFT_DIRECT_BF16_DHIDDEN") or "0"
-        if direct_bf16 not in ("0", "1"):
-            raise ValueError("GIFT_DIRECT_BF16_DHIDDEN must be 0 or 1")
-        self._direct_bf16_dhidden = direct_bf16 == "1"
-        if self._direct_bf16_dhidden:
-            logger.info("Chunked loss direct BF16 dHidden enabled")
-        staged_head_dw_env = "GIFT_STAGED_HEAD_DW"
-        staged_head_dw_mode = os.environ.get(staged_head_dw_env) or "0"
-        if staged_head_dw_mode not in ("0", "1"):
-            raise ValueError(f"{staged_head_dw_env} must be 0 or 1")
-        self._staged_head_dw_enabled = staged_head_dw_mode == "1"
-        self._staged_head_dw_logged = False
         self.num_chunks = config.num_chunks
-        self.num_chunks_on_monitoring_steps = config.num_chunks_on_monitoring_steps
+        self._use_cuda_ce = config.use_cuda_ce
+        self._cuda_ce_has_vocab_z_loss = config.z_loss_eps != 0.0
+        self._cuda_ce_logged = False
+        self._cuda_ce_fallback_logged = False
+        self._ce_gradient_scales = _ce_gradient_scales
+        self._reduce_cuda_ce = _sum_row_normalized_losses
+        if (
+            self._use_cuda_ce
+            and compile_config is not None
+            and compile_config.enable
+            and "loss" in compile_config.components
+        ):
+            self._ce_gradient_scales = torch.compile(
+                _ce_gradient_scales, backend=compile_config.backend
+            )
+            self._reduce_cuda_ce = torch.compile(
+                _sum_row_normalized_losses, backend=compile_config.backend
+            )
         self.lm_head: nn.Module | None = None
         # set by the trainer; only real PP losses use it (probes stay synced)
         self.is_last_accumulation_step = True
@@ -613,75 +594,57 @@ class ChunkedCELoss(BaseLoss):
                     "Chunked loss head shares its FSDP group with other modules; "
                     "keeping per-microbatch all-reduce synchronization."
                 )
+        if isinstance(lm_head, FSDPModule):
+            # A shared HSDP group receives partial backwards from head chunks.
+            # Keep reduce-scatter layout stable when decoder parameters are unused.
+            for group in get_fsdp_param_groups(lm_head, initialize=False):
+                if (
+                    hasattr(group, "reduce_scatter_unused_params")
+                    and getattr(group.mesh_info, "replicate_process_group", None)
+                    is not None
+                    and shares_fsdp_group_outside_head(group, lm_head)
+                ):
+                    group.reduce_scatter_unused_params = True
 
     def __call__(
         self,
         pred: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None = None,
+        *,
         sync_all_reduce: bool = True,
+        batch_metadata: BatchMetadata | None = None,
     ) -> torch.Tensor:
-        """Compute chunked cross-entropy loss.
-
-        ``pred`` should be hidden states from model forward with
-        ``_skip_lm_head=True``.
-
-        When ``pred`` does not require grad (e.g. validation), runs chunked
-        forward only — no per-chunk backward or gradient accumulation.
-
-        ``sync_all_reduce=False`` defers the head's HSDP replica all-reduce
-        (torch FSDP only); the PP schedule passes ``False`` to every loss but
-        the optimizer step's last real one, which gets ``True`` and drains
-        the deferred accumulator.
-
-        Returns a differentiable loss. When ``.backward()`` is called on it
-        (either by the trainer or the PP schedule), it triggers backward
-        through the decoder via a custom autograd Function.
-        """
-        pred = self._replicate_on_tp(pred)
+        """Project dense chunks, then graft their accumulated gradient to the decoder."""
+        shape_probe = self._in_metadata_probe
+        labels, _, pre_shift_target_counts = unpack_language_targets(labels)
+        if batch_metadata is not None:
+            pre_shift_target_counts = batch_metadata.pre_shift_target_counts
+        counts = self._normalization(labels, pre_shift_target_counts)
         total_loss, accumulated_grad = self._chunked_loss_and_grad(
             pred,
             labels,
-            global_valid_tokens,
             component=self.component_name,
-            shape_probe=self.is_shape_probe_target(labels),
+            shape_probe=shape_probe,
+            valid_target_counts=counts,
+            batch_metadata=batch_metadata,
             sync_all_reduce=sync_all_reduce,
         )
         if accumulated_grad is None:
             return self._finish_call(total_loss)
-
         return self._finish_call(self._finish(pred, accumulated_grad, total_loss))
-
-    @staticmethod
-    def _replicate_on_tp(pred: torch.Tensor) -> torch.Tensor:
-        """Gather the TP axis so ``lm_head`` sees Replicate input.
-
-        Called from ``__call__``, because the gradient is grafted onto what this
-        returns: done on a local copy instead, the redistribute is missing from
-        the caller's graph and a sequence-sharded input gets a ``Replicate`` grad.
-        Keyed on the mesh axis rather than a tensor dim, so it also serves the
-        stacked ``[num_mtp + 1, B, S, D]`` input, where the sequence axis is 2.
-        """
-        names = pred.device_mesh.mesh_dim_names if isinstance(pred, DTensor) else None
-        if names is None or "tp" not in names:
-            return pred
-        tp = names.index("tp")
-        if isinstance(pred.placements[tp], Replicate):
-            return pred
-        placements = list(pred.placements)
-        placements[tp] = Replicate()
-        return pred.redistribute(pred.device_mesh, tuple(placements))
 
     def _chunked_loss_and_grad(
         self,
         hidden_states: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None = None,
         *,
         num_heads: int = 1,
+        mtp_weight: float | None = None,
         component: str | None = None,
         argmax_sink: list[torch.Tensor] | None = None,
         shape_probe: bool = False,
+        valid_target_counts: torch.Tensor,
+        batch_metadata: BatchMetadata | None = None,
         sync_all_reduce: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run chunked ``lm_head`` + cross-entropy over the sequence.
@@ -689,164 +652,336 @@ class ChunkedCELoss(BaseLoss):
         Returns ``(total_loss, grad w.r.t. hidden_states)``, the gradient
         ``None`` in validation. ``num_heads`` are the heads ``MTPLoss`` folded
         into the batch axis, split back out in ``_chunk_loss``; ``component``
-        names the metrics term, ``None`` leaving that to the caller. For a
+        names the metrics term, ``None`` leaving that to the caller. CE divisors
+        can differ from hidden-loss metadata for folded MTP batches. For a
         torch-FSDP head in its own group, ``sync_all_reduce=False`` defers
         the HSDP replica all-reduce across gradient-accumulation steps.
         """
         num_chunks = self.num_chunks
         lm_head = self.lm_head
         assert lm_head is not None, "Set lm_head before calling ChunkedCELoss"
-        fsdp_enabled = isinstance(lm_head, FSDPModule)
-        # gfsdp heads keep main's flag-transparent path untouched (its buffer
-        # lifecycle is managed outside; see GFSDPModule).
-        plain_fsdp = fsdp_enabled and _is_plain_fsdp(lm_head)
+        fsdp_head = lm_head if isinstance(lm_head, FSDPModule) else None
+        plain_fsdp = fsdp_head is not None and _is_plain_fsdp(lm_head)
         if not self._head_has_own_fsdp_group:
             sync_all_reduce = True
 
-        # Check if it's training model or validation mode
-        requires_grad = hidden_states.requires_grad
-
-        # Chunking always operates on the *local* view: when ``t`` is a
-        # Shard(1) DTensor, chunking the global view would distribute whole
-        # chunks across ranks (e.g. size=2, num_chunks=8: chunks 0-3 on
-        # rank 0, 4-7 on rank 1), leaving half the per-chunk DTensors with
-        # local seq=0 and breaking GradAccumulator's slice writes.
-        # ``local_map`` runs the chunking body on plain tensors; under the
-        # non-DTensor (eager) path we call ``_chunk_local`` directly.
-        # ``.contiguous()`` breaks shared storage from ``torch.chunk``.
-        def _chunk_local(t):
-            return tuple(c.contiguous() for c in torch.chunk(t, num_chunks, dim=1))
+        # A frozen decoder can still train the head; no_grad remains evaluation.
+        needs_input_grad = torch.is_grad_enabled() and hidden_states.requires_grad
+        requires_grad = needs_input_grad or (
+            torch.is_grad_enabled()
+            and not shape_probe
+            and lm_head.training
+            and any(p.requires_grad for p in lm_head.parameters())
+        )
 
         def _chunk(t):
-            if not isinstance(t, DTensor):
-                return _chunk_local(t)
-            p = t.placements
-            wrapped = local_map(
-                _chunk_local,
-                out_placements=(p,) * num_chunks,
-                in_placements=(p,),
-                device_mesh=t.device_mesh,
-            )
-            return wrapped(t)
+            return tuple(c.contiguous() for c in torch.chunk(t, num_chunks, dim=1))
 
         # ``detach`` + ``requires_grad_`` makes each chunk a leaf so it
         # accumulates ``.grad`` for ``GradAccumulator``.
         h_chunks = [
-            c.detach().requires_grad_(requires_grad) for c in _chunk(hidden_states)
+            c.detach().requires_grad_(needs_input_grad) for c in _chunk(hidden_states)
         ]
         label_chunks = list(_chunk(labels))
-        staged_dw = None
-        if self._staged_head_dw_enabled and requires_grad and not shape_probe:
-            from torchtitan.distributed.gfsdp._staged_head_dw import (
-                select_staged_head_dw,
-            )
 
-            staged_dw = select_staged_head_dw(lm_head, h_chunks)
-            if not self._staged_head_dw_logged:
-                if staged_dw is not None:
-                    logger.info("GFSDP staged LM-head dW active")
-                else:
-                    logger.warning(
-                        "GFSDP staged LM-head dW is ineligible for this head or input"
-                    )
-                self._staged_head_dw_logged = True
-
-        grad_accumulator = GradAccumulator(
-            hidden_states,
-            num_chunks=num_chunks,
-            dtype=torch.float32,
-            direct_bf16=self._direct_bf16_dhidden,
+        optimize_head = self._use_cuda_ce and requires_grad and not shape_probe
+        # Chunk gradients occupy disjoint sequence slices. For a BF16 local
+        # tensor the FP32 round trip only widens values that are already BF16.
+        buffer_dtype = (
+            torch.bfloat16
+            if optimize_head
+            and hidden_states.dtype == torch.bfloat16
+            and not isinstance(hidden_states, DTensor)
+            else torch.float32
+        )
+        grad_accumulator = (
+            GradAccumulator(hidden_states, num_chunks=num_chunks, dtype=buffer_dtype)
+            if needs_input_grad
+            else None
         )
 
         total_loss = hidden_states.new_zeros((), dtype=torch.float32)
 
+        ce_scales = None
+        softcap = 0.0
+        if (
+            optimize_head
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and not isinstance(hidden_states, DTensor)
+            and not self._cuda_ce_has_vocab_z_loss
+            and argmax_sink is None
+            and not _head_exposes_logits(lm_head)
+            and (num_heads == 1 or (num_heads == 2 and mtp_weight is not None))
+            and labels.dtype == torch.int64
+        ):
+            from torchtitan.distributed.gfsdp._direct_head_dw import (
+                has_native_head_forward,
+            )
+            from torchtitan.models.common.embeddings.token_debeddings import Unembedding
+            from torchtitan.models.common.nn_modules import Linear
+
+            head_type = getattr(type(lm_head), "_gfsdp_orig_cls", type(lm_head))
+            if head_type is Unembedding:
+                assert isinstance(lm_head, Unembedding)
+                softcap = lm_head.logit_softcap
+            fp32 = torch.finfo(torch.float32)
+            if (
+                head_type in (Linear, Unembedding)
+                and has_native_head_forward(lm_head, head_type)
+                and torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
+                and (
+                    softcap == 0.0
+                    or (
+                        fp32.tiny <= softcap <= 1.0 / fp32.tiny
+                        and "hidden_z_loss"
+                        not in getattr(lm_head, "_aux_loss_kinds", ())
+                    )
+                )
+            ):
+                prepare_cuda_ce()
+                scale = self.execution_scale / (hidden_states.shape[0] // num_heads)
+                ce_scales = self._ce_gradient_scales(
+                    valid_target_counts, scale, mtp_weight
+                )
+
         # Keep the weight unsharded across chunks, coalesce the per-chunk grad
         # syncs into one reduce-scatter, and give back what the caller set.
-        was_last_backward = was_sync = True
-        if fsdp_enabled:
-            was_last_backward, was_sync = _fsdp_flags(lm_head)
-            lm_head.set_reshard_after_forward(False)
-            lm_head.set_reshard_after_backward(False)
-            lm_head.set_requires_gradient_sync(False, recurse=False)
-            lm_head.set_is_last_backward(False)
+        fsdp_state = None
+        direct_dw = None
+        was_last_backward = True
+        was_auto_reshard: bool | None = False
+        saved_groups = []
+        if fsdp_head is not None:
+            fsdp_state = fsdp_head._get_fsdp_state()
+            was_last_backward = fsdp_state._state_ctx.is_last_backward
+            was_auto_reshard = fsdp_state._auto_reshard_after_forward
+            saved_groups = [
+                (
+                    group,
+                    group.reduce_grads,
+                    getattr(group, "all_reduce_grads", None),
+                    group.reshard_after_backward,
+                    group.post_forward_mesh_info,
+                )
+                for group in get_fsdp_param_groups(fsdp_head)
+            ]
+            if optimize_head and not plain_fsdp and sync_all_reduce:
+                from torchtitan.distributed.gfsdp._direct_head_dw import (
+                    select_direct_head_dw,
+                )
 
+                direct_dw = select_direct_head_dw(lm_head, h_chunks)
+            fsdp_head.set_reshard_after_forward(False)
+            fsdp_head.set_reshard_after_backward(False)
+            # The reduce_grads flag suppresses chunk reduce-scatter without changing
+            # the independent HSDP all_reduce_grads policy.
+            for group, _, _, _, _ in saved_groups:
+                group.reduce_grads = False
+            fsdp_head.set_is_last_backward(False)
+
+        # Exceptions release borrowed weights now; success can defer to decoder.
+        from torchtitan.models.common.regularization import hidden_loss_chunk
+
+        row_token_counts = None
+        if "hidden_z_loss" in getattr(lm_head, "_aux_loss_kinds", ()):
+            physical = batch_metadata.token_mask if batch_metadata is not None else None
+            row_token_counts = (
+                physical.sum(dim=-1, dtype=torch.int64)
+                if physical is not None
+                else hidden_states.new_full(
+                    (hidden_states.shape[0],), hidden_states.shape[1], dtype=torch.int64
+                )
+            )
+        completed = False
+        token_offset = 0
         try:
-            if staged_dw is not None:
-                staged_dw.begin()
-            last_idx = len(h_chunks) - 1
-            for i, (h_chunk, label_chunk) in enumerate(zip(h_chunks, label_chunks)):
-                # torch FSDP: sync unconditionally, as before the gfsdp
-                # rework — the stock no-sync left by the PP backward would
-                # otherwise accumulate an unsharded fp32 head gradient.
-                if fsdp_enabled and (was_sync or plain_fsdp) and i == last_idx:
-                    lm_head.set_requires_gradient_sync(True, recurse=False)
-                    if plain_fsdp:
-                        # the sync setter also arms AR, so override it last
-                        lm_head.set_requires_all_reduce(sync_all_reduce, recurse=False)
+            with direct_dw or nullcontext():
+                last_idx = len(label_chunks) - 1
+                for i, label_chunk in enumerate(label_chunks):
+                    h_chunk = h_chunks[i]
+                    if fsdp_head is not None and i == last_idx:
+                        # One final reduce-scatter; shared norm/tied-embedding groups
+                        # must keep gathered weights for the decoder backward.
+                        for group, sync, all_reduce, backward, forward in saved_groups:
+                            if (
+                                requires_grad
+                                and not shape_probe
+                                and (sync or plain_fsdp)
+                                and getattr(
+                                    group, "reduce_scatter_unused_params", False
+                                )
+                            ):
+                                # Chunk accumulation uses reduce_dtype; unused siblings
+                                # must contribute zeros in that same dtype, not param_dtype.
+                                for param in group.fsdp_params:
+                                    if (
+                                        param.reduce_dtype is not None
+                                        and param.unsharded_param.requires_grad
+                                        and param.unsharded_accumulated_grad is None
+                                        and param.unsharded_param.grad is None
+                                    ):
+                                        param.unsharded_accumulated_grad = (
+                                            torch.zeros_like(
+                                                param.unsharded_param,
+                                                dtype=param.reduce_dtype,
+                                            )
+                                        )
+                            group.reduce_grads = sync or plain_fsdp
+                            if all_reduce is not None:
+                                group.all_reduce_grads = (
+                                    sync_all_reduce if plain_fsdp else all_reduce
+                                )
+                            group.reshard_after_backward = backward and not (
+                                hidden_states.requires_grad
+                                and forward is None
+                                and shares_fsdp_group_outside_head(group, fsdp_head)
+                            )
 
-                logits = (
-                    lm_head(h_chunk, _staged_head_dw=staged_dw)
-                    if staged_dw is not None
-                    else lm_head(h_chunk)
-                )
-                if argmax_sink is not None:
-                    # Greedy predictions for the acceptance counters, taken from
-                    # the logits this loop already materializes; cat over the
-                    # sequence restores the full [B, S] argmax per head.
-                    with torch.no_grad():
-                        argmax_sink.append(logits.detach().argmax(dim=-1))
+                    token_end = token_offset + label_chunk.shape[1]
+                    with hidden_loss_chunk(
+                        lm_head,
+                        token_start=token_offset,
+                        token_end=token_end,
+                        batch_metadata=batch_metadata,
+                        row_token_counts=row_token_counts,
+                    ):
+                        projection_kwargs: dict[str, object] = {}
+                        if direct_dw is not None:
+                            projection_kwargs["direct_head_dw"] = direct_dw
+                        raw_logits = ce_scales is not None and softcap > 0.0
+                        if raw_logits:
+                            projection_kwargs["raw_logits"] = True
+                        logits = lm_head(h_chunk, **projection_kwargs)
+                        dlogits = None
+                        if (
+                            ce_scales is not None
+                            and logits.requires_grad
+                            and logits._base is None
+                            and cuda_ce_supported(logits, label_chunk)
+                        ):
+                            dlogits = logits.detach()
+                            token_losses = cuda_ce(
+                                dlogits, label_chunk, ce_scales, softcap
+                            )
+                            chunk_loss = self._chunk_loss(
+                                logits,
+                                label_chunk,
+                                num_heads=num_heads,
+                                valid_target_counts=valid_target_counts,
+                                token_losses=token_losses,
+                            )
+                            if not self._cuda_ce_logged:
+                                logger.info("CUDA CE active (softcap=%g)", softcap)
+                                self._cuda_ce_logged = True
+                        else:
+                            if raw_logits:
+                                from torchtitan.models.common.regularization import (
+                                    apply_softcap,
+                                )
 
-                chunk_loss = self._chunk_loss(
-                    logits, label_chunk, global_valid_tokens, num_heads=num_heads
-                )
-                total_loss = total_loss + chunk_loss.detach()
-                if component is not None:
-                    self.add_component(component, chunk_loss.detach())
+                                logits = apply_softcap(logits, softcap)
+                            chunk_loss = self._chunk_loss(
+                                logits,
+                                label_chunk,
+                                num_heads=num_heads,
+                                valid_target_counts=valid_target_counts,
+                            )
+                            if optimize_head and not self._cuda_ce_fallback_logged:
+                                logger.warning(
+                                    "CUDA CE unavailable for this loss call; using reference CE"
+                                )
+                                self._cuda_ce_fallback_logged = True
+                        if argmax_sink is not None:
+                            # Greedy predictions for the acceptance counters, taken from
+                            # the logits this loop already materializes; cat over the
+                            # sequence restores the full [B, S] argmax per head.
+                            with torch.no_grad():
+                                argmax_sink.append(logits.detach().argmax(dim=-1))
 
-                if requires_grad and shape_probe:
-                    # PP shape probe runs on garbage activations: take the grad
-                    # w.r.t. the input only, so nothing lands in lm_head's grads.
-                    (chunk_grad,) = torch.autograd.grad(chunk_loss, h_chunk)
-                    grad_accumulator.add(chunk_grad)
-                elif requires_grad:
-                    chunk_loss.backward()
-                    assert h_chunk.grad is not None
-                    grad_accumulator.add(h_chunk.grad)
-                    h_chunk.grad = None
-            if staged_dw is not None:
-                staged_dw.check_reduced()
+                        total_loss = total_loss + chunk_loss.detach()
+                        if component is not None:
+                            self.add_component(component, chunk_loss.detach())
+
+                        if requires_grad and shape_probe:
+                            # PP shape probe runs on garbage activations: take the grad
+                            # w.r.t. the input only, so nothing lands in lm_head's grads.
+                            (chunk_grad,) = torch.autograd.grad(chunk_loss, h_chunk)
+                            assert grad_accumulator is not None
+                            grad_accumulator.add(chunk_grad)
+                        elif requires_grad:
+                            if dlogits is None:
+                                chunk_loss.backward()
+                            else:
+                                logits.backward(dlogits)
+                            if grad_accumulator is not None:
+                                assert h_chunk.grad is not None
+                                grad_accumulator.add(h_chunk.grad)
+                                h_chunk.grad = None
+                        if dlogits is not None:
+                            del dlogits, logits
+                    token_offset = token_end
+            completed = True
         finally:
-            if staged_dw is not None:
-                staged_dw.close()
-            if fsdp_enabled:
-                lm_head.set_is_last_backward(was_last_backward)
-                lm_head.set_reshard_after_forward(True)
-                lm_head.set_reshard_after_backward(True)
-                lm_head.set_requires_gradient_sync(
-                    True if plain_fsdp else was_sync, recurse=False
-                )
-                if plain_fsdp:
-                    lm_head.set_requires_all_reduce(sync_all_reduce, recurse=False)
-                lm_head.reshard()
+            if fsdp_head is not None and fsdp_state is not None:
+                fsdp_head.set_is_last_backward(was_last_backward)
+                fsdp_state._auto_reshard_after_forward = was_auto_reshard
+                for (
+                    group,
+                    sync,
+                    all_reduce,
+                    reshard_backward,
+                    post_forward_mesh,
+                ) in saved_groups:
+                    group.reduce_grads = True if plain_fsdp else sync
+                    if all_reduce is not None:
+                        group.all_reduce_grads = (
+                            sync_all_reduce if plain_fsdp else all_reduce
+                        )
+                    group.reshard_after_backward = reshard_backward
+                    group.post_forward_mesh_info = post_forward_mesh
+                for group, _, _, backward, forward in saved_groups:
+                    defer = (
+                        completed
+                        and requires_grad
+                        and hidden_states.requires_grad
+                        and not shape_probe
+                        and forward is None
+                        and shares_fsdp_group_outside_head(group, fsdp_head)
+                    )
+                    if (
+                        backward if requires_grad else forward is not None
+                    ) and not defer:
+                        group.reshard()
 
         if not requires_grad:
             return total_loss, None
 
-        accumulated_grad = grad_accumulator.result().to(hidden_states.dtype)
-        return total_loss, accumulated_grad
+        if not hidden_states.requires_grad:
+            # The head gradients were accumulated above. Keep backward valid
+            # for callers even when the decoder features have no graph.
+            return total_loss.requires_grad_(), None
+
+        assert grad_accumulator is not None
+        return total_loss, grad_accumulator.result()
 
     def _chunk_loss(
         self,
         logits: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None,
         *,
         num_heads: int,
+        valid_target_counts: torch.Tensor,
+        token_losses: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Loss for one chunk of ``lm_head`` output."""
-        chunk_loss = self.fn(logits, labels)
-        if global_valid_tokens is not None:
-            chunk_loss = chunk_loss / global_valid_tokens
+        chunk_loss = (
+            self.fn(logits, labels, valid_target_counts)
+            if token_losses is None
+            else self._reduce_cuda_ce(token_losses, valid_target_counts)
+        )
+        # Sequence chunks share their invocation's full row and target counts.
+        chunk_loss = chunk_loss * (self.execution_scale / labels.shape[0])
         return chunk_loss
 
     def _finish(
@@ -881,7 +1016,10 @@ class ChunkedCELoss(BaseLoss):
         different autograd Function.
         """
         return _DecoderOutputGradientBackProp.apply(
-            hidden_states, accumulated_grad, total_loss
+            hidden_states,
+            accumulated_grad,
+            total_loss,
+            deferred_head_groups(lm_head) if fsdp_enabled else (),
         )
 
 
@@ -903,13 +1041,33 @@ class _DecoderOutputGradientBackProp(torch.autograd.Function):
         hidden_states: torch.Tensor,
         accumulated_grad: torch.Tensor,
         loss: torch.Tensor,
+        deferred_groups: tuple = (),
     ) -> torch.Tensor:
         ctx.save_for_backward(accumulated_grad)
+        ctx.deferred_groups = deferred_groups
         return loss.detach()
 
     @staticmethod
-    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+    def backward(
+        ctx, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None]:
         (accumulated_grad,) = ctx.saved_tensors
+        if ctx.deferred_groups:
+            # Chunk backwards completed the shared groups' earlier phase. Re-arm
+            # them so the final callback collects tied embedding gradients too.
+            for group in ctx.deferred_groups:
+                group.pre_backward(default_prefetch=False)
+
+            # Release shared siblings after autograd finishes the decoder graph.
+            def reshard_after_decoder():
+                for group in ctx.deferred_groups:
+                    # Split PP backward retains these leaves until its weight phase.
+                    if group.reshard_after_backward:
+                        group.reshard()
+
+            torch.autograd.Variable._execution_engine.queue_callback(
+                reshard_after_decoder
+            )
         # Return accumulated_grad as the gradient for hidden_states.
         # Autograd then propagates this through hidden_states' existing
         # decoder graph — equivalent to hidden_states.backward(accumulated_grad)
@@ -919,7 +1077,7 @@ class _DecoderOutputGradientBackProp(torch.autograd.Function):
         # the loss returns, which would produce a non-trivial grad_output that we need
         # to properly handle. The complicated part is that grad_output might not be
         # on the same device mesh as accumlated_grad.
-        return accumulated_grad, None, None
+        return accumulated_grad, None, None, None
 
 
 class MTPLoss(ChunkedCELoss):
@@ -935,11 +1093,19 @@ class MTPLoss(ChunkedCELoss):
     splits the logits back and applies per-head weights. Chunks are ``H`` times
     bigger: scale ``num_chunks`` accordingly.
 
-    Labels for MTP head ``k`` are the main labels rolled left by ``k`` with the
-    last ``k`` positions ignored (no valid future target). The total loss is
-    ``main_CE + sum_k loss_weights[k] * CE_k``. Every head is normalized by
-    ``global_valid_tokens`` (the main head's valid-token count); the per-head
-    difference of ``k`` tokens is absorbed by ``loss_weights``.
+    Labels for MTP head ``k`` are the main labels rolled left by ``k``. The
+    per-call ``document_aware_loss`` policy uses metadata positions for SFT;
+    pretraining ignores those positions for target eligibility. With document
+    positions, the input horizon must stay in one
+    document, and a target input must also stay in that document when present.
+    A known tail label remains eligible when its target input lies beyond the row.
+    The total loss is
+    ``main_CE + sum_k loss_weights[k] * CE_k``. The next-token head uses
+    pre-shift target counts when supplied; MTP heads use valid shifted-target counts.
+    The caller supplies the outer microbatch/rank averaging denominator.
+
+    ``batch_metadata`` is required. Pipeline shape probes pass an empty container;
+    real calls supply the row counts and any needed masks or document positions.
 
     The trainer wires ``lm_head`` / ``_skip_lm_head`` for any ``ChunkedCELoss``,
     so MTPLoss is set up automatically.
@@ -959,29 +1125,6 @@ class MTPLoss(ChunkedCELoss):
         super().__init__(config, compile_config=compile_config)
         self.loss_weights = list(config.loss_weights)
         self.acceptance_sinks: list[list[dict[str, torch.Tensor]]] = []
-        self._folded_ce = None
-        self._supports_folded_ce = None
-        folded_ce_env = "GIFT_STABLE_CE_FOLDED_BACKWARD"
-        folded_ce_mode = os.environ.get(folded_ce_env) or "0"
-        if folded_ce_mode not in ("0", "1"):
-            raise ValueError(f"{folded_ce_env} must be 0 or 1")
-        if folded_ce_mode == "1":
-            from torchtitan.experiments.four_fusion.stable_ce import (
-                folded_cross_entropy,
-                supports_folded_cross_entropy,
-            )
-
-            self._supports_folded_ce = supports_folded_cross_entropy
-            self._folded_ce = folded_cross_entropy
-            if (
-                compile_config is not None
-                and compile_config.enable
-                and "loss" in compile_config.components
-            ):
-                self._folded_ce = torch.compile(
-                    self._folded_ce, backend=compile_config.backend
-                )
-            logger.info("Stable CE folded backward enabled")
 
     def declared_components(self) -> tuple[str, ...]:
         """``loss_ce``, the weighted MTP mean, and per-head terms when N > 1.
@@ -1001,98 +1144,102 @@ class MTPLoss(ChunkedCELoss):
             ]
         return tuple(names)
 
-    def pack_targets(
-        self, labels: torch.Tensor, extra_kwargs: dict[str, Any]
-    ) -> torch.Tensor:
-        """Carry ``positions`` beside the labels as ``[B, 2, S]``; unpacked in
-        ``__call__``."""
-        positions = extra_kwargs.get("positions")
-        if positions is None:
-            return labels
-        return torch.stack([labels, positions.to(labels.dtype)], dim=1)
-
+    # MTP requires context; standalone callers of the CE parent may omit it.
+    # pyrefly: ignore [bad-override]
     def __call__(
         self,
         pred: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None = None,
+        *,
         sync_all_reduce: bool = True,
+        batch_metadata: BatchMetadata,
+        document_aware_loss: bool = False,
     ) -> torch.Tensor:
-        self._begin_call()
-        # Positions ride inside ``labels`` as [B, 2, S]: a pipeline schedule
-        # microbatches the target tensor and nothing else.
-        positions = None
-        if labels.dim() == 3:
-            labels, positions = labels[:, 0], labels[:, 1]
-
-        # MTP runs only in training: the model returns stacked hidden states
-        # [num_mtp+1, B, S, D]. In eval (or MTP disabled) it returns the usual
-        # [B, S, D] hidden states, so fall back to the main-only chunked CE.
-        if pred.dim() == 3:
+        pre_shift_target_counts = batch_metadata.pre_shift_target_counts
+        if pred.ndim == 3:
             return super().__call__(
-                pred, labels, global_valid_tokens, sync_all_reduce=sync_all_reduce
+                pred,
+                labels,
+                sync_all_reduce=sync_all_reduce,
+                batch_metadata=batch_metadata,
             )
-
-        if pred.dim() != 4:
-            raise ValueError(
-                "MTPLoss expects stacked hidden states [num_mtp+1, B, S, D]; got "
-                f"shape {tuple(pred.shape)}."
-            )
-
+        if pred.ndim != 4:
+            raise ValueError("MTPLoss expects stacked hidden states [num_mtp+1,B,S,D]")
         num_heads = pred.shape[0]
-        if num_heads - 1 != len(self.loss_weights):
-            raise ValueError(
-                f"MTPLoss.loss_weights has length {len(self.loss_weights)} but the "
-                f"model produced {num_heads - 1} MTP head(s)."
-            )
-
-        # Once, on the stack: the folded view inherits it.
-        pred = self._replicate_on_tp(pred)
-        self._reject_sharded_fold(pred, dims=(0, 1), name="the stacked hidden states")
-        self._reject_sharded_fold(labels, dims=(0,), name="the labels")
+        self._begin_call()
+        shape_probe = self._in_metadata_probe
+        labels, _, _ = unpack_language_targets(labels)
+        positions = batch_metadata.positions if document_aware_loss else None
         head_labels = [labels] + [
-            self._shift_labels(labels, head_idx, positions)
-            for head_idx in range(1, num_heads)
+            self._shift_labels(labels, index, positions)
+            for index in range(1, num_heads)
         ]
-
-        sink: list[torch.Tensor] | None = [] if self.acceptance_sinks else None
-
-        # Before the fold: torch.cat makes a new storage that looks like the PP probe.
-        shape_probe = self.is_shape_probe_target(labels)
-        total_loss, accumulated_grad = self._chunked_loss_and_grad(
+        folded_labels = torch.cat(head_labels, dim=0)
+        if batch_metadata.mtp_heads:
+            if len(batch_metadata.mtp_heads) != num_heads - 1:
+                raise ValueError(
+                    "BatchMetadata MTP head count does not match predictions"
+                )
+            metadata_heads = (batch_metadata, *batch_metadata.mtp_heads)
+        else:
+            # Direct callers may supply trunk context without prebuilt children.
+            metadata_heads = (batch_metadata,) * num_heads
+        count_parts = []
+        for index, targets in enumerate(head_labels):
+            raw = pre_shift_target_counts if index == 0 else _row_counts(targets)
+            head_counts = self._normalization(targets, raw)
+            count_parts.append(head_counts)
+        counts = torch.cat(count_parts)
+        folded_metadata = None
+        if "hidden_z_loss" in getattr(self.lm_head, "_aux_loss_kinds", ()):
+            folded_token_mask = None
+            if batch_metadata.token_mask is not None:
+                physical_masks: list[torch.Tensor] = []
+                for head in metadata_heads:
+                    physical_mask = head.token_mask
+                    if physical_mask is None:
+                        raise ValueError(
+                            "MTP heads require physical token masks when the trunk "
+                            "has a physical token mask"
+                        )
+                    physical_masks.append(physical_mask)
+                folded_token_mask = torch.cat(physical_masks)
+            folded_metadata = batch_metadata._replace(
+                token_mask=folded_token_mask,
+                input_horizon_mask=None,
+                mtp_heads=(),
+            )
+        sink = [] if self.acceptance_sinks and not shape_probe else None
+        total, grad = self._chunked_loss_and_grad(
             pred.flatten(0, 1),
-            torch.cat(head_labels, dim=0),
-            global_valid_tokens,
+            folded_labels,
             num_heads=num_heads,
+            mtp_weight=self.loss_weights[0] if len(self.loss_weights) == 1 else None,
+            valid_target_counts=counts,
+            batch_metadata=folded_metadata,
             argmax_sink=sink,
             shape_probe=shape_probe,
             sync_all_reduce=sync_all_reduce,
         )
-
         if sink is not None:
-            # [H*B, S] -> per-head [B, S].
             head_argmaxes = list(torch.chunk(torch.cat(sink, dim=1), num_heads, dim=0))
             counters = self._acceptance_counters(head_argmaxes, labels, positions)
             for subscriber in self.acceptance_sinks:
                 subscriber.append(counters)
-
-        if accumulated_grad is None:
-            return self._finish_call(total_loss)
-
-        # [H*B, S, D] -> [H, B, S, D], matching the decoder's stacked output.
+        if grad is None:
+            return self._finish_call(total)
         return self._finish_call(
-            self._finish(
-                pred, self._unfold_heads(accumulated_grad, num_heads), total_loss
-            )
+            self._finish(pred, grad.unflatten(0, (num_heads, -1)), total)
         )
 
     def _chunk_loss(
         self,
         logits: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None,
         *,
         num_heads: int,
+        valid_target_counts: torch.Tensor,
+        token_losses: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Weighted sum of per-head CEs for one folded chunk; records per-head metrics.
 
@@ -1100,33 +1247,37 @@ class MTPLoss(ChunkedCELoss):
         """
         if num_heads == 1:
             return super()._chunk_loss(
-                logits, labels, global_valid_tokens, num_heads=num_heads
+                logits,
+                labels,
+                num_heads=num_heads,
+                valid_target_counts=valid_target_counts,
+                token_losses=token_losses,
             )
         head_weights = [1.0, *self.loss_weights]
-        assert len(head_weights) == num_heads, (
-            f"{num_heads} head(s) folded into the batch, {len(head_weights)} weight(s)"
-        )
         num_mtp = len(self.loss_weights)
         mtp_weight_total = sum(self.loss_weights)
-        if (
-            self._folded_ce is not None
-            and self._supports_folded_ce is not None
-            and self._supports_folded_ce(logits, labels)
-        ):
-            raw_losses = self._folded_ce(logits, labels, num_heads)
-        else:
-            raw_losses = (
-                self.fn(head_logits, head_labels)
-                for head_logits, head_labels in zip(
-                    torch.chunk(logits, num_heads, dim=0),
-                    torch.chunk(labels, num_heads, dim=0),
-                )
-            )
         chunk_loss: torch.Tensor | None = None
-        for head_idx, (weight, raw_loss) in enumerate(zip(head_weights, raw_losses)):
-            if global_valid_tokens is not None:
-                raw_loss = raw_loss / global_valid_tokens
-            head_loss = raw_loss * weight
+        count_chunks = torch.chunk(valid_target_counts, num_heads)
+        loss_chunks = (
+            None if token_losses is None else token_losses.chunk(num_heads, dim=0)
+        )
+        for head_idx, (weight, head_logits, head_labels) in enumerate(
+            zip(
+                head_weights,
+                torch.chunk(logits, num_heads, dim=0),
+                torch.chunk(labels, num_heads, dim=0),
+            )
+        ):
+            head_loss = (
+                super()._chunk_loss(
+                    head_logits,
+                    head_labels,
+                    num_heads=1,
+                    valid_target_counts=count_chunks[head_idx],
+                    token_losses=None if loss_chunks is None else loss_chunks[head_idx],
+                )
+                * weight
+            )
             detached = head_loss.detach()
             if head_idx == 0:
                 self.add_component(self.component_name, detached)
@@ -1142,68 +1293,45 @@ class MTPLoss(ChunkedCELoss):
         return chunk_loss
 
     @staticmethod
-    def _reject_sharded_fold(
-        t: torch.Tensor, *, dims: tuple[int, ...], name: str
-    ) -> None:
-        """Refuse a fold that would not be a view of the local data."""
-        if not isinstance(t, DTensor):
-            return
-        mesh_axis_names = t.device_mesh.mesh_dim_names
-        sharded = {
-            (mesh_axis_names[axis] if mesh_axis_names is not None else axis): p.dim
-            for axis, p in enumerate(t.placements)
-            if isinstance(p, Shard) and p.dim in dims
-        }
-        if sharded:
-            raise ValueError(
-                f"MTPLoss folds the heads into the batch, which needs {name} "
-                f"unsharded on tensor dim(s) {dims}; mesh axes {sharded} shard them."
+    def _shift_labels(
+        labels: torch.Tensor,
+        k: int,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Shift targets while keeping the available input horizon in-document."""
+        if k < 0:
+            raise ValueError(f"MTP target offset must be non-negative, got {k}")
+        sequence_length = labels.shape[1]
+        shifted = torch.full_like(labels, IGNORE_INDEX)
+        if k >= sequence_length:
+            return shifted
+
+        shifted_width = sequence_length - k
+        shifted[:, :shifted_width] = labels[:, k:]
+        if positions is not None:
+            same_input_document = positions[:, k:] == positions[:, :shifted_width] + k
+            shifted[:, :shifted_width] = shifted[:, :shifted_width].masked_fill(
+                ~same_input_document, IGNORE_INDEX
             )
 
-    @staticmethod
-    def _unfold_heads(folded: torch.Tensor, num_heads: int) -> torch.Tensor:
-        """``[num_heads * B, ...]`` -> ``[num_heads, B, ...]``, undoing the fold."""
-        if not isinstance(folded, DTensor):
-            return folded.unflatten(0, (num_heads, -1))
-
-        return DTensor.from_local(
-            folded.to_local().unflatten(0, (num_heads, -1)),
-            folded.device_mesh,
-            tuple(
-                Shard(p.dim + 1) if isinstance(p, Shard) else p
-                for p in folded.placements
-            ),
-            run_check=False,
-        )
-
-    @staticmethod
-    def _shift_labels(
-        labels: torch.Tensor, k: int, positions: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Main labels rolled left by ``k``; targets with no valid future dropped.
-
-        Beyond the last ``k`` positions, ``positions`` (per-document, restarting
-        at 0) also drops targets reached across a document boundary: attention is
-        reset there, so the head cannot see the document it would predict.
-        """
-        # functional padding: slice assignment lowers to DTensor-unsupported
-        # in-place ops under loss parallel
-        tail = torch.full_like(labels[:, -k:], IGNORE_INDEX)
-        shifted = torch.cat([labels[:, k:], tail], dim=1)
-        if positions is None:
-            return shifted
-        # positions step by one inside a document and restart at 0 across a
-        # boundary, so landing k ahead stayed inside iff it advanced by k.
-        # The wrapped tail of the mask is garbage, but the tail is already
-        # IGNORE, so the extra masked_fill there is a no-op.
-        same_doc = torch.roll(positions, shifts=-k, dims=1) == positions + k
-        return shifted.masked_fill(~same_doc, IGNORE_INDEX)
+            # The shifted label may have a target input at t + k + 1. Check its
+            # document only while that input exists; the final known label can
+            # remain eligible after warmup removes its input token.
+            target_input_width = max(sequence_length - k - 1, 0)
+            if target_input_width:
+                same_target_document = (
+                    positions[:, k + 1 :] == positions[:, :target_input_width] + k + 1
+                )
+                shifted[:, :target_input_width] = shifted[
+                    :, :target_input_width
+                ].masked_fill(~same_target_document, IGNORE_INDEX)
+        return shifted
 
     def _acceptance_counters(
         self,
         head_argmaxes: list[torch.Tensor],
         labels: torch.Tensor,
-        positions: torch.Tensor | None,
+        positions: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """One microbatch's acceptance counters from this forward's argmaxes.
 
@@ -1224,7 +1352,12 @@ class MTPLoss(ChunkedCELoss):
             for h in range(1, len(head_argmaxes)):
                 label_h = self._shift_labels(labels, h, positions)
                 valid_h = label_h != IGNORE_INDEX
-                base_h = torch.roll(base, shifts=-h, dims=1)
+                # Shift main predictions to the same target slot. Eligibility
+                # comes from label_h; applying its document mask twice can drop
+                # a valid known tail target.
+                base_h = torch.full_like(base, IGNORE_INDEX)
+                if h < base.shape[1]:
+                    base_h[:, : base.shape[1] - h] = base[:, h:]
                 match_gt = (head_argmaxes[h] == label_h) & valid_h
                 match_base = (head_argmaxes[h] == base_h) & valid_h
                 per_gt.append(match_gt.sum())

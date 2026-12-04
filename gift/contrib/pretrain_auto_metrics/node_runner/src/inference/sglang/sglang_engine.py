@@ -1,6 +1,6 @@
 from math import ceil
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
 import requests
 
@@ -17,6 +17,8 @@ from .sglang_inference import SglangInference
 from .sglang_router_manager import SglangRouter
 
 WORKER_PORT_OFFSET = 1
+# DPA uses dist-init offsets through 13. Keep NCCL at the end of each block.
+DPA_PORT_BLOCK_SIZE = 16
 
 
 class SglangEngine(InferenceEngine):
@@ -56,21 +58,37 @@ class SglangEngine(InferenceEngine):
         )
         self.group_node_rank = self.unit.ranks.index(global_node_rank)
         group_head_host = side_nodes[self.unit.ranks[0]]
-        (group_worker_url,) = self.unit.worker_urls
-        self.inference = SglangInference(
-            hf_checkpoint_path=hf_checkpoint_path,
-            inference_config=self.inference_config,
-            log_profile=log_profile,
-            port=self._worker_port,
-            url=group_worker_url,
-            nnodes=len(self.unit.ranks),
-            node_rank=self.group_node_rank,
-            dist_init_address=(
-                f"{group_head_host}:{self.inference_config.sglang_communication_port}"
-            ),
-        )
+        self.inferences: list[SglangInference] = []
+        packed = len(self.unit.worker_urls) > 1
+        for replica, worker_url in enumerate(self.unit.worker_urls):
+            dist_port = side_config.sglang_communication_port
+            config = side_config
+            base_gpu_id = None
+            if packed:
+                dist_port += replica * DPA_PORT_BLOCK_SIZE
+                config = side_config.model_copy(
+                    update={"nccl-port": dist_port + DPA_PORT_BLOCK_SIZE - 1}
+                )
+                base_gpu_id = replica * side_config.tp * side_config.pp
+            self.inferences.append(
+                SglangInference(
+                    hf_checkpoint_path=hf_checkpoint_path,
+                    inference_config=config,
+                    log_profile=log_profile,
+                    port=self._worker_port + replica,
+                    url=worker_url,
+                    nnodes=len(self.unit.ranks),
+                    node_rank=self.group_node_rank,
+                    dist_init_address=f"{group_head_host}:{dist_port}",
+                    base_gpu_id=base_gpu_id,
+                )
+            )
         self._setup_recorder(record_generations_dir)
         self._setup_obm_proxy(obm_proxy_config, hf_checkpoint_path)
+
+    @property
+    def inference(self) -> SglangInference:
+        return self.inferences[0]
 
     @property
     def _worker_port(self) -> int:
@@ -80,15 +98,19 @@ class SglangEngine(InferenceEngine):
     def inference_instances(self) -> int:
         instances = 0
         for side_nodes, side_config in self.sides:
+            replicas = side_config.local_dpa_replicas(self.gpus_per_node)
+            if self.model_name is None and replicas > 1:
+                instances += len(side_nodes) * replicas
+                continue
             side_gpus = len(side_nodes) * self.gpus_per_node
             gpus_per_instance = side_config.tp * side_config.pp
             instances += side_gpus // gpus_per_instance
         return instances
 
     def _sides(
-        self, nodes: dict[int, str], inference_config: SglangInferenceConfig
+        self, nodes: dict[int, str], inference_config: InferenceConfig
     ) -> list[tuple[dict[int, str], SglangInferenceConfig]]:
-        return [(nodes, inference_config)]
+        return [(nodes, cast(SglangInferenceConfig, inference_config))]
 
     def _make_router(self) -> SglangRouter:
         return SglangRouter(self.router_config, log_profile=self.log_profile)
@@ -107,6 +129,9 @@ class SglangEngine(InferenceEngine):
         if len(side_nodes) % group_nnodes != 0:
             raise ValueError("Nnodes must be divisible by nodes per group")
         ranks = sorted(side_nodes)
+        replicas = 1
+        if self.model_name is None:
+            replicas = side_config.local_dpa_replicas(self.gpus_per_node)
         units = []
         for start in range(0, len(ranks), group_nnodes):
             group_ranks = tuple(ranks[start : start + group_nnodes])
@@ -114,7 +139,10 @@ class SglangEngine(InferenceEngine):
             units.append(
                 EngineUnit(
                     ranks=group_ranks,
-                    worker_urls=(f"http://{head_host}:{self._worker_port}",),
+                    worker_urls=tuple(
+                        f"http://{head_host}:{self._worker_port + replica}"
+                        for replica in range(replicas)
+                    ),
                     prefill_instances=int(side_config.disaggregation_mode == "prefill"),
                     decode_instances=int(side_config.disaggregation_mode == "decode"),
                 )
@@ -172,11 +200,13 @@ class SglangEngine(InferenceEngine):
         self._start_proxies()
         prometheus_port = self.router_config.prometheus_port
         self.router_scraper = self._start_scraper(
-            ScrapeTarget(
-                source="router",
-                endpoint=f":{prometheus_port}",
-                url=f"http://127.0.0.1:{prometheus_port}/metrics",
-            )
+            [
+                ScrapeTarget(
+                    source="router",
+                    endpoint=f":{prometheus_port}",
+                    url=f"http://127.0.0.1:{prometheus_port}/metrics",
+                )
+            ]
         )
 
     def detach(self, units: list[EngineUnit]) -> None:
@@ -196,26 +226,49 @@ class SglangEngine(InferenceEngine):
             f"group_nnodes={len(self.unit.ranks)}, "
             f"sglang_url={self.inference.url}"
         )
-        self.inference.start_inference()
-        self.inference.wait_for_inference_to_initialize()
-        if self.group_node_rank == 0:
-            self.inference.copy_dg_cache_to_nfs()
+        for inference in self.inferences:
+            inference.start_inference()
+        for inference in self.inferences:
+            inference.wait_for_inference_to_initialize()
+            if self.group_node_rank == 0:
+                inference.copy_dg_cache_to_nfs()
         if self.inference_config.enable_metrics:
+            ports = range(self._worker_port, self._worker_port + len(self.inferences))
             self.scraper = self._start_scraper(
-                ScrapeTarget(
-                    source="engine",
-                    endpoint=f":{self._worker_port}",
-                    url=f"http://127.0.0.1:{self._worker_port}/metrics",
-                )
+                [
+                    ScrapeTarget(
+                        source="engine",
+                        endpoint=f":{port}",
+                        url=f"http://127.0.0.1:{port}/metrics",
+                    )
+                    for port in ports
+                ]
             )
+
+    def prepare_stop(self) -> None:
+        if self.group_node_rank != 0:
+            return
+        for inference in self.inferences:
+            process = inference.subprocess_manager
+            if process is not None:
+                process.terminate_parent(timeout=30 * 60)
+
+    def is_stopped(self) -> bool:
+        for inference in self.inferences:
+            process = inference.subprocess_manager
+            if process is not None and not process.process_group_stopped():
+                return False
+        return True
 
     def stop(self) -> None:
         if self.scraper is not None:
             self.scraper.stop()
             self.scraper = None
-        self.inference.stop()
+        for inference in self.inferences:
+            inference.stop()
 
     def close(self) -> None:
+        self._stop_obm_proxy()
         self._stop_router()
         self.stop()
 
@@ -225,15 +278,6 @@ class SglangEngine(InferenceEngine):
             self.router_scraper = None
         self._stop_proxies()
         self.router.stop_router()
-
-    def _start_scraper(self, target: ScrapeTarget) -> MetricsScraper:
-        scraper = MetricsScraper(
-            log_profile=self.log_profile,
-            model_name=self.model_name,
-            targets=[target],
-        )
-        scraper.start()
-        return scraper
 
 
 def _group_nnodes(config: SglangInferenceConfig, gpus_per_node: int) -> int:

@@ -25,8 +25,8 @@ class IdleSleeper:
 
         self.empty_cache_interval = envs.SGLANG_EMPTY_CACHE_INTERVAL.get()
 
-    def maybe_sleep(self):
-        self.poller.poll(1000)
+    def maybe_sleep(self, timeout_ms: int = 1000):
+        self.poller.poll(timeout_ms)
         if (
             self.empty_cache_interval > 0
             and real_time() - self.last_empty_time > self.empty_cache_interval

@@ -70,6 +70,8 @@ _PASSTHROUGH_FIELDS = (
     "rope_theta",
     # SwiGLU activation clipping bound (hard clamp; 0.0 = disabled)
     "swiglu_limit",
+    "branch_multiplier",
+    "linear_attn_output_mult",
 )
 
 # Boolean fields that identify GigaChat3.5 when truthy.
@@ -154,6 +156,10 @@ def _get_model_params(yaml_cfg: "DictConfig") -> Dict[str, Any]:
         params = model_cfg["config_overrides"]
     elif "llm" in model_cfg and "params" in model_cfg["llm"]:
         params = model_cfg["llm"]["params"]
+    elif "config_overrides" in model_cfg:
+        params = model_cfg["config_overrides"]
+    elif "llm" in model_cfg and "config_overrides" in model_cfg["llm"]:
+        params = model_cfg["llm"]["config_overrides"]
     else:
         return {}
 

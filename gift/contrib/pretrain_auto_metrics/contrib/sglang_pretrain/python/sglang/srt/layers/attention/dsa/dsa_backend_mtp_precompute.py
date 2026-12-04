@@ -72,11 +72,10 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> PrecomputedMetadata:
-        """Precompute all shared metadata for multi-step backends.
+        """Precompute this backend's replay metadata for multi-step decoding.
 
-        This function extracts and computes all operations that are
-        identical across different backend instances in multi-step
-        speculative decoding.
+        In decode mode the lengths include this step's draft_decode_len, so
+        each draft step precomputes its own.
 
         Args:
             bs: Batch size
@@ -113,10 +112,10 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for normal decode mode."""
-        max_len = int(seq_lens_cpu.max().item())
+        max_len = int(seq_lens_cpu.max().item()) + self.draft_decode_len
 
         # Convert to int32 and compute cumsum
-        cache_seqlens = seq_lens.to(torch.int32)
+        cache_seqlens = (seq_lens + self.draft_decode_len).to(torch.int32)
         cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
 
         # Get page indices from cache

@@ -20,6 +20,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from array import array
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -636,6 +637,13 @@ class Scheduler(
         )
 
         self.load_snapshot_writer = None
+        self.dp_receiver_id = uuid.uuid4().hex
+        self.dp_received_requests = 0
+        self.dp_received_tokens = 0
+        self._last_load_publish_time = 0.0
+        self._load_report_seq = 0
+        self._load_publish_retry_at = 0.0
+        self._last_load_was_idle = False
         if not is_rank_zero:
             return
 
@@ -667,20 +675,66 @@ class Scheduler(
         else:
             self.idle_sleeper = None
 
-    def publish_load_snapshot(self, force: bool = False):
+    def publish_load_snapshot(self, force: bool = False, idle: bool = False):
         writer = self.load_snapshot_writer
         if writer is None:
             return
+        now = time.monotonic()
+        if now < self._load_publish_retry_at:
+            return False
+        if idle and now - self._last_load_publish_time < 0.02:
+            return
         if not force:
             writer.publish_counter += 1
-            if writer.publish_counter < writer.publish_interval:
+            if (
+                writer.publish_counter < writer.publish_interval
+                and now - self._last_load_publish_time < 5.0
+            ):
                 return
         writer.publish_counter = 0
         try:
             result = self.load_inquirer.get_loads(GetLoadsReqInput(include=["all"]))
-            writer.write(LoadSnapshot.from_get_loads_output(result))
+            snapshot = LoadSnapshot.from_get_loads_output(result)
+            self._load_report_seq += 1
+            snapshot.dp_receiver_id = self.dp_receiver_id
+            snapshot.dp_report_seq = self._load_report_seq
+            snapshot.dp_received_requests = self.dp_received_requests
+            snapshot.dp_received_tokens = self.dp_received_tokens
+            # Grammar admission is acknowledged before these requests reach the waiting queue.
+            snapshot.dp_pending_requests = len(self.grammar_manager.grammar_queue)
+            if self.ps.pp_size > 1:
+                snapshot.dp_pending_requests += sum(
+                    len(batch.reqs)
+                    for batch in self.running_mbs
+                    if batch is not self.running_batch
+                )
+            snapshot.dp_pending_tokens = sum(
+                req.seqlen for req in self.grammar_manager.grammar_queue
+            )
+            if self.chunked_req is not None:
+                snapshot.dp_pending_requests += 1
+                snapshot.dp_pending_tokens += max(
+                    0, self.chunked_req.seqlen - self.chunked_req.fill_len
+                )
+            if not writer.write(snapshot):
+                self._load_publish_retry_at = now + 0.02
+                return False
+            self._load_publish_retry_at = 0.0
+            self._last_load_publish_time = now
+            return True
         except Exception as e:
+            self._load_publish_retry_at = now + 0.02
             logger.warning("load snapshot publish failed: %s", e)
+            return False
+
+    def acknowledge_dp_request(self, req):
+        if (
+            isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput))
+            and req.dp_budget_tokens is not None
+            and req.dp_budget_receiver_id == self.dp_receiver_id
+        ):
+            self.dp_received_requests += 1
+            self.dp_received_tokens += req.dp_budget_tokens
 
     def handle_get_loads_req(self, req: GetLoadsReqInput):
         return self.load_inquirer.get_loads(req)
@@ -1642,6 +1696,7 @@ class Scheduler(
         now = time.monotonic()
         self.session_controller.maybe_reap(now)
         for recv_req in recv_reqs:
+            self.acknowledge_dp_request(recv_req)
             # Skip health check when server is busy — ongoing requests already carry health info.
             if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
                 for_health_check=True
@@ -3400,6 +3455,7 @@ class Scheduler(
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
+        self._last_load_was_idle = False
         self.publish_load_snapshot(force=batch.forward_mode.is_extend())
 
         if batch.forward_mode.is_decode():
@@ -3479,7 +3535,13 @@ class Scheduler(
 
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
-        if not self.is_fully_idle():
+        # Pending PD/grammar queues also need reports when no GPU batch can run.
+        fully_idle = self.is_fully_idle()
+        published = self.publish_load_snapshot(
+            force=True, idle=not fully_idle or self._last_load_was_idle
+        )
+        self._last_load_was_idle = fully_idle and published is not False
+        if not fully_idle:
             return
 
         # memory leak check (skipped for hisparse — pool counters intentionally
@@ -3507,11 +3569,8 @@ class Scheduler(
         # reset device timer window so idle time isn't counted
         self.metrics_reporter.reset_device_timer_window()
 
-        # Publish the idle state so /get_loads and DP balancing do not see stale load.
-        self.publish_load_snapshot(force=True)
-
-        # sleep until next event
-        self.maybe_sleep_on_idle()
+        # Retry a dropped final report promptly without blocking request admission.
+        self.maybe_sleep_on_idle(timeout_ms=20 if published is False else 1000)
 
     def is_fully_idle(self, for_health_check=False) -> bool:
         # Health check piggybacks on running requests in process_output.
@@ -4072,9 +4131,9 @@ class Scheduler(
     def close_session(self, recv_req: CloseSessionReqInput):
         self.session_controller.close(recv_req)
 
-    def maybe_sleep_on_idle(self):
+    def maybe_sleep_on_idle(self, timeout_ms: int = 1000):
         if self.idle_sleeper is not None:
-            self.idle_sleeper.maybe_sleep()
+            self.idle_sleeper.maybe_sleep(timeout_ms)
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""

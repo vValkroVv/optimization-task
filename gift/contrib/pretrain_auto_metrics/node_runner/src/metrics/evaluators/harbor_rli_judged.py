@@ -4,7 +4,7 @@ import os
 import tempfile
 from abc import abstractmethod
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, cast
 
 from ...anonymizer import Anonymizer
 from ...config_model import (
@@ -16,15 +16,17 @@ from ...job_dispatcher import JD
 from ...job_dispatcher.cache_scores.scalar import ScalarCacheScoresBuilder
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from .interface import ScoringMetricsEvaluator
 
 
 class HarborRliJudgedEvaluator(ScoringMetricsEvaluator):
     SCORING_PHASE = "scoring"
     BENCHMARK: str
-    METRICS_DIR_NAME: str | None = None
+    METRICS_DIR_NAME: ClassVar[str] = ""
     autometric_runs_config: HarborRliJudgedEvaluatorConfig
+    artifacts_path: Path
+    metrics_dir: Path
 
     def setup(
         self,
@@ -87,7 +89,7 @@ class HarborRliJudgedEvaluator(ScoringMetricsEvaluator):
         config = self._build_shooter_config()
         root = Path(self.autometric_runs_config.shooter_root)
         env = dict(os.environ)
-        env["RLI_API_BASE"] = self.get_rli_url()
+        env.update(self.rli_env())
         env["PYTHONPATH"] = str(root)
         with tempfile.TemporaryDirectory(prefix=f"{self.BENCHMARK}_") as runtime:
             config_path = Path(runtime) / "config.json"
@@ -113,6 +115,7 @@ class HarborRliJudgedEvaluator(ScoringMetricsEvaluator):
                 cwd=str(root),
                 run_name=f"{self.BENCHMARK}_{self._phase}",
                 env=env,
+                timeout=SHOOTER_TIMEOUT_SECONDS,
             )
             try:
                 manager.start()

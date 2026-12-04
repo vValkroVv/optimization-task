@@ -1,6 +1,7 @@
 import re
 from functools import partial
 
+
 LETTERS = ["А", "Б", "В", "Г", "Д", "Е"]
 
 _ANS = re.compile(r"[Оо]твет\**\s*:\s*\**\s*([А-Е])\b")
@@ -27,8 +28,11 @@ def fewshot_to_target(doc):
     return f"{doc['reasoning']}\nОтвет: {doc['answer']}"
 
 
+_LATIN_TO_CYRILLIC = str.maketrans({"A": "А", "B": "В", "E": "Е"})
+
+
 def process_results(doc, results):
-    text = str(results[0] if results else "")
+    text = str(results[0] if results else "").translate(_LATIN_TO_CYRILLIC)
     m = _ANS.search(text) or _LEAD.match(text)
     pred = m.group(1).upper() if m else ""
     gold = str(doc.get("answer", "")).strip().upper()[:1]

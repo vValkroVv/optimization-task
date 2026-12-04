@@ -232,7 +232,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
 | Argument | Description | Defaults | Options |
 | --- | --- | --- | --- |
 | `--data-parallel-size`<br>`--dp-size` | The data parallelism size. | `1` | Type: int |
-| `--load-balance-method` | The load balancing strategy for data parallelism. The `total_tokens` algorithm can only be used when DP attention is applied. This algorithm performs load balancing based on the real-time token load of the DP workers. | `auto` | `auto`, `round_robin`, `follow_bootstrap_room`, `total_requests`, `total_tokens` |
+| `--load-balance-method` | The load balancing strategy for data parallelism. `total_tokens` uses per-rank token load. `sticky_least_loaded` assigns new routing keys to the rank with the fewest running and waiting requests (token load breaks ties), then retains the assignment until the rank becomes inactive or the server restarts. Keyless requests use least load. | `auto` | `auto`, `round_robin`, `follow_bootstrap_room`, `total_requests`, `total_tokens`, `prefix_affinity`, `sticky_least_loaded` |
 
 ## Multi-node distributed serving
 | Argument | Description | Defaults | Options |

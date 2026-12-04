@@ -1805,6 +1805,7 @@ class MMReceiverBase(ABC):
             if status_value == WaitingImageRequestStatus.SUCCESS:
                 new_recv_reqs.append(waiting_req.recv_req)
             elif status_value == WaitingImageRequestStatus.FAIL:
+                self.scheduler.acknowledge_dp_request(waiting_req.recv_req)
                 logger.error(
                     f"Waiting request {waiting_req.rid} failed: {waiting_req.error_msg} {waiting_req.error_code = }"
                 )
@@ -1816,6 +1817,7 @@ class MMReceiverBase(ABC):
                     )
                 )
             elif status_value == WaitingImageRequestStatus.TIMEOUT:
+                self.scheduler.acknowledge_dp_request(waiting_req.recv_req)
                 logger.error(
                     f"Timed out waiting for image embeddings for request {waiting_req.rid}"
                 )

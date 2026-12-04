@@ -21,7 +21,7 @@ PAM использует `lint`, `validate`, `build`, `unit`, `integration`, `de
 |---|---|
 | `merge_request_event` | [MR](#1-пайплайн-на-mr) |
 | `schedule` (`NIGHTLY=1`) | [ночной](#2-ночной-пайплайн-на-dev) |
-| `push` в `main` | [выкладка кода на Papaya](#3-пайплайн-на-push-в-main) |
+| `push` в `main` | хотфикс → `release:hotfix`; коммит релиз-бота → [доставка на Papaya](#3-пайплайн-на-push-в-main) |
 | `web` (Run pipeline) | [ручные кнопки](#4-ручной-пайплайн-run-pipeline) |
 | `push` в ветку, кроме `main` и `dev` | кнопки `build:*`/`push:papaya_*` и `trigger:papaya`: дочерний пайплайн `ci-cd/pipelines/papaya.yml` с ручной выкладкой кода ветки на Papaya |
 
@@ -43,7 +43,7 @@ flowchart LR
 
   subgraph V[validate · advanced_light]
     v1[check:submodules<br/>MR в protected · allow_failure<br/>contrib/* == latest main/master]
-    v2[check:mr_target<br/>любой MR<br/>MR в main падает: MR нужен в dev]
+    v2[check:mr_target<br/>любой MR<br/>в main только hotfix/* из PAM]
     v3[check:refs<br/>любой MR<br/>пины refs.env = HEAD ветки по умолчанию]
   end
 
@@ -68,10 +68,10 @@ flowchart LR
 |---|---|---|
 | `lint:*` | нет | нет, все `allow_failure: true` |
 | `check:submodules` | да | нет, `allow_failure: true` (переопределено в PAM) |
-| `check:mr_target` | да | да, падает на MR в `main`: MR нужен в `dev` |
+| `check:mr_target` | да | да, в `main` пропускает только `hotfix/*` из проекта PAM |
 | `check:refs` | да | нет, `allow_failure: true`; проверяет, что каждый пин `X_REF` из `build_utils/refs.env` стоит на HEAD ветки по умолчанию `X_REPO_URL` ([`ci/check_refs.py`](../ci/check_refs.py), `git ls-remote` всех пинов параллельно; тег сравнивается по своему коммиту) |
 | `test:unit` | да | да; стартует после всех джоб `lint` и `validate` (`needs`, линтеры и `check:submodules` `optional`: на Draft и MR в незащищённую ветку их нет); упавшая `check:mr_target` его пропускает |
-| `test:integrational` | да | да, ручная; только MR в `dev`, после зелёного `test:unit`; образ `PAM_IMAGE` переписывает ночной релиз |
+| `test:integrational` | да | да, после зелёного `test:unit`: ручная в MR в `dev`, автоматическая в hotfix-MR в `main`; образ `PAM_IMAGE` переписывает ночной релиз |
 | `review:pam` | да | нет, ручная; только MR в `dev`, после зелёного `test:integrational`; замечания на строках diff MR и отчёт `review/review.md` |
 
 GPU-e2e на MR нет: они гоняются только ночью на `dev`.
@@ -210,11 +210,13 @@ job_submitter (`load_pam_base_images`) читает `images.json` из клон�
 
 ## 3. Пайплайн на push в main
 
-Источник — push релиз-бота или merge hotfix-MR.
+При merge `hotfix/* → main` запускается `release:hotfix`. Он использует тот же шаблон версии, атомарной публикации и merge в `dev`, что и nightly. Образы и `images.json` в этой джобе не обновляются. Обе релизные джобы используют одну `resource_group`.
+
+Push коммита `release: vX.Y.Z` запускает доставку. Перед упаковкой `papaya:init` сверяет SHA тега с SHA пайплайна и передаёт тег упаковщику как источник кода.
 
 ```mermaid
 flowchart LR
-  P([push в main]) --> I[papaya:init<br/>anon.py: клон, обезличивание, tar.gz]
+  P([push release-коммита в main]) --> I[papaya:init<br/>anon.py: клон, обезличивание, tar.gz]
   I --> O1[papaya:to_o1] & O2[papaya:to_o2] & O5[papaya:to_o5]
 ```
 
@@ -243,7 +245,7 @@ flowchart LR
 | Механизм | Что уезжает | Как | Когда |
 |---|---|---|---|
 | Образ | `.sqsh` из docker-образа | `enroot import` → `rclone` в S3 `gigaeye-pretrain-checkpoints/papaya/transfer2papaya/{o1,o2,o5}/images/` | ночью после зелёных e2e (`push:papaya_*:nightly`) или кнопкой |
-| Код | обезличенный tar.gz исходников PAM | `anon.py` → `scp` на `o{1,2,5}sagit` → `tar -x` + `git init` | каждый push в `main` |
+| Код | обезличенный tar.gz исходников PAM | `anon.py` → `scp` на `o{1,2,5}sagit` → `tar -x` + `git init` | push релизного коммита в `main` |
 
 ## 6. Тесты зависимых репозиториев (сабмодули `contrib/`)
 
@@ -297,5 +299,5 @@ flowchart LR
 2. **`check:submodules` завязан на «latest»**: в PAM он не блокирует merge (`allow_failure: true`), но краснеет, пока не подвинешь указатель.
 3. **Тихая ночь гоняет e2e.** Релиза нет, но e2e идут каждую ночь даже без новых коммитов.
 4. **Острова и `images.json`.** sqsh попадает на острова не из CI, а синком из S3; `images.json` сохраняет каталоги, которые там были (`o1`/`o5` — `/mnt/nfs/01-home/infidelis/...`, `o2` — `/mnt/nfs/07-share/...`). Если синк кладёт в другое место или запаздывает, замеры на островах не найдут образ.
-5. **Hotfix без тега.** Hotfix-MR в `main` выкатывается на Papaya, но тег и `VERSION` ставит только ночной релиз; hotfix нужно вернуть в `dev` отдельным MR.
+5. **Hotfix выпускает patch без образов.** Проверьте публикацию тега, доставку кода и наличие релизного коммита в `dev`. При конфликте backmerge нужен MR `main → dev` без squash.
 6. **`push:fast`** без `needs` падает с `IMAGE_PATH variable is not set`, если не передать переменную руками.

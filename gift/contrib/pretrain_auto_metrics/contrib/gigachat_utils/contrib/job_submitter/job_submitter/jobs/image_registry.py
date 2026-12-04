@@ -3,10 +3,10 @@ from pathlib import Path
 
 LLMF_BASE_IMAGES = {
     # Hopper regions run the DSA-enabled image (FlashMLA + tilelang + cutlass-dsl).
-    "o1": "/mnt/nfs/07-share/transfer2papaya/images/llm-foundry_2026_10_08_commitdd3cd14f.sqsh",
-    "o2": "/mnt/nfs/07-share/transfer2papaya/images/llm-foundry_2026_10_08_commitdd3cd14f.sqsh",
-    "o5": "/mnt/nfs/07-share/transfer2papaya/images/llm-foundry_2026_10_08_commitdd3cd14f.sqsh",
-    "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/llm-foundry:2026_10_08_commitdd3cd14f",
+    "o1": "/mnt/nfs/07-share/transfer2papaya/images/llm-foundry_2026_11_01_commit849e4619.sqsh",
+    "o2": "/mnt/nfs/07-share/transfer2papaya/images/llm-foundry_2026_11_01_commit849e4619.sqsh",
+    "o5": "/mnt/nfs/07-share/transfer2papaya/images/llm-foundry_2026_11_01_commit849e4619.sqsh",
+    "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/llm-foundry:2026_11_01_commit849e4619",
     # SR004 is A100 and SR006 is older still: both stay on the pre-DSA image, and the DSA
     # suites skip themselves there on the sm90 check rather than failing at kernel launch.
     "SR004": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/llm-foundry:2026_08_14_commitbcaad6f0",
@@ -49,9 +49,9 @@ PAM_BASE_IMAGES = {
         "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_opensource:2026_10_08_commitf91eb911",
     },
     "custom": {
-        "o1": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/pretrain-auto-metrics_custom_2026_10_08_commitf91eb911.sqsh",
-        "o2": "/mnt/nfs/07-share/transfer2papaya/images/pretrain-auto-metrics_custom_2026_10_08_commitf91eb911.sqsh",
-        "o5": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/pretrain-auto-metrics_custom_2026_10_08_commitf91eb911.sqsh",
+        "o1": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/pretrain-auto-metrics_custom_2026_10_17_commita2fbe156.sqsh",
+        "o2": "/mnt/nfs/07-share/transfer2papaya/images/pretrain-auto-metrics_custom_2026_10_17_commita2fbe156.sqsh",
+        "o5": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/pretrain-auto-metrics_custom_2026_10_17_commita2fbe156.sqsh",
         "SR004": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_10_17_commita2fbe156",
         "SR006": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_10_17_commita2fbe156",
         "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_10_17_commita2fbe156",
@@ -83,12 +83,12 @@ VERL_BASE_IMAGES = {
         "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang0.5.14.mcore.2026_09_29_commitc61c0b12",
     },
     "sglang_custom": {
-        "o1": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/verl_0.7.1_app.sglang_custom0.5.14.mcore.2026_09_29_commitc61c0b12.sqsh",
-        "o2": "/mnt/nfs/07-share/transfer2papaya/images/verl_0.7.1_app.sglang_custom0.5.14.mcore.2026_09_29_commitc61c0b12.sqsh",
-        "o5": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/verl_0.7.1_app.sglang_custom0.5.14.mcore.2026_09_29_commitc61c0b12.sqsh",
-        "SR004": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang_custom0.5.14.mcore.2026_10_12_commit0d602eb4",
-        "SR006": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang_custom0.5.14.mcore.2026_10_12_commit0d602eb4",
-        "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang_custom0.5.14.mcore.2026_10_12_commit0d602eb4",
+        "o1": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/verl_0.7.1_app.sglang_custom0.5.14.mcore.2026_10_25_commit8d7091fb.sqsh",
+        "o2": "/mnt/nfs/07-share/transfer2papaya/images/verl_0.7.1_app.sglang_custom0.5.14.mcore.2026_10_25_commit8d7091fb.sqsh",
+        "o5": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/verl_0.7.1_app.sglang_custom0.5.14.mcore.2026_10_25_commit8d7091fb.sqsh",
+        "SR004": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang_custom0.5.14.mcore.2026_10_25_commit8d7091fb",
+        "SR006": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang_custom0.5.14.mcore.2026_10_25_commit8d7091fb",
+        "SR008": "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/verl_0.7.1:app.sglang_custom0.5.14.mcore.2026_10_25_commit8d7091fb",
     },
     "vllm": {
         "o1": "/mnt/nfs/01-home/infidelis/transfer2papaya/images/verl_0.7.1_app.vllm0.17.0.mcore.2026_03_27_commitbb79ea8b.sqsh",

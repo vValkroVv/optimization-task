@@ -48,6 +48,38 @@ checkpoint:
 
 A more exhaustive and up-to-date list of checkpoint config options can be found in `torchtitan/components/checkpoint.py` (`CheckpointManager.Config`).
 
+## SFT random state
+
+Full checkpoints do not save or restore process RNG state. Normal startup and
+seed handling initialize the process streams at startup. In particular,
+randomized debug-router decisions are not guaranteed to continue identically
+after a restart, even when the data cursor is restored. The built-in SFT
+validator restores borrowed module flags and bookkeeping after validation,
+including on failure, but does not restore process random streams.
+
+## Streaming SFT resize
+
+Full checkpoints retain model, optimizer, scheduler, trainer progress and the native
+Streaming cursor when the selected sharding backend supports tensor resharding.
+Save after a complete optimizer step. Streaming SFT requires `drop_last: true`;
+partial row batches and checkpoints inside a logical batch are unsupported.
+`logical_batch_size`, when set, equals the per-rank optimizer batch size and
+controls collation before microbatch slicing.
+
+DP degree, local batch size and global batch size may change on resume. Native
+Streaming resumption retains `epoch`, `sample_in_epoch`, canonical-node count,
+shuffle seed and initial physical-node count, including through repeated resizes.
+Keep the dataset, sampling, shuffle and batching settings consistent and respect
+the selected partition algorithm's topology constraints. Batch grouping, padding
+width, dropped epoch tails and random values assigned to samples may change with
+geometry; resize does not promise identical gradients or a bitwise-identical run.
+
+The runtime rejects checkpoints with obsolete `sft_resume` or `data_geometry`
+fields and checkpoints with a partial `logical_batch` cursor. These formats have
+no supported migration. Continue them with the code that wrote them; to use this
+runtime, load an actual native-cursor checkpoint. Required model, optimizer,
+scheduler and data entries remain strict in DCP.
+
 ## Creating a seed checkpoint
 Sometimes one needs to create a seed checkpoint to initialize a model from step 0.
 E.g. it is hard, if not impossible, for meta initialization on multiple devices to reproduce the initialization on a single device.

@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.unit_tests.config_helpers import write_chat_schema_experiment
 from torchtitan.config import load_config
 from torchtitan.config import build, cli
 from torchtitan.config.errors import ConfigError, ConfigSchemaError
@@ -46,9 +47,9 @@ def test_pathlike_and_mixed_layers_preserve_order_and_caller_data(runtime_builde
     assert layer == original
 
 
-def test_programmatic_open_mapping_null_resets_the_key(runtime_builder):
+def test_programmatic_open_mapping_null_resets_the_key(runtime_builder, tmp_path):
     loaded = load_config(
-        "configs/experiments/sft_llama3_debug.yaml",
+        write_chat_schema_experiment(tmp_path),
         overrides=[
             {"dataloader": {"load_dataset_kwargs": {"option": "old"}}},
             {"dataloader": {"load_dataset_kwargs": {"option": None}}},

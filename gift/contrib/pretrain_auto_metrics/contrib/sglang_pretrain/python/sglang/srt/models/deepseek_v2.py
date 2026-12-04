@@ -83,6 +83,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
     should_skip_post_experts_all_reduce,
+    should_use_dp_reduce_scatterv,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
@@ -963,9 +964,10 @@ class DeepseekV2MoE(nn.Module):
             should_allreduce_fusion=should_allreduce_fusion,
         ):
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
-        # TP1 shared experts are replicated, so add them after all-reduce to
-        # avoid summing the same shared output once per TP rank.
         if self._shared_expert_tp1:
+            # Reduce-scatter also sums the replicated shared contribution.
+            if use_reduce_scatter or should_use_dp_reduce_scatterv():
+                shared_output = shared_output / self.tp_size
             final_hidden_states += shared_output
         return final_hidden_states
 
@@ -1079,9 +1081,10 @@ class DeepseekV2MoE(nn.Module):
             should_allreduce_fusion=should_allreduce_fusion,
         ):
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
-        # TP1 shared experts are replicated, so add them after all-reduce to
-        # avoid summing the same shared output once per TP rank.
         if shared_output is not None and self._shared_expert_tp1:
+            # Reduce-scatter also sums the replicated shared contribution.
+            if use_reduce_scatter or should_use_dp_reduce_scatterv():
+                shared_output = shared_output / self.tp_size
             final_hidden_states += shared_output
         return final_hidden_states
 

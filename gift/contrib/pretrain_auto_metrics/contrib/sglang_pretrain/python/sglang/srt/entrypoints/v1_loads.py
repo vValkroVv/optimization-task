@@ -114,10 +114,13 @@ async def get_loads(
     loads = []
     for load in load_results:
         d = load.to_dict(include_set)
+        d["snapshot_id"] = load.dp_receiver_id
+        d["snapshot_seq"] = load.dp_report_seq
         loads.append(d)
 
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": __version__,
+        "dp_size": tokenizer_manager.server_args.dp_size,
         "loads": loads,
     }

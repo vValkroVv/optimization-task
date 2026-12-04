@@ -132,8 +132,20 @@ max_seq_len: 4096
 ```yaml
 globals:
     delete_converted_hf: false
+    gigafsdp_checkpoint_transfer:
+        upload_to_s3: false
+        delete_from_nfs: false
 ```
-Единственный, интересующий вас параметр - `delete_converted_hf`, удалять ли хф чекпоинт после замеров. По умолчанию **false** — сконвертированный чекпоинт остаётся на диске; в режиме `convertation` этот параметр всегда **false**
+`delete_converted_hf` управляет удалением HF-чекпоинта после замеров. По умолчанию **false** — сконвертированный чекпоинт остаётся на диске; в режиме `convertation` HF сохраняется.
+
+`gigafsdp_checkpoint_transfer` настраивает перенос исходного GigaFSDP-чекпоинта на S3. По умолчанию GigaFSDP-чекпоинты не загружаются на S3 и остаются на NFS.
+
+| Поле | По умолчанию | Назначение |
+| --- | --- | --- |
+| `s3_uri` | Зависит от окружения: Cloud — `s3://gigaeye-pretrain-checkpoints/gigafsdp_checkpoints`, Slurm — `papayaeye-papaya:gigafsdp_checkpoints` | Путь на S3 для загрузки GigaFSDP-чекпоинта: S3 URI или rclone-путь с `gigaeye-s3:` / `papayaeye-papaya:` |
+| `upload_to_s3` | `false` | Загрузить исходный GigaFSDP-чекпоинт на S3 |
+| `delete_from_nfs` | `false` | Удалить исходный GigaFSDP-чекпоинт после успешной загрузки на S3; значение `true` можно установить только при `upload_to_s3: true` |
+
 ## 3. Блок `router`
 ```yaml
 router:
@@ -255,6 +267,54 @@ evaluators:
 ```
 Блок, параметры которого напрямую идут в one-button-metrics, подробная документация [здесь](https://gitlab.ai.cloud.ru/gigallms/one-button-metrics/-/blob/main/docs/4-text.md). Для наших моделей обычно используется `obm_config: devices`.  
 Важно: старый ключ `group` больше не поддерживается, используйте `groups` (список).
+
+### Rollout-ы через `new_obm`
+
+Готовый конфиг [configs/obm/rollouts.yaml](configs/obm/rollouts.yaml) запускает шутер `new_obm`: два повтора GSM8K с агрегацией `flat`. Он основан на `9b_dense.yaml`; настройки модели адаптируйте к своему чекпоинту. Все настройки находятся в одном файле:
+
+```yaml
+autometrics:
+  evaluators:
+    new_obm:
+      obm_config: devices
+      task_overrides:
+        gsm8k:
+          benchmark:
+            rollouts:
+              count_per_item: 2
+              aggregation:
+                mode: flat
+      all:
+        tasks:
+          - gsm8k
+```
+
+Обязательные поля `benchmark.rollouts`: `count_per_item` — целое число больше `1`, `aggregation.mode` — в примере `flat`. Пример не меняет temperature и не гарантирует разные ответы.
+
+#### Запуск
+
+Общий порядок запуска описан в [инструкции PAM](#как-запустить-автометрики).
+
+Для OBM выберите подходящий модели `obm_config`. ID задачи в `task_overrides` должен совпадать с ID в `all.tasks`.
+
+#### Результаты
+
+Пути относительно `CHECKPOINT_DIR`:
+
+| Путь | Содержимое |
+| --- | --- |
+| `artifacts/obm_config.yaml` | Сгенерированный конфиг с `gsm8k.benchmark.rollouts`. |
+| `artifacts/metrics/new_obm/autometrics.log`, `artifacts/metrics/new_obm/obm.log` | Вывод процесса и подробный лог OBM. |
+| `artifacts/metrics/new_obm/all_metrics.jsonl` | Результат GSM8K. |
+| `artifacts/metrics/new_obm/cache/` | Ответы отдельных rollout-ов. |
+
+В `all_metrics.jsonl` значение метрики находится в `metric.value`, а настройки rollout-ов — в `metric.additional.metric_meta.rollouts`. Для этого примера это `count_per_item: 2` и `aggregation.mode: flat`; имя метрики не получает суффикс `@2`.
+
+В кеше запись каждого исходного примера содержит массив `rollouts`: `completion` — ответ модели, `processed` — распарсенный ответ, `matched` — результат сравнения с эталоном.
+
+Без доступа к интернету PAM включает `OBM_ENCRYPT=1`: файлы результатов имеют имена `obm_enc_*` и содержат gzip-сжатые данные.
+
+Другие варианты агрегации: [документация OBM — «Роллауты»](https://gitlab.ai.cloud.ru/gigallms/new_obm/-/blob/feature/refactoring/docs/config.md#роллауты).
 
 ## 10. Блок `evaluators.lm_eval`
 
@@ -514,7 +574,7 @@ AutometricsJobPAM(
 2. `<run>/` - результаты конкретного запуска.
 3. `<run>_metrics.json` - экспортированные численные метрики.
 
-После сбора PAM сам отправляет метрики в JD с `shooter_name: lmms_eval` и версией из `/home/user/lmms_eval_version.txt`.
+После сбора PAM сам отправляет метрики в JD с `shooter_name: lmms_eval`. Версию считает сам lmms-eval (`gigavision-eval jd version`) по коду из сабмодуля `contrib/lmms-eval`: `0.7.1+gv.0.3.7` для релиза, `0.7.1+gv.0.3.7-3-gabcdef123456` для коммитов после него, с суффиксом `-dirty.h<hash>` при локальных правках. Если git-метаданных сабмодуля нет (поставка на Papaya), берётся версия из `contrib/lmms-eval.version`. Строка сохраняется в `lmms_eval_version.txt` рядом с метриками.
 
 Примеры:
 1. [configs/vision/lmms-eval-minimal.yaml](./configs/vision/lmms-eval-minimal.yaml) - минимальный smoke.
@@ -570,7 +630,7 @@ evaluators:
 ```
 Если явно задаёте `baseline.name`, убедитесь, что соответствующие референсные generations действительно есть в dredd data bundle образа.
 
-Для Mean–Var укажите формат пары и параметры судейства явно:
+В локальных конфигурациях Dredd по умолчанию используется Gemma Mean–Var; API-примеры `openai.yaml` и `ift.yaml` сохраняют внешнего MiniMax. Формат пары и параметры судейства задаются явно:
 
 ```yaml
 autometrics:
@@ -584,11 +644,18 @@ autometrics:
         num_retries: 3  # Total HTTP attempts.
         missing_verdict_retries: 0
         pam_mode: false
-        fail_on_error: true
         verbose_errors: true
         system_prompt: ""
         prompt_template: "{question}"
 ```
+
+PAM публикует метрики Dredd, если есть итог по каждой настроенной паре арена × baseline и суммарная доля пропущенных судейств не превышает 1,5%. Порог одинаковый для Gemma и MiniMax.
+
+`baseline.json` — предварительно рассчитанный кэш μ/σ для bundle судьи; хранится рядом с моделью, не в Git. При несовпадении модели сервер отклоняет кэш, отсутствующие записи считает обычным способом.
+
+При запуске `gemma4-meanvar` кэш включается по умолчанию: путь вычисляется внутри джобы относительно каталога модели `$PAM_MODELS_PATH/gemma4-meanvar`. Блок `secondary_inference` для штатного запуска не нужен, переменная `PAM_MODELS_PATH` при сабмите не требуется.
+
+Для переопределения используйте `autometrics.secondary_inference.gemma4-meanvar.mean-var-baseline-cache`: укажите другой путь; значение `null` отключает кэш; для возврата к MiniMax переопределите и `model_name: minimax-m2.7`, и `input_format: prompt_template`.
 
 ## 12. Блок `evaluators`
 ```yaml
@@ -678,7 +745,7 @@ judges:
 | `selection_manifest` | Полный состав суда и артефакт агрегации, для большого пайплайна `big_pipeline.json` |
 | `domain_rules_file` | Доменная рубрика, для большого пайплайна `domain_rules.json` |
 | `llm_timeout` | Таймаут обеих моделей из общего `DEFAULT_REQUEST_TIMEOUT`, `model.timeout` и `judge.timeout` переопределяют его |
-| `parallel`, `judge_parallel` | Запросы кандидата и число одновременно оцениваемых ответов, default кандидата 16 и судьи 8 на primary inference instance, явное значение перекрывает default |
+| `parallel`, `judge_parallel` | Запросы кандидата и число одновременно оцениваемых ответов, default кандидата 128 на primary inference instance и судьи 128 на фактический inference instance этого судьи, явное значение перекрывает default |
 | `judge_min_agreement` | Порог диагностического confident среза, default 0.75, спорные ответы остаются в общем результате |
 | `judge_chat_template_kwargs` | Параметры chat template отдельных судей, должны сохранять контракт manifest |
 | `dataset_file` | Fallback датасета, если у судьи пустой список задач |
@@ -1225,87 +1292,281 @@ python node_runner/src/metrics/evaluators/checkpoint_stats/run.py \
 При неизвестных именах группировка может оставаться `unknown`, но 2D-матрицы
 всё равно получают spectral-статистику. Требуются Torch и safetensors.
 
-## 21. Блок `evaluators.harbor_rli`
+## Блок `evaluators.bfcl`: поиск `xandex` через GigaGateway
 
-`HarborRliEvaluator` запускает SWE-bench и Terminal-Bench через Harbor в RLI-контейнерах.
-Ниже описаны настройки SWE-bench.
+Чтобы выбрать поиск `xandex` в BFCL, задайте:
+
+```yaml
+bfcl:
+  model: gigachat-FC
+  test-category: web_search
+  web-search: xandex
+  gateway-rps: 2
+  num-runs: 1
+  max-parallel-runs: 1
+```
+
+По умолчанию BFCL использует `xandex`. При наличии прямого доступа к сети PAM
+направляет запросы через egress proxy на `/unified/v1/search`; в изолированных
+кластерах без внешнего DNS — через egress RLI (`gym.static.space/v1/tools/execute`,
+RLI-инструмент поиска версии `1.0.4`) с тем же ключом и английским
+индексом по умолчанию. Непустой `WEBSEARCH_API_KEY` в окружении worker имеет
+приоритет над встроенным ключом. Для прежнего поиска задайте `web-search: sber`.
+Подтверждённая пустая выдача считается валидной; исчерпание повторов при сбое
+блокирует публикацию BFCL.
+
+`gateway-rps` ограничивает частоту запросов каждого процесса с учётом
+повторов. Общую квоту нескольких процессов нужно учитывать при настройке.
+Сабметрики поиска в JD получают суффикс `_XANDEX`. При повторном замере
+`globals.full_metrics_recalculate: true` переносит весь прежний каталог
+`artifacts/metrics` в `metrics_<время>` и создаёт новый каталог результатов.
+
+## Блок `evaluators.widesearch`
+
+WideSearch выполняет агентный поиск по 200 заданиям и оценивает таблицы отдельной моделью, по умолчанию четыре попытки на задание
+
+Шутер и данные входят в образ, PAM запускает кандидата и судью, сохраняет ответы, оценки и метрики в `artifacts/metrics/widesearch`
+
+Поиск использует fallback-провайдеры Exa, Tavily, Serp, GigaSearch `/v3/search` и RLI `websearch_sber_v3@1.0.2`, параметры поиска и ссылки на workload credentials задаются конфигурацией
+
+Совместимость кеша проверяется по протоколу и контрольным суммам, повреждённые ответы пересчитываются, ошибки модели и судьи запрещают публикацию метрики, JD получает доли от 0 до 1
+
+В WideSearch чтение проходит Exa indexed → Tavily → GigaCollector → Tavily indexed → RLI → curl_cffi Chrome напрямую и через прокси, `web_failure_policy: record` сохраняет исчерпанные веб-ошибки и продолжает исходного агента, `strict` запрещает итоговую метрику при таких ошибках
+
+Для Airflow используется `pam_cluster` с `evaluators_config.widesearch`, `gw_base` задаёт доступный из worker Gateway, `gw_api_key` содержит ссылку `env:` или `file:` на workload secret, секреты в DAG conf не передаются, недоступность Gateway на O5 требует доступного штатного адреса или прокси, конфигурация рабочего внешнего транспорта сама в образ не входит
+
+Последний fallback читает `WEB_FETCH_PROXY` из окружения worker или `WEB_FETCH_PROXY_FILE` с абсолютным путём к смонтированному workload secret, файл содержит URL прокси либо Webshare `host:port:user:password`, без секрета остаётся прямой запрос curl_cffi
+
+Для PAM путь можно задать в `autometrics.evaluators.widesearch.web_fetch_proxy_file`, для Airflow в `evaluators_config.widesearch.web_fetch_proxy_file`, PAM передаёт его шутеру через окружение, содержимое секрета не входит в overrides, пароль не передавать через DAG conf или extra_env, файл должен быть доступен внутри контейнера worker, требуется образ с обновлённым WIDESEARCH_REF и curl_cffi
+
+Если кластер использует свой доверенный CA, `ca_bundle` задаёт абсолютный путь к уже проверенному PEM bundle, доступному worker, PAM передаёт его в `REQUESTS_CA_BUNDLE` шутера, без параметра сохраняется окружение запуска, проверка TLS остаётся включённой
+
+Backend gateway передаётся в шутер как нейтральный alias, адрес Gateway и цепочки провайдеров по умолчанию заданы в шутере, PAM передаёт выбранный адрес RLI через RLI_API_URL
+
+Судья WideSearch задаётся явно в judge.model_name, локальные пресеты используют Qwen3-30B-A3B-Instruct-2507-FP8, внешний API требует явной авторизации в secondary_inference
+
+## 21. Бенчмарки Harbor RLI
+
+Каждый бенчмарк настраивается отдельным evaluator’ом PAM. Их общий класс
+`HarborRliEvaluator` запускает `harbor_rli.cli`, проверяет результаты и отправляет
+метрики в JD. PAM планирует каждый evaluator отдельно.
+
+| Ключ в `autometrics.evaluators` | Бенчмарк |
+| --- | --- |
+| `terminal_bench` | Terminal-Bench 2.0 |
+| `terminal_bench_2_1` | Terminal-Bench 2.1 |
+| `swe_bench` | SWE-bench Verified |
+| `swe_bench_multilingual` | SWE-bench Multilingual |
+| `harness_bench_lite` | HarnessBench Lite |
+| `harness_bench_medium` | HarnessBench Medium |
+| `cowork_bench` | Cowork-Bench |
+
+`HarborRliEvaluator` запускает SWE-bench и Terminal-Bench через Harbor.
+Backend выбирается полем `backend: rli | yt | auto`, по умолчанию `yt`. YT подключён
+для `swe-bench-verified`, `swe-bench-multilingual`, `terminal-bench-2.0` и
+`terminal-bench-2.1`. HarnessBench и Cowork-Bench используют `rli`: YT-профилей
+для них нет. Агент, task bundle, verifier и имена метрик остаются теми же.
+
+Для общей очереди с одновременным выполнением на RLI и YT:
+
+```yaml
+autometrics:
+  evaluators:
+    swe_bench:
+      backend: auto
+      backend-concurrency:
+        rli: 4
+        yt: 32
+      yt-config: /path/to/yt-profile.yaml
+      agent: mini-swe-agent
+      pass-at-k: 1
+      max-retries: 2
+      job-name: swe-mixed
+```
+
+В режиме `auto` задаются оба положительных лимита вместо `n-concurrent`.
+Они относятся к одному evaluator; лимиты разных evaluator суммируются.
+Свободные слоты обоих backend берут новые задачи из общей очереди.
+После распознанной инфраструктурной ошибки повторная попытка обязательно меняет
+backend; `max-retries` — общий лимит переключений, сохраняемый при resume.
+Нулевой reward и обычные ошибки команд не вызывают переключение.
+
+История всех попыток с фактическим backend, фазой сбоя, exception/traceback и
+путями к логам записывается в `execution.trials` файла
+`harbor_jobs/<job>/result.json`. Полные результаты и трейсы попыток сохраняются
+отдельно в `backend_attempts/<job>/`, включая неудачные попытки перед ретраем.
+В подсчёт метрик входит один итоговый результат на логический trial.
+Поле `backend` в отчёте для JD содержит фактическое `rli`, `yt` или `mixed`.
+PAM добавляет к `job-name` хеш идентичности расчёта: при смене backend,
+профиля, manifest, deployment, лимитов или версии shooter/SDK запускается
+новый Harbor job. Старые `harbor_jobs`, `yt_attempts` и `backend_attempts`
+сохраняются; неизменный расчёт может продолжить свои попытки.
+`force-recalc` всегда создаёт новый job.
+
+Для YT нужны заранее подготовленные образы и профиль. Для SWE Verified,
+Multilingual и Terminal Bench 2.0/2.1 в Harbor включены штатные профили;
+свой профиль можно указать через `yt-config` в блоке конкретного замера:
+
+```yaml
+# Профиль YT; относительные пути считаются от этого файла.
+deployment_config: deployment.yaml
+manifest: images.jsonl
+```
+
+`deployment.yaml` — конфигурация swe-server стенда с namespace
+`harbor`, `worker.runtime_delivery: supplied` и ресурсами из manifest.
+`images.jsonl` связывает задачи и ревизии данных с фактическими RLI-образами и
+подготовленными YT-образами по digest. Подготовка выполняется отдельно командой
+`harbor_rli.image_builder.yt.prepare`; инструкции находятся в `harbor_rli/README.md`.
+После подключения профиля достаточно добавить `backend: yt` в существующий замер.
+
+В закреплённых Harbor manifest CPU, RAM и диск всех 978 задач совпадают с
+проверенными регистрациями RLI, включая 15000 MiB у `filter-js-from-html`
+из Terminal Bench 2.0. Для всех четырёх Harbor-профилей включите на workers
+`worker.harbor_cgroup_memory: true` из
+[swe-server !522](https://gitlab.ai.cloud.ru/gigallms/swe-server/-/merge_requests/522)
+для учёта памяти через cgroup. Генератор Harbor включает этот флаг в серверный
+`images.resources.yaml`; он действует на все `harbor/*`, сохраняя индивидуальные
+лимиты задач. Общий default swe-server остаётся выключенным. Обновление PAM
+не меняет конфигурацию работающих workers или `RLIMIT_CORE`.
+
+Запрос и максимум CPU, а также максимальный лимит RAM берутся из manifest;
+гарантия RAM — из требований задачи. Для раздельных request/limit на стенде нужны исправления
+[swe-server !537](https://gitlab.ai.cloud.ru/gigallms/swe-server/-/merge_requests/537)
+и [!542](https://gitlab.ai.cloud.ru/gigallms/swe-server/-/merge_requests/542).
+Обновление закреплённого SDK в PAM само по себе не обновляет master и workers.
+
+Если launcher не передаёт `SWE_YT_TOKEN`, можно указать `yt-token-file` в блоке
+замера. Это путь к непустому файлу с правами `0600`, доступному процессу PAM и
+расположенному вне выгружаемых артефактов. PAM передаст его содержимое только
+через окружение дочернего Harbor; секрет не попадает в CLI, конфиг или cache
+identity. Файл сохраняется для повторов замера и удаляется владельцем после
+завершения. Без этой настройки используется прежнее наследование окружения.
+Mini-SWE на YT вызывает модель через model-shim стенда; ключ модели остаётся
+в окружении runner. В offline-режиме запросы обслуживает хост PAM.
+
+Для теста с существующим PAM-образом можно заранее перенести готовое совместимое
+окружение Harbor и указать `venv_python: /path/to/runtime/bin/python`.
+PAM загрузит код и `harbor_rli/harbor_rli_version.txt` из этого окружения;
+его версия участвует в cache identity. Зависимости во время замера не
+устанавливаются. Версия Python, системные библиотеки и dataset в базовом образе
+должны соответствовать перенесённому окружению; другой каталог задач задаётся
+через `benchmark-kwargs.dataset`.
+
+Backend, параллельность (`n-concurrent` и лимиты `backend-concurrency`), содержимое
+manifest, конфигурация стенда с наследуемыми файлами и версия SDK участвуют
+в cache identity. При фиксированных таймаутах нагрузка на inference влияет
+на число доступных шагов агента, поэтому смена параллельности требует нового
+расчёта. Кеш RLI не используется для YT. Каждый trial
+сохраняет в `yt/` provenance, идентификаторы сессии и SDK receipts команд.
+Неполный manifest отклоняется до запуска агентов. Compose, GPU, host mounts и
+непроверенные startup/volume требования требуют отдельного профиля возможностей.
+
+Для SWE Verified используйте существующие конфиги
+[`configs/alignment_prod/code`](configs/alignment_prod/code) или
+[`configs/alignment_prod/full`](configs/alignment_prod/full): в блоке `swe_bench`
+уже указан `backend: yt`. Параметры inference, роутера, агента и бюджетов
+берутся из выбранного штатного конфига; отдельного профиля inference для YT нет.
+
+При `backend: yt` или `auto` config model выбирает профиль по бенчмарку:
+`verified.yaml`, `multilingual.yaml`, `terminal-bench-2.0.yaml` или
+`terminal-bench-2.1.yaml` из `harbor_rli/configs/yt/pretrain-ai-agent/`
+относительно выбранного окружения `venv_python`.
+Явный `yt-config` переопределяет этот выбор; общий `HARBOR_YT_CONFIG` PAM
+не использует, чтобы один evaluator не получил manifest другого бенчмарка.
+Версию окружения по умолчанию определяет закреплённый Harbor;
+явный `benchmark-kwargs.env-version` сохраняется без изменений.
+Прямой интернет для SWE выключен по умолчанию.
+При явном `backend: rli` YT-профиль не добавляется.
+
+Профиль использует manifest из закреплённого Harbor:
+`configs/yt/pretrain-ai-agent/verified.yaml`, который попадает в PAM-образ
+вместе с Harbor. Он фиксирует 500 образов по digest и dataset revision
+`37db108843a49bb31a592e37a75e2c40dc3f9749`; сами образы уже размещены отдельно.
+Для запуска от `robot_swe` передайте `YT_ROBOT_SWE_TOKEN` через секрет CI/launcher.
+В режиме `yt` Harbor и Pier выбирают первый доступный источник в порядке
+`yt-token-file`, `YT_ROBOT_SWE_TOKEN`, `SWE_YT_TOKEN`, `YT_TOKEN`.
+В режиме Harbor `auto` действует тот же порядок.
+
+Этот профиль не означает, что контрольный ран прошёл полную приёмку:
+Slurm `890713` завершил 500 задач, записал 218 единиц, 278 нулей и четыре
+результата без reward; у одного нуля упал parser и отсутствует `report.json`.
+Подтверждено 495 согласованных отчётов grader. `complete: false` блокирует
+публикацию итоговой метрики. Общие для RLI/YT исправления классификации ошибок
+по фазам, проверки завершённости grading и ошибки parser остаются отдельной
+задачей Harbor; текущие результаты нельзя считать эталонными 500/500.
+
 Поддерживаются `swe-bench-verified` и `swe-bench-multilingual` с агентом
 `mini-swe-agent`. Для `swe-bench-verified` также доступен `agent: openhands`.
-Транспорт запросов к модели по умолчанию — HTTP relay.
+На RLI транспорт запросов контейнерных агентов к модели — HTTP relay.
 При `pass-at-k: 1` метрика — доля решённых задач от 0 до 1.
 
 ```yaml
 autometrics:
   evaluators:
-    harbor_rli:
-      benchmark: swe-bench-multilingual
+    swe_bench:
       agent: mini-swe-agent
       max-tokens: 16384
       n-concurrent: 16
-      pass-at-k: 1
+    swe_bench_multilingual:
+      agent: mini-swe-agent
+      max-tokens: 16384
+      n-concurrent: 16
       job-name: swe-multilingual
+    terminal_bench:
+      agent: mini-swe-agent
+      max-tokens: 16384
+      n-concurrent: 89
 ```
 
-`max-tokens` ограничивает длину одного ответа модели, `n-concurrent` —
-число одновременно выполняемых задач. Если `n-concurrent` не задан,
-PAM устанавливает его отдельно для каждого запуска: 8 × число inference-инстансов.
-Адрес модели `model-api-base` по умолчанию берётся из PAM.
+`max-tokens` ограничивает длину одного ответа модели, `llm-timeout` — время
+запроса в секундах, `n-concurrent` — число одновременно выполняемых задач.
+В Harbor Mini-SWE-Agent не поддерживает `max-input-tokens`: заданное значение
+игнорируется с предупреждением в логе. Окно контекста ограничивает inference-сервер;
+Harbor обрабатывает ответ о переполнении внутри своего транспорта к модели.
+История диалога не обрезается. Решение учитывается только после получения reward
+от verifier; отсутствующую оценку не заменяют нулём.
+По умолчанию `llm-timeout` равен `DEFAULT_REQUEST_TIMEOUT`, а `n-concurrent` —
+8 × число inference-инстансов. Адрес `model-api-base` заполняет PAM.
+`pass-at-k` задаёт число попыток; при значении 1 результат — доля решённых задач.
+Имя бенчмарка закреплено в классе конфига; в YAML достаточно ключа evaluator’а.
+Параметры адаптера передаются через `benchmark-kwargs`, например
+`benchmark-kwargs: {dataset: /path/to/tasks}`.
 
-Для обоих наборов в одном PAM job используйте `harbor_rli.runs`:
+Шлюз документации включается через `agent-kwargs.enable_web_fetch: true` и
+`agent-kwargs.web_policy_path`. При этом прямой интернет и pip proxy должны быть
+выключены. По умолчанию шлюз выключен. Конфигурации для SWE Verified, SWE
+Multilingual и Terminal-Bench 2.0/2.1 приведены в
+[configs/examples/whitelist.yaml](configs/examples/whitelist.yaml).
 
-```yaml
-autometrics:
-  evaluators:
-    harbor_rli:
-      runs:
-        - benchmark: swe-bench-verified
-          agent: mini-swe-agent
-          max-tokens: 16384
-        - benchmark: swe-bench-multilingual
-          agent: mini-swe-agent
-          max-tokens: 16384
-```
+`job-name` задаёт имя Harbor-прогона. Для продолжения укажите прежнее имя
+при том же каталоге артефактов и совместимом конфиге. `force-recalc: true`
+заставляет PAM вызвать Harbor даже при сохранённой итоговой метрике;
+Harbor использует сохранённые задачи выбранного прогона.
+SWE проверяет решения встроенным verifier’ом Harbor RLI; параметры
+`post-reverify` и `skip-primary-run` не поддерживаются.
 
-Запуски выполняются параллельно; их `n-concurrent` суммируются.
-Все параметры запуска задаются внутри соответствующего элемента `runs`.
-Список должен быть непустым, значения `benchmark` — различными;
-вложенные `runs` не поддерживаются.
-Специфичные параметры адаптера передаются через `benchmark-kwargs`,
-например `benchmark-kwargs: {dataset: /path/to/tasks}` для своего набора задач.
+Артефакты сохраняются в
+`<checkpoint>/artifacts/metrics/<evaluator>/<benchmark>/`:
+`metrics.json`, `<evaluator>_setup.json` и `harbor_jobs/<job-name>/`.
+Кеш учитывает конфигурацию, checkpoint и версию шутера.
+Имена метрик берутся из адаптера. Публикуются завершённые результаты
+(`complete: true`) с конечными числовыми значениями.
 
-`job-name` (также принимается `job_name`) задаёт имя Harbor-прогона.
-Для продолжения укажите прежнее имя при том же каталоге артефактов
-и совместимом конфиге. Если PAM уже закешировал итоговую метрику,
-задайте `force-recalc: true`, чтобы снова вызвать Harbor. Этот параметр
-не заставляет Harbor повторять уже сохранённые задачи того же прогона.
-
-И для одиночного запуска, и для `runs` результаты сохраняются в
-`<checkpoint>/artifacts/metrics/harbor_rli/<benchmark>/`.
-Внутри находятся `metrics.json`, `harbor_rli_setup.json` для проверки кеша
-и `harbor_jobs/<job-name>/` с логами и результатами задач.
-Имена метрик берутся из адаптера без префикса `harbor_rli`.
-В итоговые метрики PAM попадают только завершённые расчёты (`complete: true`)
-с числовыми конечными значениями и без фильтров задач.
-
-[Dockerfile](./Dockerfile) упаковывает отдельное окружение
-`/home/user/harbor_rli_env` без `--system-site-packages`.
-В него входят зависимости и пакет `gigarli`; исходники `harbor_rli`
-размещаются в `/home/user/harbor_rli_env/harbor_rli`.
-Датасеты по умолчанию находятся в
-`/home/user/harbor_rli_env/datasets/swe-bench-verified` и
-`/home/user/harbor_rli_env/datasets/swe-bench-multilingual`.
-[CI](./.gitlab-ci.yml) скачивает исходники и данные до сборки образа;
-ревизия SWE-датасетов закреплена в `HARBOR_RLI_SWE_DATA_REF`.
-Исходники `harbor_rli` берутся из `main`, `gigarli` — из `master`;
-фактические ревизии исходников и всех датасетов записываются в
-`harbor_rli_version.txt` и участвуют в проверке кеша.
+Все семь evaluator’ов используют `/home/user/harbor_rli_env` и исходники
+`/home/user/harbor_rli_env/harbor_rli`. Датасеты находятся в
+`/home/user/harbor_rli_env/datasets/`; для SWE это `swe-bench-verified`
+и `swe-bench-multilingual`, для Terminal-Bench — `terminal-bench-2.0`
+и `terminal-bench-2.1`. CI подготавливает исходники и данные до сборки
+Docker-образа. Версии записываются в `harbor_rli_version.txt`.
 
 ## 22. Блок `evaluators.pier_rli`
 
-`pier_rli` запускает бенчмарки через Pier и GigaRLI. Сейчас поддерживается
-`benchmark: deepswe`: Mini-SWE-Agent работает с кодом в RLI, а Pier применяет
-его патч и запускает verifier задачи. Запросы агента к модели по умолчанию
-передаются через HTTP relay.
+`pier_rli` запускает бенчмарки через Pier; по умолчанию используется `backend: yt`,
+для GigaRLI укажите `backend: rli`. Сейчас поддерживается
+`benchmark: deepswe`: Mini-SWE-Agent работает с кодом в выбранном backend,
+а Pier применяет его патч и запускает verifier задачи. На RLI запросы агента
+к модели передаются через HTTP relay.
 
 ```yaml
 autometrics:
@@ -1326,9 +1587,8 @@ autometrics:
 повторение общих параметров внутри `benchmark-kwargs` запрещено.
 `max-input-tokens` передаётся агенту как `agent-kwargs.max_input_tokens`.
 
-Для нескольких бенчмарков предусмотрен список `runs`: каждый элемент содержит
-свой `benchmark` и параметры запуска. `runs` нельзя совмещать с параметрами
-одиночного запуска; вложенные списки и повторение одного бенчмарка запрещены.
+Evaluator `pier_rli` запускает один бенчмарк — `deepswe`.
+Поле `benchmark` можно не указывать: `deepswe` используется по умолчанию.
 
 ### Упаковка в образ
 
@@ -1521,6 +1781,124 @@ Grok-4.3 с лимитом 200000 токенов. Сопоставимость �
 заявляется. Golden solutions в закреплённом наборе не обнаружены;
 oracle-прогон не заявляется.
 
+## 24. Блок `evaluators.healthadminbench`
+
+HealthAdminBench измеряет выполнение административных задач в медицинских
+веб-порталах. Используются все 135 задач **v2**; перехода на задачи v3 нет.
+Адаптер находится в `adapters/healthadminbench/` общего репозитория `harbor_rli`.
+Его ревизию задаёт `HARBOR_RLI_REF` в `build_utils/refs.env`.
+CI подготавливает upstream
+[`20a8ae29`](https://github.com/som-shahlab/health-admin-bench/tree/20a8ae29fdc1d2c1240de479b3596ae6a15c663c)
+с исправлениями harness v2 из
+[`upstream.patch`](https://gitlab.ai.cloud.ru/gigallms/harbor_rli/-/blob/e4dc9d7c48b9a38fc360c07e2376911c1dd567cd/adapters/healthadminbench/upstream.patch).
+
+```yaml
+autometrics:
+  evaluators:
+    healthadminbench:
+      judge-model-name: Qwen3.5-397B-A17B-FP8
+```
+
+Судья явно указан в общих и агентских presets; тот же выбор действует по
+умолчанию в `HealthAdminBenchEvaluatorConfig`. Пустые `healthadminbench: {}`
+и `healthadminbench:` тоже включают бенчмарк с дефолтами. Если ключ отсутствует,
+бенчмарк не запускается. Старый общий ключ `harbor_rli_judged` не поддерживается.
+Endpoint измеряемой модели и endpoint судьи подставляет PAM. Выбранная модель
+судьи должна быть доступна на кластере запуска.
+
+### Параметры
+
+| Поле | Значение по умолчанию | Назначение |
+|---|---|---|
+| `model.max_tokens`, `judge.max_tokens` | `32768` | Лимит одного ответа соответствующей модели, отдельно от окна контекста сервера |
+| `model.temperature`, `judge.temperature` | `0.0` | Температура запросов; `null` позволяет не передавать её |
+| `model.timeout`, `judge.timeout` | `21600` секунд | Общий `DEFAULT_REQUEST_TIMEOUT` для запроса к модели |
+| `model.max_retries`, `judge.max_retries` | `3` | Повторы запросов к моделям |
+| `n_concurrent`, `judge_n_concurrent` | Число inference instances соответствующей модели × 8 | Параллельность генерации и судейства; явное значение имеет приоритет |
+| `runs`, `seed` | `1`, `42` | Прохождения на задачу и seed |
+| `tasks` | Все задачи v2 | Подмножество для локальной диагностики; его метрики не публикуются |
+| `benchmark_kwargs.observation_mode` | `axtree_only` | Текстовое дерево доступности страницы |
+| `benchmark_kwargs.action_space` | `dom` | DOM-действия агента |
+| `benchmark_kwargs.prompt_mode` | `general` | Общий upstream prompt с описанием задачи и портала |
+| `benchmark_kwargs.use_message_history` | `true` | История предыдущих сообщений агента |
+| `benchmark_kwargs.history_pairs` | `40` | Максимум предыдущих пар user/assistant |
+| `benchmark_kwargs.max_actions_per_step` | `1` | Действий на шаг |
+| `benchmark_kwargs.max_steps` | Лимит upstream для конкретной задачи | Явное значение переопределяет лимит задачи |
+| `benchmark_kwargs.agent_timeout` | `7200` секунд | Таймаут Harbor на задачу |
+| `benchmark_kwargs.max_time_seconds` | `null` | Дополнительный лимит времени внутри эпизода |
+| `benchmark_kwargs.job_name` | Случайное имя | Префикс имени нового Harbor job |
+
+Настройки `model` и `judge` можно переопределять независимо; непереданные поля
+получают дефолты даже при частично заполненном блоке. Лимиты шагов upstream
+для easy/medium/hard: EMR — 20/60/100, denials — 20/75/100, fax — 35/50/60.
+Изменение режима наблюдения, истории или бюджета шагов меняет условия замера
+и требует новых траекторий. В текстовом режиме по умолчанию скриншоты модели
+не передаются. `screenshot_only` требует vision-модель и `action_space: coordinate`;
+`axtree_only` требует `action_space: dom`.
+
+Общие настройки подключения к RLI наследуются из `RliConfig` и задаются прямо
+под `healthadminbench`, как у JobBench: `allow_internet_access`, `timeout_rli`,
+`request_retries`, `transfer_retries`, `session_ready_timeout`, warmup и таймауты
+команд. Для HealthAdminBench сохранены `timeout_rli: 60`, `request_retries: 2`,
+`transfer_retries: 2`, `enable_probe_warmup: false`, `command_timeout: null`.
+Общее `max_retries: 10` ограничивает инфраструктурные повторы Harbor trials,
+отдельно от `model.max_retries` и `judge.max_retries`. Неизвестные поля общего
+конфига отклоняются; настройки эпизода передаются через `benchmark_kwargs`.
+
+### Выполнение и окружение
+
+`HealthAdminBenchEvaluator` наследует `HarborRliJudgedEvaluator` и обычные стадии
+`ScoringMetricsEvaluator`. Генерация и судейство разделены; модели и стадии
+запускает штатный `metrics_manager`. Общий evaluator не планирует другие бенчмарки.
+Используется `/home/user/harbor_rli_env`, отдельного окружения шутера нет.
+
+Во время генерации каждый активный trial использует отдельную RLI-сессию.
+Внутри неё выполняются Chromium, порталы и upstream-цикл агента, включая историю
+и ограничение шагов. Управление сессией, повторы и HTTP relay работают вне RLI;
+ключ API измеряемой модели в контейнер не передаётся. Доступ агента к интернету
+осуществляется внутри RLI. Судейство сохранённого final state выполняется вне RLI
+после генерации, без создания браузерных сессий.
+
+Образ RLI содержит подготовленный upstream, браузер, порталы и зависимости.
+Перед запуском загружаются актуальные `episode.py`, `models.py`,
+`episode_config.py`, общий `judged.py` и HTTP bridge. Изменение этих runtime-файлов
+не требует пересборки RLI-образа; изменение его upstream, браузера или зависимостей
+требует. Версия и digest берутся из `adapters/healthadminbench/image.json`;
+в закреплённой ревизии это `healthadminbench-harbor-v2 / 1.0.3`,
+`sha256:0b91304eb71e72ebd0f61861be056b4e00c123fcbfec13cb295c6977f3f7ae50`.
+Перед генерацией адаптер проверяет соответствие регистрации этому digest.
+
+### Кэши, ошибки и метрики
+
+Артефакты остаются в `metrics/harbor_rli_judged/` для совместимости с прежними
+сохранениями: `generations/<identity>/generation.json`, Harbor jobs, траектории,
+`scores/<score-key>/evaluation.json.gz`, `healthadminbench_results.json.gz`
+и `metrics.json`. Identity учитывает код, данные, образ, checkpoint и настройки
+эпизода/генерации. Изменение только судьи, endpoint или параллельности сохраняет
+возможность повторно использовать генерации.
+
+При повторном запуске в том же каталоге адаптер восстанавливает завершённые
+эпизоды из manifest и сохранённых Harbor results, а недостающие запускает заново.
+`benchmark_kwargs.job_name` задаёт только префикс: для оставшихся задач создаётся
+новый job с уникальным суффиксом. Корректно завершённое судейство кэшируется;
+технически неуспешные оценки повторно не используются.
+
+Неполная генерация, исключённый эпизод, исчерпанные ошибки API судьи или ошибка
+RLI блокируют публикацию итоговой метрики. Ответы судьи, которые upstream
+обрабатывает как нулевые оценки, проходят его штатную обработку.
+По запросам сохраняются HTTP status, тело ответа, время и ошибки отдельных
+попыток в `agent/model_io` и `scores/<score-key>/model_io`; authentication headers
+не сохраняются. Вывод subprocess анонимизируется перед включением в лог PAM.
+
+PAM/JD получают `healthadminbench/<scope>/success_rate` и
+`healthadminbench/<scope>/mean_normalized_score = mean_percentage / 100`
+в диапазоне 0–1. Основная метрика — доля полностью выполненных задач;
+нормализованные баллы — средняя доля баллов по задаче. Исходные `mean_score`
+и `mean_percentage` остаются в `metrics.json`. Неполные результаты,
+нечисловые метрики и значения публикуемых показателей вне 0–1 отклоняются.
+Имена в JD включают судью, отдельные бюджеты ответа модели и судьи,
+таймаут Harbor и дополнительный лимит времени эпизода.
+
 # Как интегрировать PAM в ваше обучение
 ### Всего 3 действия
 1. Достать раздел `autometrics` из [примеров](./configs/) и вставить в ваш конфиг обучения
@@ -1562,11 +1940,11 @@ callbacks
 ### Изоляция интернета в RLI
 
 `allow-internet-access: false` в настройках `swe_bench`, `terminal_bench`,
-`skillsbench`, `nl2repo` или отдельного запуска `harbor_rli` отключает интернет
+`skillsbench`, `nl2repo` или другого evaluator’а Harbor RLI отключает интернет
 в RLI-сессии агента (`allow_internet_access=false`) и pip-прокси.
 По умолчанию изоляция включена для SWE Verified, SWE Multilingual и HarnessBench,
 а для Terminal Bench, NL2Repo и SkillsBench выключена. DeepSWE сохраняет
-обязательную изоляцию. Для `harbor_rli.runs` настройка задаётся в каждом запуске.
+обязательную изоляцию. Настройка задаётся отдельно для каждого evaluator’а.
 
 Для Toolathlon через GigaMetric используется существующий путь
 `gigametric.benchmarks.<имя>.parameters.rli_network_isolated: true`;
@@ -1602,15 +1980,25 @@ F3 не управляет concurrency или лимитами сессий.
 получают тот же ключ во всех процессах прокси, без правок шутера и хранения
 истории на сервере. Поддерживаются custom chat template, OpenAI chat и v2.
 Явный `routing_key` имеет приоритет: в заголовок передаётся его SHA256,
-а исходное JSON-поле сохраняется для SGLang. Это позволяет передавать ключи
+и тот же ключ подставляется в исходящее JSON-поле, если оно было в запросе.
+Router и DP controller используют одну идентичность. Это позволяет передавать ключи
 с Unicode и управляющими символами без ошибок HTTP. Явный `x-smg-routing-key`
 передаётся как есть; прежние `x-pam-session-id` и `x-pam-shooter` тоже поддерживаются.
 
-Для привязки между physical P задайте роутеру `prefill-policy: consistent_hashing`,
-а внутри P — `load-balance-method: prefix_affinity`. `decode-policy: round_robin`
-оставляет декод независимым. HiCache включается отдельно на prefill; ключ
-маршрутизации не включает HiCache и не меняет приоритеты или лимиты.
-Защита `prefix_affinity` от перегрузки может выбрать другой DP rank.
+В `configs/700b_fp8.yaml` и `configs/alignment_prod/agent/700b_fp8.yaml`
+router использует `prefill-policy: manual` и `assignment-mode: min_load`:
+новый ключ получает P-инстанс с минимальным числом незавершённых запросов,
+продолжения возвращаются на сохранённый инстанс. `max-idle-secs: 0` сохраняет
+привязку на всё время жизни router, включая долгие вызовы инструментов.
+Внутри P `load-balance-method: sticky_least_loaded` выбирает DP rank по
+минимальному числу выполняющихся и ожидающих запросов (при равенстве — по
+числу токенов), затем сохраняет назначение до недоступности ранка или
+перезапуска сервера. Оба уровня хранят назначения в памяти процесса;
+объём памяти растёт с числом уникальных ключей. Независимые router-процессы
+не разделяют назначения. `decode-policy: round_robin` оставляет декод независимым.
+HiCache включается отдельно на prefill; ключ не меняет приоритеты или лимиты.
+`prefix_affinity` остаётся доступной альтернативой с выбором ранка по хешу и
+возможностью перенаправления при перегрузке.
 
 Одинаковое начало двух независимых диалогов даёт одинаковый ключ. После
 переписывания начала истории (например, summarization) ключ меняется.
@@ -1618,6 +2006,7 @@ F3 не управляет concurrency или лимитами сессий.
 границы диалога: передаёт явный ключ, а без него остаётся штатная политика
 роутера. Обычные endpoints без `/latency` сохраняют прежнее поведение.
 
-Автоматический ключ передаётся заголовком, тело генерации не меняется.
+Автоматический ключ передаётся заголовком, без добавления поля в тело генерации.
 Generation recorder передаёт заголовок в SGLang, но не включает его в ключ
-replay; существующие записи не требуют переупаковки или пересчёта.
+replay; записи без явного JSON-поля `routing_key` сохраняют совместимость.
+Для записей с явным JSON-ключом его нормализация меняет ключ replay.

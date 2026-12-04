@@ -18,6 +18,9 @@ class LRSchedulersContainerConfig(Configurable.Config):
     Steps for lr scheduler warmup, normally 1/5 of --training.steps
     """
 
+    warmup_start_factor: float | None = None
+    """Initial LR factor; None preserves the one-based warmup ramp."""
+
     total_steps: int | None = None
     """Total steps of the LR schedule; None means ``training.steps``."""
 
@@ -52,7 +55,7 @@ class LRSchedulersContainerConfig(Configurable.Config):
             type(self.total_steps) is not int or self.total_steps <= 0
         ):
             raise ConfigFieldError("total_steps", "must be a positive integer")
-        for name in ("min_lr_factor", "decay_ratio"):
+        for name in ("min_lr_factor", "decay_ratio", "warmup_start_factor"):
             value = getattr(self, name)
             if value is not None and (not math.isfinite(value) or not 0 <= value <= 1):
                 raise ConfigFieldError(name, "must be finite and in [0, 1]")
@@ -127,11 +130,16 @@ class LRSchedulersContainerConfig(Configurable.Config):
             if current_step < warmup_steps:
                 # linear warmup
                 # 0-indexed step, hence + 1 adjustments
-                current_step += 1
+                start = self.warmup_start_factor
+                if start is None:
+                    current_step += 1
                 assert warmup_steps != 0, (
                     "warmup_steps must not be zero to reach this branch"
                 )
-                curr_adjustment = float(current_step / warmup_steps)
+                progress = float(current_step / warmup_steps)
+                curr_adjustment = (
+                    progress if start is None else start + (1 - start) * progress
+                )
             elif current_step < warmup_stable_steps:
                 curr_adjustment = 1.0
             else:

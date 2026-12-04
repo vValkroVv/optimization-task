@@ -4,6 +4,7 @@ import tempfile
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -13,8 +14,6 @@ pytestmark = pytest.mark.unit
 def _load_node_runner_module():
     module_path = Path(__file__).resolve().parents[2] / "node_runner" / "node_runner.py"
     src_root = module_path.parent
-    if str(src_root) not in sys.path:
-        sys.path.insert(0, str(src_root))
 
     # Явно регистрируем bare-namespace-пакет `src`, чтобы `from src.X`
     # резолвился на node_runner/src/ независимо от sys.path / import-mode
@@ -104,9 +103,12 @@ def _build_runner(
             orkestration_port=29999,
             sglang_communication_port=61000,
             delete_converted_hf=True,
+            gigafsdp_checkpoint_transfer=SimpleNamespace(
+                upload_to_s3=True, delete_from_nfs=False
+            ),
         ),
         router=SimpleNamespace(host="0.0.0.0", port=30000),
-        inference=SimpleNamespace(tp=1),
+        inference=SimpleNamespace(tp=1, trace_args=lambda: {"tp-size": "1"}),
         obm_proxy=SimpleNamespace(chat_template=None),
         convertation=SimpleNamespace(mappers=["map_fsdp_to_hf"]),
         preparation=SimpleNamespace(skip=True),
@@ -137,6 +139,7 @@ def _build_runner(
         config=cfg,
         gpus_per_node=8,
         is_slurm=False,
+        is_cloud=False,
     )
 
     orkestration_manager = SimpleNamespace(
@@ -175,6 +178,7 @@ def _build_runner(
         autometrics_setup_calls.append(kwargs)
 
     auto_metrics_manager = SimpleNamespace(
+        run_uuid="test-run",
         setup=_setup_auto_metrics,
         run_pipeline=lambda: events.append("metrics pipeline"),
         cleanup=lambda: cleanup_calls.append(True),
@@ -201,8 +205,10 @@ def _build_runner(
         orkestration_manager=orkestration_manager,
         auto_metrics_manager=auto_metrics_manager,
         convertation_manager=convertation_manager,
+        checkpoint_transfer=MagicMock(),
     )
     mod.Trace._nvidia_smi = _FakeNvidiaSmiSampler()
+    mod.Trace._report = None
     return mod, runner, engine, events
 
 
@@ -215,6 +221,12 @@ def _serve_forever_raises(monkeypatch: pytest.MonkeyPatch, mod) -> None:
 
 CONVERTED = ["REGISTRATION", "convert", "inference setup"]
 INFERENCE_PREFIX = CONVERTED + ["base engine setup", "INFERENCE_START"]
+
+
+@pytest.fixture
+def transfer_runner():
+    _, runner, _, _ = _build_runner()
+    return runner
 
 
 class TestRun:
@@ -260,6 +272,36 @@ class TestRun:
             "/tmp/artifacts"
         )
 
+    @pytest.mark.parametrize(
+        "source_is_hf,source_is_fsdp,without_checkpoint",
+        [(True, False, False), (False, True, False), (False, False, True)],
+    )
+    def test_skips_transfer_for_inapplicable_sources(
+        self, transfer_runner, source_is_hf, source_is_fsdp, without_checkpoint
+    ):
+        transfer_runner.convertation_manager.originaly_hf = source_is_hf
+        transfer_runner.convertation_manager.originally_fsdp = source_is_fsdp
+        transfer_runner.config_manager.config.runs_without_checkpoint = (
+            without_checkpoint
+        )
+
+        transfer_runner.run()
+
+        transfer_runner.checkpoint_transfer.start.assert_not_called()
+
+    def test_starts_transfer_for_gigafsdp(self, transfer_runner):
+        config = transfer_runner.config_manager
+        run_uuid = transfer_runner.auto_metrics_manager.run_uuid
+
+        transfer_runner.run()
+
+        transfer_runner.checkpoint_transfer.start.assert_called_once_with(
+            transfer_runner.checkpoint_path,
+            config.config.autometrics.globals.gigafsdp_checkpoint_transfer,
+            run_uuid,
+            is_slurm=config.is_slurm,
+        )
+
     def test_hands_the_checkpoint_and_managers_down_the_pipeline(self):
         mod, runner, _, _ = _build_runner()
 
@@ -302,7 +344,7 @@ class TestRun:
         monkeypatch.setattr(
             mod.Trace,
             "setup",
-            classmethod(lambda cls, config_manager: order.append("trace")),
+            classmethod(lambda cls, config_manager, *, mode: order.append("trace")),
         )
         runner.orkestration_manager.setup = lambda *args: order.append("orkestration")
 
@@ -364,11 +406,14 @@ class TestCleanup:
         mod, runner, engine, _ = _build_runner(is_master=is_master)
         runner.base_inference_engine = engine
         sleeps = []
+        closed = Mock()
         monkeypatch.setattr(mod.time, "sleep", sleeps.append)
+        monkeypatch.setattr(mod.Trace, "close", closed)
         runner.cleanup()
         assert engine.stopped == 1
         assert sleeps == expected_sleeps
         assert runner.auto_metrics_manager.cleanup_calls == [True]
+        closed.assert_called_once_with("ok")
 
     def test_ignores_base_engine_stop_errors(self, monkeypatch):
         mod, runner, _, _ = _build_runner()

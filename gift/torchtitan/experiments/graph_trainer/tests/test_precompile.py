@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import dataclasses
+import hashlib
 import os
 import pickle
 import tempfile
@@ -114,6 +116,33 @@ def _make_stub_model(params=None, buffers=None):
     model.named_parameters.side_effect = lambda: iter(params)
     model.named_buffers.side_effect = lambda: iter(buffers)
     return model
+
+
+def _compute_v4_config_fingerprint(model, compile_config, parallel_dims):
+    """Compute the prior fingerprint for a cached-artifact regression fixture."""
+    h = hashlib.sha256()
+    h.update(b"forward_contract:required_batch_metadata_optional_physical_mask_v4\n")
+
+    for name, param in model.named_parameters():
+        h.update(f"param:{name}:{list(param.shape)}:{param.dtype}\n".encode())
+    for name, buf in model.named_buffers():
+        h.update(f"buffer:{name}:{list(buf.shape)}:{buf.dtype}\n".encode())
+
+    for parallel_field in dataclasses.fields(parallel_dims):
+        if not parallel_field.name.startswith("_"):
+            h.update(
+                f"parallel:{parallel_field.name}:{getattr(parallel_dims, parallel_field.name)}\n".encode()
+            )
+
+    h.update(f"compile:mode:{compile_config.mode}\n".encode())
+    h.update(f"compile:backend:{compile_config.backend}\n".encode())
+    h.update(f"compile:passes:{list(compile_config.passes)}\n".encode())
+    h.update(f"torch_version:{torch.__version__}\n".encode())
+
+    if torch.cuda.is_available():
+        h.update(f"cuda_capability:{torch.cuda.get_device_capability()}\n".encode())
+
+    return h.hexdigest()[:16]
 
 
 class TestConfigFingerprint(unittest.TestCase):
@@ -248,6 +277,48 @@ class TestPrecompiledFxTraceArtifact(unittest.TestCase):
                     storage,
                     expected_fingerprint="new_fp",
                 )
+
+    def test_fx_trace_load_rejects_pre_loss_signature_fingerprint(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            _FX_TRACE_ARTIFACT_KEY,
+            PrecompiledFxTraceArtifact,
+            compute_config_fingerprint,
+            precompile_fx_trace_load,
+        )
+
+        model = _make_stub_model()
+        compile_config = _StubCompileConfig()
+        parallel_dims = _StubParallelDims()
+        legacy_fingerprint = _compute_v4_config_fingerprint(
+            model, compile_config, parallel_dims
+        )
+        expected_fingerprint = compute_config_fingerprint(
+            model, compile_config, parallel_dims
+        )
+
+        _, spec = torch.utils._pytree.tree_flatten({"a": torch.zeros(2)})
+        artifact = PrecompiledFxTraceArtifact(
+            serialized_gm=b"legacy-v4-artifact",
+            state_fqns=["w"],
+            num_flat_inputs=2,
+            input_subclass_layouts={},
+            num_flat_outputs=1,
+            output_subclass_layouts={},
+            output_spec=spec,
+            tensor_input_indices=[0, 1],
+            user_inputs_spec=spec,
+            config_fingerprint=legacy_fingerprint,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = DiskStorageAdapter(tmpdir)
+            storage.save(_FX_TRACE_ARTIFACT_KEY, pickle.dumps(artifact))
+
+            with patch.object(
+                PrecompiledFxTraceArtifact, "to_traced_result"
+            ) as to_traced_result:
+                with self.assertRaisesRegex(ValueError, "Config fingerprint mismatch"):
+                    precompile_fx_trace_load(storage, expected_fingerprint)
+                to_traced_result.assert_not_called()
 
 
 class TestCudagraphPass(unittest.TestCase):

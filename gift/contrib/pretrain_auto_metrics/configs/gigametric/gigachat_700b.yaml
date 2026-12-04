@@ -12,7 +12,9 @@ autometrics:
 
     router:
         host: 0.0.0.0
-        policy: consistent_hashing
+        policy: manual
+        assignment-mode: min_load
+        max-idle-secs: 0
 
     convertation:
         mappers:
@@ -23,6 +25,7 @@ autometrics:
         skip: true
 
     inference:
+        load-balance-method: sticky_least_loaded
         allow-auto-truncate: true
         tp: 32 # аналогично configs/700b.yaml
         ep: 32
@@ -33,6 +36,7 @@ autometrics:
         hicache-mem-layout: page_first_direct
 
     obm_proxy:
+        use-default-sampling-params: true
         # sampling-params:
         #     temperature: 0.7
         chat-template-kwargs:

@@ -63,6 +63,7 @@ struct PDRequestContext<'a> {
     is_stream: bool,
     return_logprob: bool,
     request_text: Option<String>,
+    estimated_tokens: Option<usize>,
     model_id: Option<&'a str>,
     headers: Option<HeaderMap>,
 }
@@ -285,7 +286,7 @@ impl PDRouter {
         Ok(original)
     }
 
-    async fn execute_dual_dispatch<T: Serialize + Clone>(
+    async fn execute_dual_dispatch<T: Serialize + Sync>(
         &self,
         headers: Option<&HeaderMap>,
         original_request: &T,
@@ -306,20 +307,37 @@ impl PDRouter {
             endpoint,
             bool_to_static_str(context.is_stream),
         );
-        // Clone request once outside the retry loop, then use Arc to share across attempts
-        // This avoids O(retries) clones by sharing the same data
-        let shared_request = Arc::new(original_request.clone());
+        // Text estimates need JSON once; native token IDs use the typed lengths.
+        let needs_estimate = self.policy_registry.get_decode_policy().name() == "least_tokens"
+            || self.policy_registry.get_prefill_policy().name() == "least_tokens";
+        let mut prepared_json = if needs_estimate && context.estimated_tokens.is_none() {
+            match serde_json::to_value(original_request) {
+                Ok(value) => Some(value),
+                Err(e) => return Self::handle_serialization_error(e),
+            }
+        } else {
+            None
+        };
+        let estimated_tokens = if needs_estimate {
+            context.estimated_tokens.or_else(|| {
+                prepared_json
+                    .as_ref()
+                    .map(crate::policies::estimate_request_tokens)
+            })
+        } else {
+            None
+        };
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             {
                 move |attempt: u32| {
-                    // Clone Arc (cheap reference count increment) instead of cloning the entire request
-                    let shared_request = Arc::clone(&shared_request);
                     let context = context.clone();
+                    let prepared_json = prepared_json.take();
                     async move {
-                        let (prefill, decode) = match self
+                        let (prefill, decode, guards) = match self
                             .select_pd_pair(
                                 context.request_text.as_deref(),
+                                estimated_tokens,
                                 context.model_id,
                                 context.headers.as_ref(),
                             )
@@ -338,12 +356,14 @@ impl PDRouter {
                             decode.url()
                         );
 
-                        let mut json_request = match serde_json::to_value(shared_request.as_ref()) {
-                            Ok(v) => v,
-                            Err(e) => return Self::handle_serialization_error(e),
+                        let json_request = match prepared_json {
+                            Some(value) => value,
+                            None => match serde_json::to_value(original_request) {
+                                Ok(value) => value,
+                                Err(e) => return Self::handle_serialization_error(e),
+                            },
                         };
-
-                        json_request = match Self::inject_bootstrap_into_value(
+                        let json_request = match Self::inject_bootstrap_into_value(
                             json_request,
                             prefill.as_ref(),
                             context.batch_size,
@@ -363,6 +383,13 @@ impl PDRouter {
                                 start_time,
                             )
                             .await;
+
+                        let response = if ctx_is_stream && response.status().is_success() {
+                            crate::core::AttachedBody::wrap_response(response, guards)
+                        } else {
+                            drop(guards);
+                            response
+                        };
 
                         let status = response.status();
                         let outcomes_already_recorded = response
@@ -446,7 +473,6 @@ impl PDRouter {
         &self,
         res: reqwest::Response,
         context: &PDRequestContext<'_>,
-        prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
     ) -> Response {
         let status = res.status();
@@ -490,7 +516,6 @@ impl PDRouter {
                 None,
                 context.return_logprob,
                 Some(response_headers),
-                prefill,
                 decode,
             )
         } else {
@@ -575,13 +600,6 @@ impl PDRouter {
         decode: Arc<dyn Worker>,
         _start_time: Instant,
     ) -> Response {
-        // For non-streaming: use guard for automatic load management
-        // For streaming: load will be managed in create_streaming_response
-        let _prefill_guard =
-            (!context.is_stream).then(|| WorkerLoadGuard::new(prefill.clone(), headers));
-        let _decode_guard =
-            (!context.is_stream).then(|| WorkerLoadGuard::new(decode.clone(), headers));
-
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
         let headers = Some(&headers_with_trace);
@@ -660,7 +678,7 @@ impl PDRouter {
                     }
 
                     let mut response = self
-                        .handle_decode_error_response(res, &context, prefill, decode)
+                        .handle_decode_error_response(res, &context, decode)
                         .await;
                     response.extensions_mut().insert(BreakerOutcomesRecorded);
                     return response;
@@ -709,7 +727,6 @@ impl PDRouter {
                         prefill_logprobs,
                         context.return_logprob,
                         Some(response_headers),
-                        prefill,
                         decode,
                     )
                 } else {
@@ -813,9 +830,10 @@ impl PDRouter {
     async fn select_pd_pair(
         &self,
         request_text: Option<&str>,
+        estimated_tokens: Option<usize>,
         model_id: Option<&str>,
         headers: Option<&HeaderMap>,
-    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>, [WorkerLoadGuard; 2]), String> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
         debug!(
@@ -853,20 +871,22 @@ impl PDRouter {
             .worker_registry
             .get_hash_ring(effective_model_id.unwrap_or(UNKNOWN_MODEL_ID));
 
-        let prefill = Self::pick_worker_by_policy_arc(
+        let (prefill, prefill_guard) = Self::pick_worker_by_policy_arc(
             &prefill_workers,
             &*prefill_policy,
             request_text,
+            estimated_tokens,
             headers,
             hash_ring.clone(),
             "prefill",
         )
         .await?;
 
-        let decode = Self::pick_worker_by_policy_arc(
+        let (decode, decode_guard) = Self::pick_worker_by_policy_arc(
             &decode_workers,
             &*decode_policy,
             request_text,
+            estimated_tokens,
             headers,
             hash_ring,
             "decode",
@@ -888,17 +908,18 @@ impl PDRouter {
             decode_policy.name(),
         );
 
-        Ok((prefill, decode))
+        Ok((prefill, decode, [prefill_guard, decode_guard]))
     }
 
     async fn pick_worker_by_policy_arc(
         workers: &[Arc<dyn Worker>],
         policy: &dyn LoadBalancingPolicy,
         request_text: Option<&str>,
+        estimated_tokens: Option<usize>,
         headers: Option<&HeaderMap>,
         hash_ring: Option<Arc<HashRing>>,
         worker_type: &str,
-    ) -> Result<Arc<dyn Worker>, String> {
+    ) -> Result<(Arc<dyn Worker>, WorkerLoadGuard), String> {
         if workers.is_empty() {
             return Err(format!(
                 "No {} workers available. Please check if {} servers are configured and healthy.",
@@ -919,10 +940,11 @@ impl PDRouter {
             ));
         }
 
-        let selected_idx = policy
-            .select_worker(
+        let (selected_idx, guard) = policy
+            .select_worker_with_load_guard(
                 &available_workers,
                 &SelectWorkerInfo {
+                    estimated_tokens,
                     request_text,
                     tokens: None, // HTTP doesn't have tokens, use gRPC for PrefixHash
                     headers,
@@ -938,7 +960,7 @@ impl PDRouter {
                 )
             })?;
 
-        Ok(available_workers[selected_idx].clone())
+        Ok((available_workers[selected_idx].clone(), guard))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -949,11 +971,8 @@ impl PDRouter {
         prefill_logprobs: Option<Value>,
         return_logprob: bool,
         headers: Option<HeaderMap>,
-        prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
     ) -> Response {
-        use crate::core::AttachedBody;
-
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
         // Uses select! to race stream.next() against tx.closed() so that
@@ -1039,11 +1058,6 @@ impl PDRouter {
         let stream = UnboundedReceiverStream::new(rx);
         let body = Body::from_stream(stream);
 
-        let guards = vec![
-            WorkerLoadGuard::new(prefill, headers.as_ref()),
-            WorkerLoadGuard::new(decode, headers.as_ref()),
-        ];
-
         let mut response = Response::new(body);
         *response.status_mut() = status;
 
@@ -1051,7 +1065,7 @@ impl PDRouter {
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         *response.headers_mut() = response_headers;
 
-        AttachedBody::wrap_response(response, guards)
+        response
     }
 
     // Helper to process non-streaming decode response with logprob merging
@@ -1334,7 +1348,7 @@ impl RouterTrait for PDRouter {
         // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
 
         // Select a random worker pair using the policy
-        let (prefill, decode) = match self.select_pd_pair(None, None, None).await {
+        let (prefill, decode, _guards) = match self.select_pd_pair(None, None, None, None).await {
             Ok(pair) => pair,
             Err(e) => {
                 return error::service_unavailable(
@@ -1451,6 +1465,10 @@ impl RouterTrait for PDRouter {
         let batch_size = Self::get_generate_batch_size(body);
 
         let context = PDRequestContext {
+            estimated_tokens: body.input_ids.as_ref().map(|ids| match ids {
+                InputIds::Single(ids) => ids.len(),
+                InputIds::Batch(batch) => batch.iter().map(Vec::len).sum(),
+            }),
             route: "/generate",
             batch_size,
             is_stream,
@@ -1482,6 +1500,7 @@ impl RouterTrait for PDRouter {
         let batch_size = Self::get_chat_batch_size(body);
 
         let context = PDRequestContext {
+            estimated_tokens: None,
             route: "/v1/chat/completions",
             batch_size,
             is_stream,
@@ -1516,6 +1535,7 @@ impl RouterTrait for PDRouter {
         let batch_size = Self::get_completion_batch_size(body);
 
         let context = PDRequestContext {
+            estimated_tokens: None,
             route: "/v1/completions",
             batch_size,
             is_stream,
@@ -1542,6 +1562,7 @@ impl RouterTrait for PDRouter {
         };
 
         let context = PDRequestContext {
+            estimated_tokens: None,
             route: "/v1/rerank",
             batch_size: None,
             is_stream: false,
@@ -1665,6 +1686,245 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_pools_do_not_repeat_serialization_or_scan_native_ids() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Clone)]
+        struct CountedRequest(Arc<AtomicUsize>);
+        impl Serialize for CountedRequest {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                json!({"text": "hello"}).serialize(serializer)
+            }
+        }
+        for (least_tokens, estimate, expected_serializations) in
+            [(false, None, 0), (true, Some(128_000), 0), (true, None, 1)]
+        {
+            let mut router = create_test_pd_router();
+            router.retry_config.max_retries = 2;
+            if least_tokens {
+                router
+                    .policy_registry
+                    .set_decode_policy(Arc::new(crate::policies::LeastTokensPolicy::new()));
+            }
+            let count = Arc::new(AtomicUsize::new(0));
+            let context = PDRequestContext {
+                route: "/generate",
+                batch_size: None,
+                is_stream: false,
+                return_logprob: false,
+                request_text: None,
+                estimated_tokens: estimate,
+                model_id: None,
+                headers: None,
+            };
+            let response = router
+                .execute_dual_dispatch(None, &CountedRequest(count.clone()), context)
+                .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(count.load(Ordering::SeqCst), expected_serializations);
+        }
+    }
+
+    #[tokio::test]
+    async fn least_tokens_streaming_tracks_header_wait_poll_errors_and_cleanup() {
+        use axum::routing::{get, post};
+        use tokio::{
+            sync::Notify,
+            time::{timeout, Duration},
+        };
+
+        use crate::core::worker_manager::LoadMonitor;
+
+        // Exercise real HTTP dispatch: the prefill response is deliberately held back.
+        for outcome in ["success", "prefill_error", "decode_error", "cancel"] {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/prefill/generate",
+                    post({
+                        let (entered, release) = (entered.clone(), release.clone());
+                        move || {
+                            let (entered, release) = (entered.clone(), release.clone());
+                            async move {
+                                entered.notify_one();
+                                release.notified().await;
+                                if outcome == "prefill_error" {
+                                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                                } else {
+                                    axum::Json(json!({})).into_response()
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/decode/generate",
+                    post(move || async move {
+                        if outcome == "decode_error" {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let mut response =
+                            Response::new(Body::from_stream(futures_util::stream::pending::<
+                                Result<bytes::Bytes, std::io::Error>,
+                            >()));
+                        response
+                            .headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                        response
+                    }),
+                )
+                .route(
+                    "/prefill/v1/loads",
+                    get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                )
+                .route(
+                    "/decode/v1/loads",
+                    get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut router = create_test_pd_router();
+            router.retry_config.max_retries = 1;
+            router
+                .policy_registry
+                .set_decode_policy(Arc::new(crate::policies::LeastTokensPolicy::new()));
+            let prefill: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://{addr}/prefill"))
+                    .worker_type(WorkerType::Prefill {
+                        bootstrap_port: Some(8998),
+                    })
+                    .build(),
+            );
+            let decode: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://{addr}/decode"))
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            );
+            router.worker_registry.register(prefill.clone());
+            router.worker_registry.register(decode.clone());
+            let router = Arc::new(router);
+            let request = tokio::spawn({
+                let router = router.clone();
+                async move {
+                    let body: GenerateRequest =
+                        serde_json::from_value(json!({"input_ids": [1, 2, 3], "stream": true}))
+                            .unwrap();
+                    router.route_generate(None, &body, None).await
+                }
+            });
+            timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            assert_eq!(
+                (prefill.load(), decode.load()),
+                (1, 1),
+                "{outcome}: before upstream headers"
+            );
+            let monitor = LoadMonitor::new(
+                router.worker_registry.clone(),
+                router.policy_registry.clone(),
+                Client::new(),
+                30,
+            );
+            let mut updates = monitor.subscribe();
+            monitor.start().await;
+            timeout(
+                Duration::from_secs(3),
+                updates.wait_for(|loads| loads.contains_key(decode.url())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(updates.borrow().get(decode.url()), Some(&-1));
+            assert_eq!(
+                (prefill.load(), decode.load()),
+                (1, 1),
+                "{outcome}: after failed poll"
+            );
+            monitor.stop().await;
+            if outcome == "cancel" {
+                request.abort();
+                assert!(request.await.unwrap_err().is_cancelled());
+            } else {
+                release.notify_one();
+                let response = timeout(Duration::from_secs(3), request)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if outcome == "success" {
+                    assert!(response.status().is_success());
+                    assert_eq!(
+                        (prefill.load(), decode.load()),
+                        (1, 1),
+                        "guards transferred without double increment"
+                    );
+                } else {
+                    assert!(response.status().is_server_error());
+                    assert_eq!(
+                        (prefill.load(), decode.load()),
+                        (0, 0),
+                        "completed errors release before response drop"
+                    );
+                }
+                drop(response);
+            }
+            assert_eq!(
+                (prefill.load(), decode.load()),
+                (0, 0),
+                "{outcome}: cleanup"
+            );
+            release.notify_one();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_least_tokens_selects_decode_worker_and_reserves_input() {
+        let router = create_test_pd_router();
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://prefill:8000")
+                .worker_type(WorkerType::Prefill {
+                    bootstrap_port: Some(8998),
+                })
+                .build(),
+        );
+        router.worker_registry.register(prefill);
+        for url in ["http://decode1:8000", "http://decode2:8000"] {
+            router.worker_registry.register(Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            ));
+        }
+        let policy = crate::policies::PolicyFactory::create_from_config(
+            &crate::config::PolicyConfig::LeastTokens,
+        );
+        for (url, tokens) in [("http://decode1:8000", 0), ("http://decode2:8000", 50)] {
+            policy.update_worker_load(
+                &router.worker_registry.get_by_url(url).unwrap(),
+                Some(crate::policies::WorkerLoadSample {
+                    tokens,
+                    observed_at: Instant::now(),
+                    changed: true,
+                }),
+            );
+        }
+        router.policy_registry.set_decode_policy(policy);
+        let (_, first, _first_guards) = router
+            .select_pd_pair(None, Some(100), None, None)
+            .await
+            .unwrap();
+        let (_, second, _second_guards) = router
+            .select_pd_pair(None, Some(100), None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.url(), "http://decode1:8000");
+        assert_eq!(second.url(), "http://decode2:8000");
+    }
+
+    #[tokio::test]
     async fn test_select_healthy_prefill_worker() {
         let router = create_test_pd_router();
 
@@ -1689,10 +1949,10 @@ mod tests {
         router.worker_registry.register(Arc::from(healthy_worker));
         router.worker_registry.register(Arc::from(decode_worker));
 
-        let result = router.select_pd_pair(None, None, None).await;
+        let result = router.select_pd_pair(None, None, None, None).await;
 
         assert!(result.is_ok());
-        let (prefill, _decode) = result.unwrap();
+        let (prefill, _decode, _guards) = result.unwrap();
 
         assert_eq!(prefill.url(), "http://healthy");
         assert!(prefill.is_healthy());
@@ -1702,10 +1962,13 @@ mod tests {
     async fn test_empty_worker_lists() {
         let router = create_test_pd_router();
 
-        let result = router.select_pd_pair(None, None, None).await;
+        let result = router.select_pd_pair(None, None, None, None).await;
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("No prefill workers available"));
+        assert!(result
+            .err()
+            .unwrap()
+            .contains("No prefill workers available"));
     }
 
     #[test]
@@ -1769,16 +2032,17 @@ mod tests {
         let stream = UnboundedReceiverStream::new(rx);
 
         {
+            let (_, _, guards) = router.select_pd_pair(None, None, None, None).await.unwrap();
             let response = router.create_streaming_response(
                 stream.map(Ok),
                 StatusCode::OK,
                 None,
                 false,
                 None,
-                prefill_ref.clone(),
                 decode_ref.clone(),
             );
 
+            let response = crate::core::AttachedBody::wrap_response(response, guards);
             // Guards are now attached to response body, so load should be 1
             assert_eq!(prefill_ref.load(), 1);
             assert_eq!(decode_ref.load(), 1);
@@ -1873,7 +2137,8 @@ mod tests {
             "input_token_logprobs": [[-0.5, 10, null]],
             "input_top_logprobs": [[[-0.5, 10, null]]]
         });
-        let chunk = br#"data: {"text":"a","meta_info":{"input_token_logprobs":[],"input_top_logprobs":[]}}
+        let chunk =
+            br#"data: {"text":"a","meta_info":{"input_token_logprobs":[],"input_top_logprobs":[]}}
 
 "#;
 
@@ -1901,6 +2166,9 @@ mod tests {
 
         let raw = (StatusCode::OK, body).into_response();
         let raw_content_type = raw.headers().get(CONTENT_TYPE).unwrap();
-        assert_eq!(raw_content_type.to_str().unwrap(), "application/octet-stream");
+        assert_eq!(
+            raw_content_type.to_str().unwrap(),
+            "application/octet-stream"
+        );
     }
 }

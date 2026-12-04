@@ -7,7 +7,7 @@ from typing import Optional
 from pydantic import ValidationError
 
 from ...logger import Logger
-from ..paths import node_trace_dir
+from ..paths import TracePaths
 from .model import TraceEvent
 
 CLOSE_TIMEOUT_SECONDS = 5.0
@@ -31,7 +31,8 @@ class EventWriter:
     @staticmethod
     def trace_path(artifacts_path: str | Path, node_name: str, trace_id: str) -> Path:
         return Path(
-            node_trace_dir(artifacts_path, node_name), f"events-{trace_id}.jsonl"
+            TracePaths.node_trace_dir(artifacts_path, node_name),
+            f"events-{trace_id}.jsonl",
         )
 
     def emit(self, **kwargs) -> None:

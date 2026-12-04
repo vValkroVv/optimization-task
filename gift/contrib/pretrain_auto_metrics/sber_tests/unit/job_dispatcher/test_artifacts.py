@@ -175,6 +175,44 @@ class TestUploadPamConfig:
         }
 
 
+class TestUploadTraceReport:
+    @pytest.mark.parametrize(
+        ("upload_result", "expected_url"),
+        [
+            pytest.param(
+                True,
+                "gigaeye-s3:gigaeye-pretrain-checkpoints/"
+                "pretrain-auto-metrics-artifacts/traces/report.html",
+                id="uploaded",
+            ),
+            pytest.param(False, None, id="not-uploaded"),
+        ],
+    )
+    def test_uploads_report_and_returns_url_on_success(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        upload_result: bool,
+        expected_url: str | None,
+    ):
+        calls: Dict[str, object] = {}
+
+        class FakeUploader:
+            def upload_file(self, local_path: Path, prefix: str) -> bool:
+                calls.update({"local_path": local_path, "prefix": prefix})
+                return upload_result
+
+        monkeypatch.setattr(JD, "internet_is_available", lambda: True)
+        monkeypatch.setattr(artifacts, "S3ArtifactUploader", FakeUploader)
+        html_path = tmp_path / "report.html"
+
+        assert JD.upload_trace_report(html_path) == expected_url
+        assert calls == {
+            "local_path": html_path,
+            "prefix": "pretrain-auto-metrics-artifacts/traces",
+        }
+
+
 class TestArtifactFileTransfers:
     """``upload_artifact_files`` and ``copy_artifact_files`` move a file list."""
 

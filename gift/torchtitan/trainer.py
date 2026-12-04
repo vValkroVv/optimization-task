@@ -18,16 +18,24 @@ from torch.distributed.tensor import DTensor
 
 from torchtitan.config.schema.trainer import TrainerConfig
 from torchtitan.callbacks import CallbackManager, EMA, Event
-from torchtitan.callbacks.builtin.monitoring import MonitoringCallback
 from torchtitan.distributed.backends import build_sharding_backend
 from torchtitan.components.aux_loss import AuxLossTracker
+from torchtitan.components.batch import (
+    get_token_mask,
+    prepare_decoder_batch,
+    prepare_pipeline_inputs,
+    split_pipeline_batch,
+)
+from torchtitan.models.common.embeddings.token_embeddings import (
+    bind_embedding_eos_id,
+)
 from torchtitan.components.checkpoint import CheckpointManager, TRAIN_STATE
 from torchtitan.components.dataloader import (
     BaseDataLoader,
     build_replicated_dataloader,
     DataloaderExhaustedError,
 )
-from torchtitan.components.loss import BaseLoss, ChunkedCELoss, IGNORE_INDEX
+from torchtitan.components.loss import BaseLoss, ChunkedCELoss, IGNORE_INDEX, MTPLoss
 from torchtitan.components.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.metrics import ensure_pp_loss_visible, MetricsProcessor
 from torchtitan.components.optimizer import (
@@ -39,14 +47,14 @@ from torchtitan.components.quantization.utils import (
     log_float8_model_structure,
 )
 from torchtitan.components.tokenizer import BaseTokenizer
-from torchtitan.components.validate import BaseValidator
+from torchtitan.components.validate import BaseValidator, validate_sft_pipeline_batch
+from torchtitan.config.schema.datasets.streaming.text.dataloader import (
+    StreamingTextDataLoaderConfig,
+)
 from torchtitan.config import Configurable
-from torchtitan.distributed import full_dtensor, ParallelDims, utils as dist_utils
-from torchtitan.distributed.context_parallel import prepare_context_parallel_input
+from torchtitan.distributed import ParallelDims, utils as dist_utils
 from torchtitan.distributed.data_world import DataWorld
 
-from torchtitan.models.common.attention import AttentionMaskKind, MaskType
-from torchtitan.models.common.decoder_blocks import Decoder
 from torchtitan.observability import structured_logger as sl
 from torchtitan.ops.warmup.deep_gemm_fast_warmup import setup_deep_gemm_cache
 from torchtitan.protocols import BaseModel
@@ -97,6 +105,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
     # Enable debug tracing on failure: https://pytorch.org/docs/stable/elastic/errors.html
     @record
     def __init__(self, config: Config):
+        config.validate_parallelism()
         torch._C._log_api_usage_once("torchtitan.train")
 
         self.config = config
@@ -117,6 +126,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
 
         # init distributed and build meshes
         self.parallel_dims = parallel_dims = self.init_distributed()
+        optimizer_cls = cast(type[OptimizersContainer], config.optimizer.owner())
+        optimizer_runtime_kwargs = optimizer_cls.runtime_kwargs(parallel_dims)
 
         # Logging needs to happen after distributed initialized
         config.maybe_log()
@@ -151,6 +162,10 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         )
         self.model_config = model_config
 
+        # Bind tokenizer identity before constructing input embeddings.
+        self.tokenizer = config.tokenizer.build(tokenizer_path=config.hf_assets_path)
+        bind_embedding_eos_id(model_config, self.tokenizer.eos_id)
+
         if config.fp8.sparse_use_grouped_gemm:
             setup_deep_gemm_cache(
                 int(os.environ["LOCAL_RANK"]),
@@ -167,6 +182,8 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         ):
             model = model_config.build()
 
+        num_loss_heads = getattr(model, "_num_mtp_heads", 0) + 1
+
         # Verify all submodules satisfy the Module protocol
         # TODO: move this to module validate().
         # This is current put here to verify module build and
@@ -174,6 +191,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # On the other hand, some parallelism wrappers don't
         # have this guanrantee, e.g., fully_shard.
         model.verify_module_protocol()
+        validate_optimizer_model = getattr(optimizer_cls, "validate_model", None)
+        if validate_optimizer_model is not None:
+            validate_optimizer_model(model, config.optimizer)
         if has_quantization(model_config):
             log_float8_model_structure(model)
 
@@ -239,6 +259,17 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
             config.training.local_batch_size * batch_degree
         )
         assert self.gradient_accumulation_steps > 0
+
+        if (
+            isinstance(config.dataloader, StreamingTextDataLoaderConfig)
+            and config.dataloader.logical_batch_size is not None
+            and config.dataloader.logical_batch_size
+            != global_batch_size // batch_degree
+        ):
+            raise ValueError(
+                "dataloader.logical_batch_size must equal the per-rank optimizer "
+                "batch size so checkpoint cursors align with optimizer steps"
+            )
 
         # apply parallelisms and initialization
         with sl.log_trace_span("model_parallelism_init"):
@@ -352,7 +383,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         )
 
         # build optimizer after applying parallelisms to the model
-        self.optimizers = config.optimizer.build(model_parts=self.model_parts)
+        self.optimizers = config.optimizer.build(
+            model_parts=self.model_parts, **optimizer_runtime_kwargs
+        )
         if model_spec.post_optimizer_build_fn is not None:
             model_spec.post_optimizer_build_fn(
                 self.optimizers, self.model_parts, parallel_dims
@@ -373,16 +406,12 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # One object owns the per-step lifecycle of every term the loss
         # decomposes into: the grad-only aux/z splices of the model parts and
         # the loss object's own components.
+        for part in self.model_parts:
+            part._num_loss_heads = num_loss_heads
         self.aux_loss = AuxLossTracker(
             self.model_parts,
             parallel_dims=parallel_dims,
             device=self.device,
-            microbatch_splits=(
-                config.training.local_batch_size
-                // config.parallelism.pipeline_parallel_microbatch_size
-                if parallel_dims.pp_enabled
-                else 1
-            ),
             loss_fn=self.loss_fn,
         )
 
@@ -390,9 +419,6 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # These attributes must be initialized before checkpoint loading.
         self.step = 0
         self.ntokens_seen = torch.zeros((), dtype=torch.int64, device=self.device)
-
-        # build tokenizer
-        self.tokenizer = config.tokenizer.build(tokenizer_path=config.hf_assets_path)
 
         # build dataloader
         dataloader_kwargs = {
@@ -422,7 +448,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
 
         # build checkpointer; reserved-key collisions are the callback
         # manager's own check (stateful_objects raises on them).
-        checkpoint_states = {TRAIN_STATE: self}
+        checkpoint_states: dict[str, object] = {TRAIN_STATE: self}
         checkpoint_states.update(self.callbacks.stateful_objects())
         self.checkpointer = config.checkpoint.build(
             dataloader=self.dataloader,
@@ -464,6 +490,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 parallel_dims=parallel_dims,
                 loss_fn=self.loss_fn,
                 validation_context=self.train_context,
+                aux_loss=self.aux_loss,
                 metrics_processor=self.metrics_processor,
                 seq_len=config.training.seq_len,
                 local_batch_size=config.training.local_batch_size,
@@ -506,30 +533,21 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         Note: Tensors may be on CPU or already on the training device.
         """
         data_iterator = iter(data_iterable)
-        try:
-            while True:
-                data_load_start = time.perf_counter()
-                try:
-                    batch = next(data_iterator)
-                except StopIteration as ex:
-                    # If data runs out during gradient accumulation, that
-                    # entire step will not be executed.
-                    raise DataloaderExhaustedError() from ex
-                input_dict, labels = batch
-                self.metrics_processor.data_loading_times.append(
-                    time.perf_counter() - data_load_start
-                )
 
-                yield input_dict, labels
-        finally:
-            close = getattr(data_iterator, "close", None)
-            close_iteration = getattr(data_iterable, "close_iteration", None)
-            if close is not None and not (
-                data_iterator is data_iterable and close_iteration is not None
-            ):
-                close()
-            if close_iteration is not None:
-                close_iteration()
+        while True:
+            data_load_start = time.perf_counter()
+            try:
+                batch = next(data_iterator)
+            except StopIteration as ex:
+                # If data runs out during gradient accumulation, that
+                # entire step will not be executed.
+                raise DataloaderExhaustedError() from ex
+            input_dict, labels = batch
+            self.metrics_processor.data_loading_times.append(
+                time.perf_counter() - data_load_start
+            )
+
+            yield input_dict, labels
 
     @sl.log_trace_span("post_dataloading_process")
     def post_dataloading_process(
@@ -562,62 +580,24 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                     model forward but are NOT forwarded across pipeline parallel
                     stages.
                 - extra_kwargs: Dict of additional keyword arguments for model
-                    forward (positions, attention_masks). These ARE forwarded
+                    forward (batch_metadata, attention_masks). These ARE forwarded
                     across all pipeline parallel stages.
 
         Note:
             The distinction between extra_inputs and extra_kwargs is important for
             pipeline parallelism: extra_kwargs are forwarded to all pipeline stages,
             while extra_inputs are only available to the first stage. Positions
-            always go into extra_kwargs so every stage can apply RoPE correctly.
+            travel inside batch_metadata so every stage can apply RoPE correctly.
         """
-        inputs = input_dict.get("input")
-        extra_inputs = {k: v for k, v in input_dict.items() if k != "input"}
-        # extra_kwargs are forwarded to all PP stages; extra_inputs are only
-        # available to the first stage.  Positions go into extra_kwargs so
-        # every stage can apply RoPE correctly.
-        extra_kwargs: dict[str, Any] = {}
-
-        positions = extra_inputs.pop("positions", None)
-
-        model = self.model_parts[0]
-        if isinstance(model, Decoder):
-            attn_config = model.attention_config
-
-            if attn_config.mask_type == MaskType.BLOCK_CAUSAL:
-                assert positions is not None, (
-                    "block_causal mask requires per-document positions from the dataloader"
-                )
-            else:
-                # labels match input's [batch, seq] shape and exist on every PP rank
-                positions = torch.arange(
-                    labels.shape[1], dtype=torch.int32, device=labels.device
-                ).repeat(labels.shape[0], 1)
-
-            if attn_config.attention_mask_kind == AttentionMaskKind.BLOCK_MASK:
-                extra_kwargs["attention_masks"] = model.get_attention_masks(
-                    positions=positions,
-                )
-
-        extra_kwargs["positions"] = positions
-        extra_kwargs["token_mask"] = labels != IGNORE_INDEX
-
-        if self.parallel_dims.cp_enabled:
-            inputs, labels, extra_kwargs = prepare_context_parallel_input(
-                inputs,
-                labels,
-                extra_kwargs,
-                self.parallel_dims.get_mesh("cp"),
-                self.device,
-                self.config.parallelism.context_parallel_load_balancer,
-            )
-
-        if self.config.parallelism.full_dtensor:
-            inputs, labels, extra_kwargs = full_dtensor.parallelize_inputs(
-                self.parallel_dims, inputs, labels, extra_kwargs
-            )
-
-        return inputs, labels, extra_inputs, extra_kwargs
+        return prepare_decoder_batch(
+            input_dict,
+            labels,
+            self.model_parts,
+            parallel_dims=self.parallel_dims,
+            parallelism=self.config.parallelism,
+            device=self.device if self.parallel_dims.cp_enabled else labels.device,
+            sft_mode=self.config.dataloader.sft_mode,
+        )
 
     @sl.log_trace_span("fwd_bwd")
     def forward_backward_step(
@@ -625,58 +605,74 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         *,
         input_dict: dict[str, torch.Tensor],
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor,
     ) -> torch.Tensor:
+        sft_mode = self.config.dataloader.sft_mode
+        get_token_mask(input_dict, labels=labels, sft_mode=sft_mode)
         model_parts = self.model_parts
         parallel_dims = self.parallel_dims
 
-        inputs, labels, extra_inputs, extra_kwargs = self.post_dataloading_process(
-            input_dict, labels
+        if sft_mode and parallel_dims.pp_enabled:
+            validate_sft_pipeline_batch(
+                labels,
+                {
+                    name: input_dict.get(name)
+                    for name in ("input", "positions", "token_mask")
+                },
+                local_batch_size=self.config.training.local_batch_size,
+                seq_len=self.config.training.seq_len,
+                role="training",
+            )
+        batches = (
+            split_pipeline_batch(
+                input_dict,
+                labels,
+                batch_size=self.config.training.local_batch_size,
+                num_microbatches=self.pp_schedule._n_microbatches,
+            )
+            if parallel_dims.pp_enabled
+            else [(input_dict, labels)]
         )
+        prepared = [
+            self.post_dataloading_process(data, target) for data, target in batches
+        ]
+        inputs, labels, extra_inputs, extra_kwargs = prepared[0]
+        if parallel_dims.cp_enabled and self.aux_loss.needs_target_counts:
+            self.aux_loss.set_target_counts(input_dict["pre_shift_target_counts"])
+        loss_metadata = extra_kwargs["batch_metadata"]
 
-        local = labels.to_local() if isinstance(labels, DTensor) else labels
-        self.aux_loss.weigh(
-            valid_tokens=(local != IGNORE_INDEX).sum(),
-            global_valid_tokens=global_valid_tokens,
+        dp_size = (
+            parallel_dims.get_mesh("batch").size() if parallel_dims.dp_enabled else 1
         )
+        schedule_splits = (
+            self.pp_schedule._n_microbatches if parallel_dims.pp_enabled else 1
+        )
+        self.aux_loss.set_execution_scale(
+            1.0 / (dp_size * self.gradient_accumulation_steps * schedule_splits)
+        )
+        targets_prepared = [target for _, target, _, _ in prepared]
+        labels = targets_prepared[0]
 
-        # The loss decides what of the batch rides inside the targets.
-        labels = self.loss_fn.pack_targets(labels, extra_kwargs)
-
+        loss_kwargs: dict[str, Any] = {}
+        if isinstance(self.loss_fn, MTPLoss):
+            loss_kwargs["document_aware_loss"] = sft_mode
         if parallel_dims.pp_enabled:
             # Pipeline Parallel forward / backward inside step() call
-            loss_kwargs = {"global_valid_tokens": global_valid_tokens}
             with self.train_context():
+                targets = targets_prepared
                 targets, losses = (
-                    (labels, []) if self.pp_has_last_stage else (None, None)
+                    (targets, []) if self.pp_has_last_stage else (None, None)
                 )
-                if targets is not None:
-                    # Arms the shape-probe test; see ``set_step_targets``.
-                    self.loss_fn.set_step_targets(targets)
-                if self.pp_has_first_stage:
-                    assert inputs is not None, (
-                        "first PP stage must receive 'input' from the dataloader"
-                    )
-                    self.pp_schedule.step(
-                        inputs,
-                        **extra_inputs,
-                        **extra_kwargs,
-                        target=targets,
-                        losses=losses,
-                        loss_kwargs=loss_kwargs,
-                        return_outputs=False,
-                    )
-                else:
-                    self.pp_schedule.step(
-                        **extra_kwargs,
-                        target=targets,
-                        losses=losses,
-                        loss_kwargs=loss_kwargs,
-                        return_outputs=False,
-                    )
-                # Left armed, a call from outside the step -- validation, the
-                # next step -- would read as the probe.
-                self.loss_fn.set_step_targets(None)
+                arg_mbs, kwarg_mbs = prepare_pipeline_inputs(
+                    prepared, has_first_stage=self.pp_has_first_stage
+                )
+                self.pp_schedule.step(
+                    arg_mbs=arg_mbs,
+                    kwarg_mbs=kwarg_mbs,
+                    target_mbs=targets,
+                    losses=losses,
+                    loss_kwargs=loss_kwargs,
+                    return_outputs=False,
+                )
 
             # accumulate losses across pipeline microbatches
             # TODO: PP+FSDP unexpectedly puts the loss back to the CPU
@@ -688,7 +684,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 # identity, since where the probe lands among the real calls
                 # is a torch implementation detail.
                 self.aux_loss.keep_microbatches(losses)
-                # All loss classes scale by global_valid_tokens internally
+                # Each invocation already carries its execution averaging weight.
                 loss = torch.sum(torch.stack(losses)).to(self.device)
             else:
                 loss = torch.tensor([-1.0], device=self.device)
@@ -697,20 +693,24 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
             assert len(model_parts) == 1
             with self.train_context():
                 pred = model_parts[0](inputs, **extra_inputs, **extra_kwargs)
-                # Under non-full_dtensor, labels stay as plain tensors. See
+                # In the supported full_dtensor=False mode, labels stay as plain tensors. See
                 # ``cross_entropy_loss`` for why pred must also be plain.
-                # Remove once non-full_dtensor is no longer supported.
                 if (
                     isinstance(pred, DTensor)
                     and not self.config.parallelism.full_dtensor
                     and self.config.parallelism.disable_loss_parallel
                 ):
                     pred = pred.to_local()
-                loss = self.loss_fn(pred, labels, global_valid_tokens)
+                loss = self.loss_fn(
+                    pred,
+                    labels,
+                    batch_metadata=loss_metadata,
+                    **loss_kwargs,
+                )
                 del pred
                 loss.backward()
 
-        # The returned loss here is local SUM loss / global_valid_tokens
+        # The loss owns row reduction and carries the executor's averaging scale.
         return loss
 
     def loss_this_pp_stage_owns(self, loss: torch.Tensor) -> torch.Tensor | None:
@@ -738,10 +738,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         # Keep these variables local to shorten the code as these are
         # the major variables that are used in the training loop.
         parallel_dims = self.parallel_dims
-
-        # Collect all microbatches and count total valid tokens
+        sft_mode = self.config.dataloader.sft_mode
+        # Count final MAIN targets after callback mutation.
         microbatches = []
-        microbatch_valid_tokens = []
         for _microbatch in range(self.gradient_accumulation_steps):
             with sl.log_trace_span("fetching_batch"):
                 self.callbacks.emit(Event.before_dataloader, self)
@@ -754,64 +753,62 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 assert batch_state.input_dict is not None
                 assert batch_state.labels is not None
                 input_dict, labels = batch_state.input_dict, batch_state.labels
+                get_token_mask(input_dict, labels=labels, sft_mode=sft_mode)
                 self.metrics_processor.ntokens_since_last_log += labels.numel()
-                microbatch_valid_tokens.append((labels != IGNORE_INDEX).sum())
                 microbatches.append((input_dict, labels))
         local_valid_tokens = (
-            torch.stack(microbatch_valid_tokens).sum().to(self.device).clamp_min_(1)
+            torch.stack(
+                [
+                    (labels != IGNORE_INDEX).sum(dtype=torch.int64)
+                    for _, labels in microbatches
+                ]
+            )
+            .sum()
+            .to(self.device)
         )
-
-        # AR to get global token count across DP ranks
+        global_token_count = local_valid_tokens.clone()
         if parallel_dims.dp_enabled:
-            batch_mesh = parallel_dims.get_mesh("batch")
-            global_valid_tokens = dist_utils.dist_sum(local_valid_tokens, batch_mesh)
-        else:
-            global_valid_tokens = local_valid_tokens.float()
-
+            torch.distributed.all_reduce(
+                global_token_count, group=parallel_dims.get_mesh("batch").get_group()
+            )
+        # All ranks decide after the existing count reduction, before any model
+        # work; an empty local rank or accumulation piece remains valid.
+        if sft_mode and global_token_count.item() == 0:
+            raise ValueError("SFT optimizer window has no final MAIN targets")
+        global_valid_tokens = global_token_count.clamp_min(1)
+        dp_size = (
+            parallel_dims.get_mesh("batch").size() if parallel_dims.dp_enabled else 1
+        )
         # Process each microbatch: move to GPU, forward/backward, then free
         accumulated_losses = []
-        base_num_chunks = None
-        if isinstance(self.loss_fn, ChunkedCELoss):
-            base_num_chunks = self.loss_fn.num_chunks
-            if self.loss_fn.num_chunks_on_monitoring_steps is not None and any(
-                isinstance(callback, MonitoringCallback)
-                and callback.is_monitoring_step(self.step)
-                for callback in self.callbacks.handler.callbacks
-            ):
-                self.loss_fn.num_chunks = self.loss_fn.num_chunks_on_monitoring_steps
-        try:
-            for microbatch_idx, (input_dict, labels) in enumerate(microbatches):
-                self.callbacks.emit(
-                    Event.microbatch_start, self, microbatch_idx=microbatch_idx
-                )
-                # Move tensors to GPU
-                for k, v in input_dict.items():
-                    if isinstance(v, torch.Tensor):
-                        input_dict[k] = v.to(self.device)
-                labels = labels.to(self.device)
+        for microbatch_idx, (input_dict, labels) in enumerate(microbatches):
+            self.callbacks.emit(
+                Event.microbatch_start, self, microbatch_idx=microbatch_idx
+            )
+            # Move tensors to GPU
+            for k, v in input_dict.items():
+                if isinstance(v, torch.Tensor):
+                    input_dict[k] = v.to(self.device)
+            labels = labels.to(self.device)
 
-                if isinstance(self.loss_fn, ChunkedCELoss):
-                    self.loss_fn.is_last_accumulation_step = (
-                        microbatch_idx == self.gradient_accumulation_steps - 1
-                    )
-                loss = self.forward_backward_step(
-                    input_dict=input_dict,
-                    labels=labels,
-                    global_valid_tokens=global_valid_tokens,
+            if isinstance(self.loss_fn, ChunkedCELoss):
+                self.loss_fn.is_last_accumulation_step = (
+                    microbatch_idx == self.gradient_accumulation_steps - 1
                 )
-                self.callbacks.emit(
-                    Event.after_forward,
-                    self,
-                    input_dict=input_dict,
-                    labels=labels,
-                    loss=self.loss_this_pp_stage_owns(loss),
-                    global_valid_tokens=global_valid_tokens,
-                    microbatch_idx=microbatch_idx,
-                )
-                accumulated_losses.append(loss.detach())
-        finally:
-            if base_num_chunks is not None:
-                self.loss_fn.num_chunks = base_num_chunks
+            loss = self.forward_backward_step(
+                input_dict=input_dict,
+                labels=labels,
+            )
+            self.callbacks.emit(
+                Event.after_forward,
+                self,
+                input_dict=input_dict,
+                labels=labels,
+                loss=self.loss_this_pp_stage_owns(loss),
+                global_valid_tokens=global_valid_tokens,
+                microbatch_idx=microbatch_idx,
+            )
+            accumulated_losses.append(loss.detach())
 
         with sl.log_trace_span("optim"):
             self.callbacks.emit(
@@ -836,7 +833,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 global_valid_tokens=global_valid_tokens,
             )
 
-        self.ntokens_seen.add_(int(global_valid_tokens))
+        self.ntokens_seen.add_(global_token_count)
 
         # Reduce the data collected over gradient accumulation steps.
         loss = torch.sum(torch.stack(accumulated_losses))
@@ -866,16 +863,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
                 loss = loss.detach()
                 loss_mesh = parallel_dims.get_optional_mesh("loss")
 
-                # For global_avg_loss, we want the average loss across all ranks:
-                # loss = local_loss_sum / global_valid_tokens
-                # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
-                #                 = sum(loss)
-                #
-                # For global_max_loss, we want the max of local average losses across ranks:
-                # local_avg_loss = local_loss_sum / local_valid_tokens
-                #                = (loss * global_valid_tokens) / local_valid_tokens
-                # global_max_loss = max(local_avg_loss)
-                local_avg_loss = loss * global_valid_tokens / local_valid_tokens
+                local_avg_loss = loss * dp_size
                 global_avg_loss, global_max_loss = (
                     dist_utils.dist_sum(loss, loss_mesh),
                     dist_utils.dist_max(local_avg_loss, loss_mesh),
@@ -947,6 +935,7 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         with config.profiler.build(
             global_step=self.step,
             base_folder=config.dump_folder,
+            parallel_dims=self.parallel_dims,
         ) as profiler:
             data_iterator = self.batch_generator(self.dataloader)
             while self.should_continue_training():
@@ -1015,13 +1004,9 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful, Configurable):
         self.ntokens_seen.fill_(state_dict["ntokens_seen"])
 
     def close(self) -> None:
-        try:
-            if hasattr(self, "callbacks") and self.callbacks:
-                self.callbacks.close()
-            if hasattr(self, "checkpointer") and self.checkpointer:
-                self.checkpointer.close()
-            if hasattr(self, "metrics_processor") and self.metrics_processor:
-                self.metrics_processor.close()
-        finally:
-            if hasattr(self, "dataloader") and self.dataloader:
-                self.dataloader.close()
+        if hasattr(self, "callbacks") and self.callbacks:
+            self.callbacks.close()
+        if hasattr(self, "checkpointer") and self.checkpointer:
+            self.checkpointer.close()
+        if hasattr(self, "metrics_processor") and self.metrics_processor:
+            self.metrics_processor.close()

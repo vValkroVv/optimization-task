@@ -1,0 +1,1333 @@
+{
+  "run": {
+    "job": {
+      "trace_id": "job",
+      "meta": {
+        "mode": null,
+        "run_name": "experiment",
+        "checkpoint_path": null,
+        "model_class": null,
+        "model_size": null,
+        "model_username": null,
+        "global_nnodes": null,
+        "tz_offset_seconds": 0.0,
+        "inference_args": {},
+        "attempt_starts": {
+          "1": 100.0,
+          "2": 180.0
+        }
+      },
+      "start_ts": 100.0,
+      "end_ts": 193.0,
+      "shooters": 2,
+      "failed": 0,
+      "restarts": 1,
+      "engine_restarts": 1,
+      "completed": false,
+      "nodes": 2,
+      "gpus": 2,
+      "samples": 214,
+      "metrics": 9,
+      "peak_tok_s": 0.6000000000000001,
+      "peak_running": 6.0,
+      "gen_tokens": 172.0,
+      "prompt_tokens": 344.0,
+      "gpu_util_avg": 0.10000000000000002,
+      "gpu_power_max": 130.0,
+      "metrics_known": true
+    },
+    "t0": 100.0,
+    "t1": 193.0,
+    "attempts": [
+      {
+        "attempt": 1,
+        "start_ts": 102.0,
+        "end_ts": 115.0,
+        "completed": false,
+        "shooters": 1,
+        "failed": 0
+      },
+      {
+        "attempt": 2,
+        "start_ts": 182.0,
+        "end_ts": 193.0,
+        "completed": false,
+        "shooters": 1,
+        "failed": 0
+      }
+    ],
+    "gantt_rows": [
+      {
+        "kind": "shooter",
+        "name": "one",
+        "start_ts": 102.0,
+        "end_ts": 115.0,
+        "status": "ok",
+        "phase": "single",
+        "secondary_model": null,
+        "error": null,
+        "attempt": 1,
+        "source": null,
+        "log_profile": null,
+        "model_name": null,
+        "endpoint": null,
+        "node": null,
+        "incarnation": 0
+      },
+      {
+        "kind": "shooter",
+        "name": "two",
+        "start_ts": 182.0,
+        "end_ts": 193.0,
+        "status": "open",
+        "phase": "scoring",
+        "secondary_model": null,
+        "error": null,
+        "attempt": 2,
+        "source": null,
+        "log_profile": null,
+        "model_name": null,
+        "endpoint": null,
+        "node": null,
+        "incarnation": 0
+      }
+    ],
+    "lanes": {
+      "engine": [
+        {
+          "key": "evaluated",
+          "segments": [
+            {
+              "start_ts": 100.0,
+              "end_ts": 103.0,
+              "members": [
+                "a :30001"
+              ]
+            },
+            {
+              "start_ts": 103.0,
+              "end_ts": 115.0,
+              "members": [
+                "a :30001",
+                "b :30001"
+              ]
+            },
+            {
+              "start_ts": 115.0,
+              "end_ts": 118.0,
+              "members": [
+                "b :30001"
+              ]
+            },
+            {
+              "start_ts": 180.0,
+              "end_ts": 183.0,
+              "members": [
+                "a :30001"
+              ]
+            },
+            {
+              "start_ts": 183.0,
+              "end_ts": 190.0,
+              "members": [
+                "a :30001",
+                "b :30001"
+              ]
+            },
+            {
+              "start_ts": 190.0,
+              "end_ts": 193.0,
+              "members": [
+                "b :30001"
+              ]
+            }
+          ]
+        },
+        {
+          "key": "scoring",
+          "segments": [
+            {
+              "start_ts": 100.0,
+              "end_ts": 103.0,
+              "members": [
+                "a :30001"
+              ]
+            },
+            {
+              "start_ts": 103.0,
+              "end_ts": 115.0,
+              "members": [
+                "a :30001",
+                "b :30001"
+              ]
+            },
+            {
+              "start_ts": 115.0,
+              "end_ts": 118.0,
+              "members": [
+                "b :30001"
+              ]
+            },
+            {
+              "start_ts": 180.0,
+              "end_ts": 183.0,
+              "members": [
+                "a :30001"
+              ]
+            },
+            {
+              "start_ts": 183.0,
+              "end_ts": 190.0,
+              "members": [
+                "a :30001",
+                "b :30001"
+              ]
+            },
+            {
+              "start_ts": 190.0,
+              "end_ts": 193.0,
+              "members": [
+                "b :30001"
+              ]
+            }
+          ]
+        }
+      ],
+      "node": [
+        {
+          "key": "a",
+          "segments": [
+            {
+              "start_ts": 100.0,
+              "end_ts": 115.0,
+              "members": [
+                "evaluated model :30001",
+                "scoring :30001"
+              ]
+            },
+            {
+              "start_ts": 180.0,
+              "end_ts": 190.0,
+              "members": [
+                "evaluated model :30001",
+                "scoring :30001"
+              ]
+            }
+          ]
+        },
+        {
+          "key": "b",
+          "segments": [
+            {
+              "start_ts": 103.0,
+              "end_ts": 118.0,
+              "members": [
+                "evaluated model :30001",
+                "scoring :30001"
+              ]
+            },
+            {
+              "start_ts": 183.0,
+              "end_ts": 193.0,
+              "members": [
+                "evaluated model :30001",
+                "scoring :30001"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "phases": [],
+    "barriers": [],
+    "shooter_stats": [
+      {
+        "event": {
+          "kind": "shooter",
+          "name": "one",
+          "start_ts": 102.0,
+          "end_ts": 115.0,
+          "status": "ok",
+          "phase": "single",
+          "secondary_model": null,
+          "error": null,
+          "attempt": 1,
+          "source": null,
+          "log_profile": null,
+          "model_name": null,
+          "endpoint": null,
+          "node": null,
+          "incarnation": 0
+        },
+        "label": "one",
+        "duration": 13.0,
+        "status": "ok",
+        "phase": "single",
+        "error": null,
+        "profiles": [
+          {
+            "profile_label": "evaluated model",
+            "node": "a",
+            "endpoint": ":30001",
+            "gen_tokens": 35.0,
+            "prompt_tokens": 70.0,
+            "tok_s_avg": 0.25,
+            "tok_s_max": 0.30000000000000004,
+            "running_avg": 2.5,
+            "running_max": 3.0,
+            "queue_max": null,
+            "token_usage": null,
+            "cache_hit": null,
+            "ttft": 0.3,
+            "e2e": null,
+            "retracted": null,
+            "aborted": null,
+            "kv_used_avg": null,
+            "kv_used_max": null
+          },
+          {
+            "profile_label": "evaluated model",
+            "node": "b",
+            "endpoint": ":30001",
+            "gen_tokens": 30.0,
+            "prompt_tokens": 60.0,
+            "tok_s_avg": 0.15000000000000002,
+            "tok_s_max": 0.2,
+            "running_avg": 1.5,
+            "running_max": 2.0,
+            "queue_max": null,
+            "token_usage": null,
+            "cache_hit": null,
+            "ttft": 0.3,
+            "e2e": null,
+            "retracted": null,
+            "aborted": null,
+            "kv_used_avg": null,
+            "kv_used_max": null
+          }
+        ]
+      },
+      {
+        "event": {
+          "kind": "shooter",
+          "name": "two",
+          "start_ts": 182.0,
+          "end_ts": 193.0,
+          "status": "open",
+          "phase": "scoring",
+          "secondary_model": null,
+          "error": null,
+          "attempt": 2,
+          "source": null,
+          "log_profile": null,
+          "model_name": null,
+          "endpoint": null,
+          "node": null,
+          "incarnation": 0
+        },
+        "label": "two (scoring)",
+        "duration": 11.0,
+        "status": "open",
+        "phase": "scoring",
+        "error": null,
+        "profiles": [
+          {
+            "profile_label": "scoring",
+            "node": "a",
+            "endpoint": ":30001",
+            "gen_tokens": 6.0,
+            "prompt_tokens": 12.0,
+            "tok_s_avg": 0.1,
+            "tok_s_max": 0.1,
+            "running_avg": 1.0,
+            "running_max": 1.0,
+            "queue_max": null,
+            "token_usage": null,
+            "cache_hit": null,
+            "ttft": 0.3,
+            "e2e": null,
+            "retracted": null,
+            "aborted": null,
+            "kv_used_avg": null,
+            "kv_used_max": null
+          },
+          {
+            "profile_label": "scoring",
+            "node": "b",
+            "endpoint": ":30001",
+            "gen_tokens": 8.0,
+            "prompt_tokens": 16.0,
+            "tok_s_avg": 0.05,
+            "tok_s_max": 0.1,
+            "running_avg": 0.5,
+            "running_max": 1.0,
+            "queue_max": null,
+            "token_usage": null,
+            "cache_hit": null,
+            "ttft": 0.3,
+            "e2e": null,
+            "retracted": null,
+            "aborted": null,
+            "kv_used_avg": null,
+            "kv_used_max": null
+          }
+        ]
+      }
+    ],
+    "components": [
+      {
+        "kind": "component",
+        "name": "engine · evaluated · a · :30001",
+        "start_ts": 100.0,
+        "end_ts": 115.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "evaluated",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "a",
+        "incarnation": 1
+      },
+      {
+        "kind": "component",
+        "name": "engine · evaluated · b · :30001",
+        "start_ts": 103.0,
+        "end_ts": 118.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "evaluated",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "b",
+        "incarnation": 1
+      },
+      {
+        "kind": "component",
+        "name": "engine · evaluated · a · :30001",
+        "start_ts": 180.0,
+        "end_ts": 190.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "evaluated",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "a",
+        "incarnation": 2
+      },
+      {
+        "kind": "component",
+        "name": "engine · evaluated · b · :30001",
+        "start_ts": 183.0,
+        "end_ts": 193.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "evaluated",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "b",
+        "incarnation": 2
+      },
+      {
+        "kind": "component",
+        "name": "engine · scoring · a · :30001",
+        "start_ts": 100.0,
+        "end_ts": 115.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "scoring",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "a",
+        "incarnation": 1
+      },
+      {
+        "kind": "component",
+        "name": "engine · scoring · b · :30001",
+        "start_ts": 103.0,
+        "end_ts": 118.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "scoring",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "b",
+        "incarnation": 1
+      },
+      {
+        "kind": "component",
+        "name": "engine · scoring · a · :30001",
+        "start_ts": 180.0,
+        "end_ts": 190.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "scoring",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "a",
+        "incarnation": 2
+      },
+      {
+        "kind": "component",
+        "name": "engine · scoring · b · :30001",
+        "start_ts": 183.0,
+        "end_ts": 193.0,
+        "status": "ok",
+        "phase": null,
+        "secondary_model": null,
+        "error": null,
+        "attempt": 0,
+        "source": "engine",
+        "log_profile": "scoring",
+        "model_name": null,
+        "endpoint": ":30001",
+        "node": "b",
+        "incarnation": 2
+      }
+    ],
+    "series": {
+      "engine": {
+        "throughput": {
+          "evaluated": [
+            [
+              100.0,
+              0.4000000000000001
+            ],
+            [
+              180.0,
+              0.1
+            ]
+          ],
+          "scoring": [
+            [
+              100.0,
+              0.4000000000000001
+            ],
+            [
+              180.0,
+              0.1
+            ]
+          ]
+        },
+        "running": {
+          "evaluated": [
+            [
+              100.0,
+              4.0
+            ],
+            [
+              180.0,
+              1.0
+            ]
+          ],
+          "scoring": [
+            [
+              100.0,
+              4.0
+            ],
+            [
+              180.0,
+              1.0
+            ]
+          ]
+        },
+        "queue": {},
+        "cache_hit": {},
+        "prompt": {
+          "evaluated": [
+            [
+              100.0,
+              13.0
+            ],
+            [
+              180.0,
+              1.2615384615384615
+            ]
+          ],
+          "scoring": [
+            [
+              100.0,
+              13.0
+            ],
+            [
+              180.0,
+              1.2615384615384615
+            ]
+          ]
+        },
+        "generation": {
+          "evaluated": [
+            [
+              100.0,
+              6.5
+            ],
+            [
+              180.0,
+              0.6307692307692307
+            ]
+          ],
+          "scoring": [
+            [
+              100.0,
+              6.5
+            ],
+            [
+              180.0,
+              0.6307692307692307
+            ]
+          ]
+        },
+        "kv_used": {},
+        "hidden": {}
+      },
+      "node": {
+        "throughput": {
+          "a": [
+            [
+              100.0,
+              0.4000000000000001
+            ],
+            [
+              180.0,
+              0.1
+            ]
+          ],
+          "b": [
+            [
+              100.0,
+              0.4000000000000001
+            ],
+            [
+              180.0,
+              0.1
+            ]
+          ]
+        },
+        "running": {
+          "a": [
+            [
+              100.0,
+              4.0
+            ],
+            [
+              180.0,
+              1.0
+            ]
+          ],
+          "b": [
+            [
+              100.0,
+              4.0
+            ],
+            [
+              180.0,
+              1.0
+            ]
+          ]
+        },
+        "queue": {},
+        "cache_hit": {},
+        "prompt": {
+          "a": [
+            [
+              100.0,
+              13.0
+            ],
+            [
+              180.0,
+              1.2615384615384615
+            ]
+          ],
+          "b": [
+            [
+              100.0,
+              13.0
+            ],
+            [
+              180.0,
+              1.2615384615384615
+            ]
+          ]
+        },
+        "generation": {
+          "a": [
+            [
+              100.0,
+              6.5
+            ],
+            [
+              180.0,
+              0.6307692307692307
+            ]
+          ],
+          "b": [
+            [
+              100.0,
+              6.5
+            ],
+            [
+              180.0,
+              0.6307692307692307
+            ]
+          ]
+        },
+        "kv_used": {},
+        "hidden": {}
+      }
+    },
+    "gpus": [
+      {
+        "node": "a",
+        "index": "0",
+        "uuid": "GPU-a",
+        "util_avg": 0.10000000000000002,
+        "util_max": 0.1,
+        "mem_util_avg": null,
+        "mem_used_avg": null,
+        "mem_used_max": null,
+        "mem_total": null,
+        "power_avg": 130.0,
+        "power_max": 130.0,
+        "power_limit": null,
+        "temp_avg": null,
+        "temp_max": null,
+        "clock_avg": null,
+        "clock_max": null,
+        "samples": 3,
+        "throttled_samples": 3,
+        "throttle_reasons": [
+          "sw power cap"
+        ]
+      },
+      {
+        "node": "b",
+        "index": "0",
+        "uuid": "GPU-b",
+        "util_avg": 0.10000000000000002,
+        "util_max": 0.1,
+        "mem_util_avg": null,
+        "mem_used_avg": null,
+        "mem_used_max": null,
+        "mem_total": null,
+        "power_avg": 130.0,
+        "power_max": 130.0,
+        "power_limit": null,
+        "temp_avg": null,
+        "temp_max": null,
+        "clock_avg": null,
+        "clock_max": null,
+        "samples": 3,
+        "throttled_samples": 3,
+        "throttle_reasons": [
+          "sw power cap"
+        ]
+      }
+    ],
+    "gpu_panels": [],
+    "engine_panels": [
+      {
+        "source": "engine",
+        "metric": "late_requests",
+        "title": "late_requests · rate, /s",
+        "unit": "/s",
+        "series": {
+          "engine": {
+            "evaluated": [
+              [
+                100.0,
+                1.0
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ],
+            "scoring": [
+              [
+                100.0,
+                1.0
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ]
+          },
+          "node": {
+            "a": [
+              [
+                100.0,
+                1.0
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ],
+            "b": [
+              [
+                100.0,
+                1.0
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ]
+          }
+        },
+        "stats": {
+          "source": "engine",
+          "metric": "late_requests",
+          "kind": "counter",
+          "series": 4,
+          "instances": 2,
+          "points": 12,
+          "minimum": 0.03076923076923077,
+          "maximum": 0.6,
+          "average": 0.3769230769230769,
+          "last": 0.6,
+          "delta": 372.0,
+          "unit": "/s",
+          "observations": null,
+          "p50": null,
+          "p90": null,
+          "p99": null
+        },
+        "hidden_series": {
+          "engine": 0,
+          "node": 0
+        }
+      },
+      {
+        "source": "engine",
+        "metric": "sglang:gen_throughput",
+        "title": "sglang:gen_throughput",
+        "unit": "",
+        "series": {
+          "engine": {
+            "evaluated": [
+              [
+                100.0,
+                0.4000000000000001
+              ],
+              [
+                180.0,
+                0.1
+              ]
+            ],
+            "scoring": [
+              [
+                100.0,
+                0.4000000000000001
+              ],
+              [
+                180.0,
+                0.1
+              ]
+            ]
+          },
+          "node": {
+            "a": [
+              [
+                100.0,
+                0.4000000000000001
+              ],
+              [
+                180.0,
+                0.1
+              ]
+            ],
+            "b": [
+              [
+                100.0,
+                0.4000000000000001
+              ],
+              [
+                180.0,
+                0.1
+              ]
+            ]
+          }
+        },
+        "stats": {
+          "source": "engine",
+          "metric": "sglang:gen_throughput",
+          "kind": "gauge",
+          "series": 4,
+          "instances": 2,
+          "points": 20,
+          "minimum": 0.0,
+          "maximum": 0.30000000000000004,
+          "average": 0.14,
+          "last": 0.1,
+          "delta": null,
+          "unit": "",
+          "observations": null,
+          "p50": null,
+          "p90": null,
+          "p99": null
+        },
+        "hidden_series": {
+          "engine": 0,
+          "node": 0
+        }
+      },
+      {
+        "source": "engine",
+        "metric": "sglang:generation_tokens_total",
+        "title": "sglang:generation_tokens_total · rate, /s",
+        "unit": "/s",
+        "series": {
+          "engine": {
+            "evaluated": [
+              [
+                100.0,
+                6.5
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ],
+            "scoring": [
+              [
+                100.0,
+                6.5
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ]
+          },
+          "node": {
+            "a": [
+              [
+                100.0,
+                6.5
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ],
+            "b": [
+              [
+                100.0,
+                6.5
+              ],
+              [
+                180.0,
+                0.6307692307692307
+              ]
+            ]
+          }
+        },
+        "stats": {
+          "source": "engine",
+          "metric": "sglang:generation_tokens_total",
+          "kind": "counter",
+          "series": 4,
+          "instances": 2,
+          "points": 16,
+          "minimum": 0.03076923076923077,
+          "maximum": 6.0,
+          "average": 1.7826923076923076,
+          "last": 0.6,
+          "delta": 172.0,
+          "unit": "/s",
+          "observations": null,
+          "p50": null,
+          "p90": null,
+          "p99": null
+        },
+        "hidden_series": {
+          "engine": 0,
+          "node": 0
+        }
+      },
+      {
+        "source": "engine",
+        "metric": "sglang:num_running_reqs",
+        "title": "sglang:num_running_reqs",
+        "unit": "",
+        "series": {
+          "engine": {
+            "evaluated": [
+              [
+                100.0,
+                4.0
+              ],
+              [
+                180.0,
+                1.0
+              ]
+            ],
+            "scoring": [
+              [
+                100.0,
+                4.0
+              ],
+              [
+                180.0,
+                1.0
+              ]
+            ]
+          },
+          "node": {
+            "a": [
+              [
+                100.0,
+                4.0
+              ],
+              [
+                180.0,
+                1.0
+              ]
+            ],
+            "b": [
+              [
+                100.0,
+                4.0
+              ],
+              [
+                180.0,
+                1.0
+              ]
+            ]
+          }
+        },
+        "stats": {
+          "source": "engine",
+          "metric": "sglang:num_running_reqs",
+          "kind": "gauge",
+          "series": 4,
+          "instances": 2,
+          "points": 20,
+          "minimum": 0.0,
+          "maximum": 3.0,
+          "average": 1.4,
+          "last": 1.0,
+          "delta": null,
+          "unit": "",
+          "observations": null,
+          "p50": null,
+          "p90": null,
+          "p99": null
+        },
+        "hidden_series": {
+          "engine": 0,
+          "node": 0
+        }
+      },
+      {
+        "source": "engine",
+        "metric": "sglang:prompt_tokens_total",
+        "title": "sglang:prompt_tokens_total · rate, /s",
+        "unit": "/s",
+        "series": {
+          "engine": {
+            "evaluated": [
+              [
+                100.0,
+                13.0
+              ],
+              [
+                180.0,
+                1.2615384615384615
+              ]
+            ],
+            "scoring": [
+              [
+                100.0,
+                13.0
+              ],
+              [
+                180.0,
+                1.2615384615384615
+              ]
+            ]
+          },
+          "node": {
+            "a": [
+              [
+                100.0,
+                13.0
+              ],
+              [
+                180.0,
+                1.2615384615384615
+              ]
+            ],
+            "b": [
+              [
+                100.0,
+                13.0
+              ],
+              [
+                180.0,
+                1.2615384615384615
+              ]
+            ]
+          }
+        },
+        "stats": {
+          "source": "engine",
+          "metric": "sglang:prompt_tokens_total",
+          "kind": "counter",
+          "series": 4,
+          "instances": 2,
+          "points": 16,
+          "minimum": 0.06153846153846154,
+          "maximum": 12.0,
+          "average": 3.565384615384615,
+          "last": 1.2,
+          "delta": 344.0,
+          "unit": "/s",
+          "observations": null,
+          "p50": null,
+          "p90": null,
+          "p99": null
+        },
+        "hidden_series": {
+          "engine": 0,
+          "node": 0
+        }
+      }
+    ],
+    "router_panels": [],
+    "constants": [
+      {
+        "source": "nvidia_smi",
+        "metric": "nvidia_smi:clocks_throttle_reasons",
+        "kind": "gauge",
+        "series": 2,
+        "instances": 2,
+        "points": 6,
+        "minimum": 4.0,
+        "maximum": 4.0,
+        "average": 4.0,
+        "last": 4.0,
+        "delta": null,
+        "unit": "",
+        "observations": null,
+        "p50": null,
+        "p90": null,
+        "p99": null
+      },
+      {
+        "source": "nvidia_smi",
+        "metric": "nvidia_smi:power_usage_watts",
+        "kind": "gauge",
+        "series": 2,
+        "instances": 2,
+        "points": 6,
+        "minimum": 130.0,
+        "maximum": 130.0,
+        "average": 130.0,
+        "last": 130.0,
+        "delta": null,
+        "unit": "W",
+        "observations": null,
+        "p50": null,
+        "p90": null,
+        "p99": null
+      },
+      {
+        "source": "nvidia_smi",
+        "metric": "nvidia_smi:utilization_gpu",
+        "kind": "gauge",
+        "series": 2,
+        "instances": 2,
+        "points": 6,
+        "minimum": 0.1,
+        "maximum": 0.1,
+        "average": 0.10000000000000002,
+        "last": 0.1,
+        "delta": null,
+        "unit": "%",
+        "observations": null,
+        "p50": null,
+        "p90": null,
+        "p99": null
+      },
+      {
+        "source": "engine",
+        "metric": "sglang:time_to_first_token_seconds",
+        "kind": "histogram",
+        "series": 4,
+        "instances": 2,
+        "points": 16,
+        "minimum": 0.3,
+        "maximum": 0.3,
+        "average": 0.3,
+        "last": 0.3,
+        "delta": null,
+        "unit": "s",
+        "observations": 172.0,
+        "p50": 0.09999999999999999,
+        "p90": 1.0,
+        "p99": 1.0
+      }
+    ],
+    "egress": []
+  },
+  "nodes": [
+    {
+      "node": "a",
+      "role": "master",
+      "events_file": "events-job.jsonl",
+      "metrics_file": "metrics-job.jsonl",
+      "metrics_status": "fully written",
+      "metrics_complete": true,
+      "samples": 107,
+      "gpus": 1
+    },
+    {
+      "node": "b",
+      "role": "worker",
+      "events_file": "—",
+      "metrics_file": "metrics-job.jsonl",
+      "metrics_status": "fully written",
+      "metrics_complete": true,
+      "samples": 107,
+      "gpus": 1
+    }
+  ],
+  "windows": [
+    [
+      {
+        "profile_label": "evaluated model",
+        "node": "a",
+        "endpoint": ":30001",
+        "gen_tokens": 6.0,
+        "prompt_tokens": 12.0,
+        "tok_s_avg": 0.05,
+        "tok_s_max": 0.1,
+        "running_avg": 0.5,
+        "running_max": 1.0,
+        "queue_max": null,
+        "token_usage": null,
+        "cache_hit": null,
+        "ttft": 0.3,
+        "e2e": null,
+        "retracted": null,
+        "aborted": null,
+        "kv_used_avg": null,
+        "kv_used_max": null
+      },
+      {
+        "profile_label": "evaluated model",
+        "node": "b",
+        "endpoint": ":30001",
+        "gen_tokens": 2.0,
+        "prompt_tokens": 4.0,
+        "tok_s_avg": 0.0,
+        "tok_s_max": 0.0,
+        "running_avg": 0.0,
+        "running_max": 0.0,
+        "queue_max": null,
+        "token_usage": null,
+        "cache_hit": null,
+        "ttft": 0.3,
+        "e2e": null,
+        "retracted": null,
+        "aborted": null,
+        "kv_used_avg": null,
+        "kv_used_max": null
+      }
+    ],
+    [
+      {
+        "profile_label": "evaluated model",
+        "node": "a",
+        "endpoint": ":30001",
+        "gen_tokens": 35.0,
+        "prompt_tokens": 70.0,
+        "tok_s_avg": 0.25,
+        "tok_s_max": 0.30000000000000004,
+        "running_avg": 2.5,
+        "running_max": 3.0,
+        "queue_max": null,
+        "token_usage": null,
+        "cache_hit": null,
+        "ttft": 0.3,
+        "e2e": null,
+        "retracted": null,
+        "aborted": null,
+        "kv_used_avg": null,
+        "kv_used_max": null
+      },
+      {
+        "profile_label": "evaluated model",
+        "node": "b",
+        "endpoint": ":30001",
+        "gen_tokens": 30.0,
+        "prompt_tokens": 60.0,
+        "tok_s_avg": 0.15000000000000002,
+        "tok_s_max": 0.2,
+        "running_avg": 1.5,
+        "running_max": 2.0,
+        "queue_max": null,
+        "token_usage": null,
+        "cache_hit": null,
+        "ttft": 0.3,
+        "e2e": null,
+        "retracted": null,
+        "aborted": null,
+        "kv_used_avg": null,
+        "kv_used_max": null
+      }
+    ],
+    [
+      {
+        "profile_label": "evaluated model",
+        "node": "a",
+        "endpoint": ":30001",
+        "gen_tokens": 0.0,
+        "prompt_tokens": 0.0,
+        "tok_s_avg": 0.2,
+        "tok_s_max": 0.2,
+        "running_avg": 2.0,
+        "running_max": 2.0,
+        "queue_max": null,
+        "token_usage": null,
+        "cache_hit": null,
+        "ttft": null,
+        "e2e": null,
+        "retracted": null,
+        "aborted": null,
+        "kv_used_avg": null,
+        "kv_used_max": null
+      }
+    ]
+  ]
+}

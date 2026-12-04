@@ -46,6 +46,33 @@ def test_invalid_samples_raise(samples, match):
         collator(samples)
 
 
+@pytest.mark.parametrize("length", [0, 1, 3])
+def test_short_pretraining_rows_are_padded_and_masked(length):
+    collator = TextPretrainCollator(seq_len=4, eos_token_id=EOS)
+    inputs, labels = collator(
+        [{"tokens": torch.arange(4)}, {"tokens": torch.arange(length)}]
+    )
+    torch.testing.assert_close(inputs["token_mask"][1], torch.arange(4) < length)
+    assert labels[1, max(length - 1, 0) :].eq(-100).all()
+
+
+@pytest.mark.parametrize("length", [4, 7])
+def test_full_pretraining_rows_preserve_eos_and_truncate_longer_inputs(length):
+    collator = TextPretrainCollator(seq_len=4, eos_token_id=EOS)
+    tokens = torch.tensor([7, EOS, 8, 9, 10, 11, 12][:length], dtype=torch.int32)
+    original = tokens.clone()
+
+    inputs, labels = collator([{"tokens": tokens}])
+
+    assert inputs["input"].tolist() == [[7, EOS, 8, 9]]
+    assert inputs["input"].dtype == torch.long
+    assert inputs["positions"].tolist() == [[0, 1, 0, 1]]
+    assert inputs["pre_shift_target_counts"].tolist() == [4]
+    assert labels.tolist() == [[EOS, 8, 9, -100]]
+    assert inputs.get("token_mask") is None
+    torch.testing.assert_close(tokens, original, rtol=0, atol=0)
+
+
 def test_positions_match_hf_dataset_on_all_window_types(monkeypatch):
     """
     Feed the windows produced by the real HF dataset back through the

@@ -15,6 +15,7 @@ from ...config_model import (
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS
 from ...subprocess_pool_runner import SubprocessPoolRunner
 
 
@@ -188,13 +189,9 @@ class MeraEvaluator(MetricsEvaluator):
         """Build env with contrib/lm_evaluation_harness removed from PYTHONPATH
         so that the mera_eval venv's own lm_eval is used instead."""
         env = os.environ.copy()
-        pythonpath = env.get("PYTHONPATH", "")
-        filtered = [
-            p
-            for p in pythonpath.split(":")
-            if p and "contrib/lm_evaluation_harness" not in p
-        ]
-        env["PYTHONPATH"] = ":".join(filtered)
+        env["PYTHONPATH"] = MeraEvaluator._pythonpath_without_contrib_lm_eval(
+            env.get("PYTHONPATH", "")
+        )
         env["HF_ALLOW_CODE_EVAL"] = "1"
         env["HF_DATASETS_TRUST_REMOTE_CODE"] = "1"
         env["OPENAI_API_KEY"] = "EMPTY"
@@ -210,6 +207,7 @@ class MeraEvaluator(MetricsEvaluator):
             autometrics_log_file=self.log_file,
             cwd=None,
             env=self._build_mera_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
 
         pool.run_all()

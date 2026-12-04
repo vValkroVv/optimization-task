@@ -13,6 +13,7 @@ from transformers import PretrainedConfig, AutoTokenizer, AutoModelForCausalLM, 
 from logger import logger
 from models.gigachat3_5.configuration_gigachat3_5 import Gigachat35Config
 from models.gigachat3_5_dense.configuration_gigachat3_5_dense import Gigachat35DenseConfig
+from mup_norm_export import MuPNormExport, mup_export_config
 from models.gigachat_slm.configuration_gigachat_slm import GigachatSLMConfig, normalize_sconv_sites
 
 AutoConfig.register("gigachat3_5", Gigachat35Config)
@@ -183,6 +184,7 @@ class RawMapper:
 
 class DeepseekV3Mapper:
     def __init__(self, cfg: Optional[Any] = None,  tr: Optional[Any] = None):
+        self._mup_norm_export = MuPNormExport(cfg)
         self.cfg = cfg
         self.tr = tr
         if cfg is not None and tr is None:
@@ -204,6 +206,7 @@ class DeepseekV3Mapper:
         return getattr(cfg, "linear_attention_type", None) is not None
 
     def ensure_config(self, ckpt_cfg: Dict[str, Any], args) -> None:
+        self._mup_norm_export = MuPNormExport(ckpt_cfg)
         if self.cfg is None:
             self.cfg = self.build_config(ckpt_cfg, args)
         if self.tr is None:
@@ -213,10 +216,10 @@ class DeepseekV3Mapper:
         if self._has_linear_attention(self.cfg):
             tensors = self.pack_conv_weights(tensors)
         out = self.tr.rename_and_split(tensors)
-        return _to_bf16(out)
+        return _to_bf16(self._mup_norm_export.apply(out))
 
     def flush(self) -> Dict[str, torch.Tensor]:
-        return self.tr.flush_pending()
+        return self._mup_norm_export.apply(self.tr.flush_pending())
 
     @staticmethod
     def _get_nextn_is_sparse(cfg_dict: Dict[str, Any]) -> Optional[bool]:
@@ -299,6 +302,7 @@ class DeepseekV3Mapper:
             raise TypeError("rope_scaling must be dict, str or None")
         return scaling
 
+    @mup_export_config
     def build_config(self, ckpt_cfg: Dict[str, Any], args) -> AutoConfig:
         ckpt_cfg = self._strip_export_fields(ckpt_cfg)
 
@@ -415,10 +419,10 @@ class DeepseekV3Mapper:
         hf_cfg.eos_token_id = 2
         hf_cfg.pad_token_id = 2
 
-        # Checkpoint `content` may carry moe_kernel / moe_impl for training; DeepseekV3Config does not
-        # declare them as first-class fields, so they may not be readable from hf_cfg after
-        # from_pretrained. Downstream _DeepseekPerLayerTransformer must see them for sonic layout.
-        for _k in ("moe_kernel", "moe_impl"):
+        # moe_kernel / moe_impl / the layout flags are not DeepseekV3Config fields; the per-layer
+        # transformer needs them to undo the sonic expert layout.
+        for _k in ("moe_kernel", "moe_impl", "use_native_sonic_layout", "use_new_expert_weight_layout",
+                   "expert_weight_layout"):
             if _k in cfg_dict and cfg_dict[_k] is not None:
                 try:
                     setattr(hf_cfg, _k, cfg_dict[_k])
@@ -426,9 +430,12 @@ class DeepseekV3Mapper:
                     hf_cfg.__dict__[_k] = cfg_dict[_k]
         logger.info(
             "DeepseekV3Mapper MoE layout flags from checkpoint: moe_kernel=%r moe_impl=%r "
-            "(use_sonic will be moe_kernel=='sonic' or moe_impl=='SonicGMMMoeBlock')",
+            "use_native_sonic_layout=%r use_new_expert_weight_layout=%r expert_weight_layout=%r",
             getattr(hf_cfg, "moe_kernel", None),
             getattr(hf_cfg, "moe_impl", None),
+            getattr(hf_cfg, "use_native_sonic_layout", None),
+            getattr(hf_cfg, "use_new_expert_weight_layout", None),
+            getattr(hf_cfg, "expert_weight_layout", None),
         )
 
         if not is_gigachat:

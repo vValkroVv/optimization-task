@@ -4,14 +4,82 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 from torch.optim import Adam
 
 from tests.unit_tests.config_helpers import load_experiment_config
+from torchtitan.components.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer import OptimizersContainer
+from torchtitan.config.schema.components.optimizer import ParamGroupConfig
+
+
+def _resume_schedulers(*parts: torch.nn.Module) -> LRSchedulersContainer:
+    config = OptimizersContainer.Config(
+        implementation="for-loop",
+        param_groups=[ParamGroupConfig(pattern="bias$", lr_multiplier=0.5)],
+    )
+    optimizers: OptimizersContainer[torch.optim.AdamW] = OptimizersContainer(
+        config, model_parts=list(parts)
+    )
+    return LRSchedulersContainer(optimizers, lr_lambda=lambda step: 0.8**step)
+
+
+def test_resume_validates_all_scheduler_parts_before_loading() -> None:
+    target = _resume_schedulers(
+        torch.nn.Linear(2, 2), torch.nn.Linear(2, 2, bias=False)
+    )
+    before = [copy.deepcopy(scheduler.state_dict()) for scheduler in target]
+    payload = dict(before[0], last_epoch=9)
+    with pytest.raises(ValueError, match="parameter groups"):
+        target.load_state_dict(payload)
+    assert [scheduler.state_dict() for scheduler in target] == before
+
+
+def test_dcp_resume_rejects_changed_scheduler_group_count(tmp_path: Path) -> None:
+    source = _resume_schedulers(torch.nn.Linear(2, 2, bias=False))
+    target = _resume_schedulers(torch.nn.Linear(2, 2))
+    before = copy.deepcopy(target.state_dict())
+    dcp.save({"lr_scheduler": source}, checkpoint_id=tmp_path)
+    with pytest.raises(ValueError, match="parameter groups"):
+        dcp.load({"lr_scheduler": target}, checkpoint_id=tmp_path)
+    assert target.state_dict() == before
+
+
+@pytest.mark.parametrize("field", ["base_lrs", "_last_lr", "lr_lambdas"])
+@pytest.mark.parametrize("invalid", [0.5, [0.5], [0.5] * 3])
+def test_resume_rejects_malformed_scheduler_group_metadata(
+    field: str, invalid: object
+) -> None:
+    target = _resume_schedulers(torch.nn.Linear(2, 2))
+    before = copy.deepcopy(target.state_dict())
+    with pytest.raises(ValueError, match=field):
+        target.load_state_dict({**before, field: invalid})
+    assert target.state_dict() == before
+
+
+@pytest.mark.parametrize("position_only", [False, True])
+def test_resume_advances_all_target_learning_rates(position_only: bool) -> None:
+    source = _resume_schedulers(torch.nn.Linear(2, 2, bias=not position_only))
+    for scheduler in source:
+        scheduler.optimizer.step()
+    source.step()
+    target = _resume_schedulers(torch.nn.Linear(2, 2))
+    bases = target.state_dict()["base_lrs"].copy()
+    load_target = target.position_only_load_state() if position_only else target
+    load_target.load_state_dict(source.state_dict())
+    for scheduler in target:
+        scheduler.optimizer.step()
+    target.step()
+    assert target.state_dict()["_last_lr"] == pytest.approx(
+        [lr * 0.8**2 for lr in bases]
+    )
 
 
 class TestLRScheduler(unittest.TestCase):

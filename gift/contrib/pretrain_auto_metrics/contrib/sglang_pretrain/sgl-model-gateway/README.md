@@ -1106,3 +1106,75 @@ The script automatically extracts author attribution, PR links, and identifies n
 ---
 
 SGLang Model Gateway continues to evolve alongside the core SGLang runtime. Contributions should keep CLI flags, documentation, and Python bindings in sync with the Rust implementation.
+
+### Least-token routing
+
+Use `--decode-policy least_tokens` for HTTP PD serving, or `--policy least_tokens`
+for regular HTTP workers. Use base worker URLs with this policy; router
+`--dp-aware` synthetic rank URLs are outside its engine-level load polling. The policy selects the lowest sum of
+`/v1/loads` `loads[].num_total_tokens` across each worker's DP ranks. It also accepts
+legacy `aggregate.total_tokens` responses and single-rank legacy reports without
+`dp_rank` when the discovered size is one. Worker capacities should be comparable.
+DP-rank assignment inside a worker is independent of this policy. Rank reports
+must contain exactly the ranks advertised by the worker's discovered `dp_size`;
+unknown or incomplete rank sets trigger request-count fallback. User labels
+cannot override the engine-reported size used for this validation.
+
+Each worker is polled independently, one second after its preceding poll completes.
+Slow or failed workers do not hold up other workers. Selections
+reserve estimated input tokens under the same lock as the minimum search. Native
+`input_ids` have an exact length. HTTP text uses UTF-8 bytes divided by four;
+PD includes message/tool strings and excludes image/audio payloads, while regular
+HTTP uses its existing routing-text extraction. This estimate
+is only used between load reports; no tokenizer or prefix tree is needed.
+Reservations created during a poll survive that update and expire at the next
+completed new snapshot. Repeated snapshots and failed polls retain reservations. A successful repeated
+snapshot restores availability without renewing its age. Worker replacements
+start with independent state; retiring an old instance cannot delete the new
+instance's reservations. The engine protocol
+has no per-request acknowledgement, so stale
+engine snapshots can temporarily undercount earlier dispatches or double-count
+new ones. Reservations also expire this way on request failure or cancellation.
+
+If any candidate lacks a valid report, has a polling error, or its last received
+report is over ten seconds old, the whole candidate pool uses in-flight request
+counts. Selection and acquisition of the request load guard are atomic for this
+policy. The guard covers upstream response-header waits and the streaming body,
+and releases on completion, error or cancellation. Ties rotate through workers. Polling
+failures are logged. Updated engines expose `snapshot_id` and `snapshot_seq` for every rank. A rank
+that makes no progress for ten seconds invalidates the worker sample; old
+sequences and retired scheduler generations are rejected. Older engines without
+these fields retain receipt-time freshness. The
+existing monitor supports HTTP workers; gRPC workers use request-count fallback.
+
+For two-stage decode balancing, keep router `--dp-aware` disabled and set
+`--load-balance-method total_tokens` on the decode SGLang instance. The router
+selects an instance; its DP controller selects the rank by occupied KV plus
+pending input tokens. In-flight reservations are reconciled with scheduler
+admission counters, scoped to the scheduler process generation. A restarted
+scheduler discards the previous generation's reservations; requests already
+admitted by the replacement are represented by its reported load.
+
+Internal DP snapshots are read at most every 20 ms on incoming requests and,
+for multi-node load-aware routing, while idle, without
+HTTP calls or waiting for SHM locks. Multi-node ZMQ reads are bounded and use the
+decoded updates directly; a contested SHM mirror is retried without replaying the
+update into the DP budget. Missing or unchanged reports older than 10 seconds
+since their last new receipt fall back to round-robin among active ranks. If all
+ranks are marked inactive, the existing all-ranks recovery fallback is preserved.
+Fresh ties rotate. The scheduler reports pending PD queues even without a GPU
+batch, throttles idle/failed publication attempts, and promptly retries a failed
+final idle report. Normal decode publication remains every
+`--load-snapshot-publish-interval` iterations (default 15), or at the next
+completed batch after five seconds without a report.
+
+These are load estimates, not predictions of remaining decode time. TTL measures
+receipt of a new report; it cannot identify an unseen old report by age across
+unsynchronized hosts. JSON `/v1/loads` also advertises the configured `dp_size`;
+older engines use rate-limited `/server_info` discovery only while the size is
+unknown. A discovery timeout disables further fanout attempts for that worker
+instance, since the engine may still be waiting for a rank. Re-register a legacy
+worker after changing its DP size or recovering from a discovery timeout.
+Updated engines recover from the advertised size without fanout.
+Existing load metrics and Prometheus output are unchanged;
+admission and pending work counters remain internal.

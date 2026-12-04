@@ -320,7 +320,8 @@ def _normalize_single_shard_moe_expert_optimizer_states(
     for key, param_state in optimizer_state.items():
         if any(suffix in key for suffix in weight1_suffixes):
             for state_name, state_value in param_state.items():
-                if not isinstance(state_value, torch.Tensor):
+                # `step` is a 0-dim tensor in Adam-family states -- not a moment
+                if not isinstance(state_value, torch.Tensor) or state_value.ndim == 0:
                     continue
                 if (
                     use_new_expert_weight_layout
@@ -340,7 +341,8 @@ def _normalize_single_shard_moe_expert_optimizer_states(
                 ).reshape(hidden_size, -1)
         elif any(suffix in key for suffix in weight2_suffixes):
             for state_name, state_value in param_state.items():
-                if not isinstance(state_value, torch.Tensor):
+                # `step` is a 0-dim tensor in Adam-family states -- not a moment
+                if not isinstance(state_value, torch.Tensor) or state_value.ndim == 0:
                     continue
                 if not (
                     use_new_expert_weight_layout
@@ -532,98 +534,138 @@ def remove_gigafsdp_optimizer(
 
 
 # ============================================================================
-# Weight conversion: sonic MoE kernel <-> g_gemm MoE kernel
-#
-# g_gemm (GroupedLlamaMLP) — 2D packed weights:
-#   weight1: (H, 2*I*E) — view(E, H, 2*I), last dim chunked [gate(I) | up(I)]
-#   weight2: (I*E, H)   — view(E, I, H)
-#
-# sonic (GroupedSonicMLP) — 2D weights matching GroupedLlamaMLP shapes:
-#   weight1: (H, 2*I*E) — forward: .view(E, 2*I, H), interleaved [g0, u0, g1, u1, ...]
-#   weight2: (I*E, H)   — forward: .view(E, H, I)
+# MoE expert weights: g_gemm kernel layout <-> sonic kernel layout
+# (permutations live in giga_fsdp.moe_expert_layout, shared with the online
+#  conversion in the gigafsdp checkpoint loaders; Adam moments follow the weights)
 # ============================================================================
+
+_MOE_KERNEL_DIRECTIONS = {
+    # direction: (src_layout, dst_layout, dst_family, dst moe_impl when the family changes)
+    "ggemm_to_sonic": ("ggemm", "sonic", "sonic", "SonicGMMMoeBlock"),
+    "sonic_to_ggemm": ("sonic", "ggemm", "ggemm", "DeepseekGMMMoeBlock"),
+    "ggemm_to_ggemm3d": ("ggemm", "ggemm3d", "ggemm", None),
+}
+
+
+def _moe_layout():
+    from giga_fsdp import moe_expert_layout
+    return moe_expert_layout
 
 
 def _convert_w1_ggemm_to_sonic(w1: torch.Tensor, E: int, H: int, I: int) -> torch.Tensor:
-    """w1: g_gemm (H, 2*I*E) -> sonic (H, 2*I*E).
-
-    g_gemm view(E, H, 2*I): chunked [gate; up]
-    sonic  view(E, 2*I, H): interleaved [g0, u0, g1, u1, ...]
-    Interleave gate/up + per-expert transpose, then flatten back to 2D.
-    """
-    w = w1.view(E, H, 2 * I)
-    gate = w[:, :, :I]
-    up = w[:, :, I:]
-    w_interleaved = torch.stack([gate, up], dim=-1).reshape(E, H, 2 * I)
-    return w_interleaved.permute(0, 2, 1).contiguous().view(H, 2 * I * E)
+    return _moe_layout().convert_expert_weight1(w1, "ggemm", "sonic", hidden_size=H, intermediate_size=I)
 
 
 def _convert_w2_ggemm_to_sonic(w2: torch.Tensor, E: int, H: int, I: int) -> torch.Tensor:
-    """w2: g_gemm (I*E, H) -> sonic (I*E, H).
-
-    g_gemm view(E, I, H) -> per-expert transpose -> sonic view(E, H, I) -> flatten to 2D.
-    """
-    return w2.view(E, I, H).permute(0, 2, 1).contiguous().view(I * E, H)
+    return _moe_layout().convert_expert_weight2(w2, "ggemm", "sonic", hidden_size=H, intermediate_size=I)
 
 
 def _convert_w1_sonic_to_ggemm(w1: torch.Tensor, E: int, H: int, I: int) -> torch.Tensor:
-    """w1: sonic (H, 2*I*E) -> g_gemm (H, 2*I*E).
-
-    sonic  view(E, 2*I, H): interleaved [g0, u0, ...]
-    g_gemm view(E, H, 2*I): chunked [gate; up]
-    Per-expert transpose + de-interleave, then flatten back to 2D.
-    """
-    w = w1.view(E, 2 * I, H).permute(0, 2, 1).contiguous()  # (E, H, 2*I) interleaved
-    gate = w[:, :, 0::2]
-    up = w[:, :, 1::2]
-    w_chunked = torch.cat([gate, up], dim=-1)  # (E, H, 2*I) chunked
-    return w_chunked.contiguous().view(H, 2 * I * E)
+    return _moe_layout().convert_expert_weight1(w1, "sonic", "ggemm", hidden_size=H, intermediate_size=I)
 
 
 def _convert_w2_sonic_to_ggemm(w2: torch.Tensor, E: int, H: int, I: int) -> torch.Tensor:
-    """w2: sonic (I*E, H) -> g_gemm (I*E, H).
-
-    sonic view(E, H, I) -> per-expert transpose -> g_gemm view(E, I, H) -> flatten to 2D.
-    """
-    return w2.view(E, H, I).permute(0, 2, 1).contiguous().view(I * E, H)
+    return _moe_layout().convert_expert_weight2(w2, "sonic", "ggemm", hidden_size=H, intermediate_size=I)
 
 
-def _apply_moe_weight_conversion(fsdp_state_dict: Dict, direction: str) -> Dict:
-    """Apply sonic<->g_gemm weight conversion to all MoE expert weights in the checkpoint.
+def _moe_conversion_dims(config: Dict[str, Any]) -> Tuple[int, int]:
+    return _moe_layout().expert_dims_from_config(config)
 
-    Both formats now use 2D shapes: weight1 (H, 2*I*E), weight2 (I*E, H).
-    The conversion reorders elements for different 3D view conventions used in forward.
 
-    Args:
-        fsdp_state_dict: FSDP checkpoint state dict.
-        direction: 'ggemm_to_sonic' or 'sonic_to_ggemm'.
-    """
+def _moe_source_layout(direction: str, config: Dict[str, Any], sample_weight: Optional[torch.Tensor]) -> str:
+    src_layout = _MOE_KERNEL_DIRECTIONS[direction][0]
+    declared = config.get("expert_weight_layout") or None
+    if declared is not None and _moe_layout().layout_family(declared) == _moe_layout().layout_family(src_layout):
+        src_layout = declared
+    elif src_layout == "ggemm" and (
+        config.get("use_new_expert_weight_layout", False)
+        or (sample_weight is not None and sample_weight.ndim == 3)
+    ):
+        src_layout = "ggemm3d"
+    if src_layout == _MOE_KERNEL_DIRECTIONS[direction][1]:
+        raise ValueError(f"Refusing {direction}: the expert weights are already in the {src_layout} layout")
+    return src_layout
+
+
+def _moe_target_layout(direction: str, args) -> str:
+    dst_layout = _MOE_KERNEL_DIRECTIONS[direction][1]
+    if dst_layout == "ggemm" and args is not None and getattr(args, "use_new_expert_weight_layout", False):
+        return "ggemm3d"
+    return dst_layout
+
+
+def _moe_check_direction_matches_config(direction: str, config: Dict[str, Any]) -> None:
+    ml = _moe_layout()
+    # The requested direction names the source layout, so it also settles an otherwise ambiguous
+    # legacy sonic config: this check only guards against running it on the wrong checkpoint.
+    ckpt_family = ml.config_expert_family(config, assume_legacy_sonic_2d=True)
+    src_family = ml.layout_family(_MOE_KERNEL_DIRECTIONS[direction][0])
+    if ckpt_family is not None and ckpt_family != src_family:
+        raise ValueError(
+            f"Refusing {direction}: checkpoint config says moe_impl={config.get('moe_impl')!r} "
+            f"({ckpt_family} layout), i.e. the weights are already in the target layout. "
+            "Set skip_moe_impl_check: true in the conversion yaml to override."
+        )
+
+
+def _moe_update_config_after_conversion(direction: str, config: Dict[str, Any], dst_layout: str) -> None:
+    _, _, dst_family, dst_impl = _MOE_KERNEL_DIRECTIONS[direction]
+    if dst_impl is not None and _moe_layout().config_expert_family(config, assume_legacy_sonic_2d=True) != dst_family:
+        config["moe_impl"] = dst_impl
+    config["use_new_expert_weight_layout"] = dst_layout == "ggemm3d"
+    if dst_layout == "sonic":
+        config["use_native_sonic_layout"] = True
+    else:
+        config.pop("use_native_sonic_layout", None)
+    config["expert_weight_layout"] = dst_layout
+
+
+def _apply_moe_weight_conversion(
+    fsdp_state_dict: Dict,
+    direction: str,
+    args: Optional[argparse.Namespace] = None,
+) -> Dict:
+    """Monolith FSDP checkpoint: permute expert weights (+ EMA, LoRA base_layer) and,
+    unless ``args.skip_optimizer``, their Adam moments."""
+    if direction not in _MOE_KERNEL_DIRECTIONS:
+        raise ValueError(f"unknown direction {direction!r}, expected one of {list(_MOE_KERNEL_DIRECTIONS)}")
+    ml = _moe_layout()
     model_sd = fsdp_state_dict["state"]["model"]
-    config = fsdp_state_dict["state"]["integrations"]["huggingface"]["model"]["config"]["content"]
-    E = config["num_routed_experts"]
-    H = config["hidden_size"]
+    if "model.meta" in model_sd or any(k.endswith(".flatten") for k in model_sd):
+        raise ValueError(
+            f"{direction} expects a monolith FSDP checkpoint, got gigafsdp shards; use "
+            "the map_gigafsdp_* variant of this mapper or map_gigafsdp_to_fsdp first"
+        )
 
-    for key in list(model_sd.keys()):
-        if "block_sparse_moe.experts.weight1" in key:
-            w1 = model_sd[key]
-            # Both formats: (H, 2*I*E)
-            I = w1.shape[1] // (2 * E)
-            if direction == "ggemm_to_sonic":
-                model_sd[key] = _convert_w1_ggemm_to_sonic(w1, E, H, I)
-            else:
-                model_sd[key] = _convert_w1_sonic_to_ggemm(w1, E, H, I)
-            logger.info(f"Converted {key}: {w1.shape} -> {model_sd[key].shape}")
+    config = get_language_model_config_from_fsdp_state_dict(fsdp_state_dict)
+    hidden_size, intermediate_size = _moe_conversion_dims(config)
+    dst_layout = _moe_target_layout(direction, args)
+    if not (args is not None and getattr(args, "skip_moe_impl_check", False)):
+        _moe_check_direction_matches_config(direction, config)
 
-        elif "block_sparse_moe.experts.weight2" in key:
-            w2 = model_sd[key]
-            # Both formats: (I*E, H)
-            I = w2.shape[0] // E
-            if direction == "ggemm_to_sonic":
-                model_sd[key] = _convert_w2_ggemm_to_sonic(w2, E, H, I)
-            else:
-                model_sd[key] = _convert_w2_sonic_to_ggemm(w2, E, H, I)
-            logger.info(f"Converted {key}: {w2.shape} -> {model_sd[key].shape}")
+    sample = next((model_sd[k] for k in model_sd if ml.expert_weight_index(k) is not None), None)
+    if sample is None:
+        warnings.warn("No MoE expert weights (`experts.weight1/weight2`) found in checkpoint. Nothing to change.")
+        return fsdp_state_dict
+    src_layout = _moe_source_layout(direction, config, sample)
 
+    skip_optimizer = True if args is None else bool(getattr(args, "skip_optimizer", True))
+    optimizers = fsdp_state_dict["state"].get("optimizers")
+    if optimizers and skip_optimizer:
+        logger.warning(f"{direction}: skip_optimizer=True, dropping the optimizer state from the converted checkpoint")
+        del fsdp_state_dict["state"]["optimizers"]
+        optimizers = None
+
+    weight_keys, opt_keys = ml.convert_monolith_state_for_expert_kernel(
+        model_sd, optimizers, src_layout, dst_layout,
+        hidden_size=hidden_size, intermediate_size=intermediate_size,
+    )
+    for key in weight_keys:
+        logger.info(f"Converted {key} ({src_layout} -> {dst_layout}): {tuple(model_sd[key].shape)}")
+    if opt_keys:
+        logger.info(f"Converted {len(opt_keys)} Adam moments of {len(weight_keys)} expert weights")
+
+    _moe_update_config_after_conversion(direction, config, dst_layout)
     return fsdp_state_dict
 
 
@@ -633,8 +675,8 @@ def map_ggemm_to_sonic(
     fsdp_state_dict: Dict,
     args: Optional[argparse.Namespace] = None,
 ) -> Dict:
-    """Convert MoE expert weights from g_gemm kernel format to sonic kernel format."""
-    return _apply_moe_weight_conversion(fsdp_state_dict, direction="ggemm_to_sonic")
+    """Monolith FSDP checkpoint: g_gemm -> sonic expert layout (+ Adam moments unless skip_optimizer)."""
+    return _apply_moe_weight_conversion(fsdp_state_dict, direction="ggemm_to_sonic", args=args)
 
 
 @sequence_apply
@@ -643,66 +685,90 @@ def map_sonic_to_ggemm(
     fsdp_state_dict: Dict,
     args: Optional[argparse.Namespace] = None,
 ) -> Dict:
-    """Convert MoE expert weights from sonic kernel format to g_gemm kernel format."""
-    return _apply_moe_weight_conversion(fsdp_state_dict, direction="sonic_to_ggemm")
+    """Monolith FSDP checkpoint: sonic -> g_gemm expert layout (+ Adam moments unless skip_optimizer)."""
+    return _apply_moe_weight_conversion(fsdp_state_dict, direction="sonic_to_ggemm", args=args)
+
+
+@sequence_apply
+@time_memory_stat
+def map_ggemm_to_ggemm3d(
+    fsdp_state_dict: Dict,
+    args: Optional[argparse.Namespace] = None,
+) -> Dict:
+    """Monolith FSDP checkpoint: 2D grouped-GEMM expert layout -> 3D (use_new_expert_weight_layout), the layout
+    SonicGMMMoeBlock and the fp8 grouped GEMM use (+ Adam moments unless skip_optimizer)."""
+    return _apply_moe_weight_conversion(fsdp_state_dict, direction="ggemm_to_ggemm3d", args=args)
 
 
 # ============================================================================
 # Safetensor-to-safetensor MoE weight conversion
 # ============================================================================
 
-def _apply_moe_safetensor_conversion(input_path: str, output_path: str, direction: str, config_path: Optional[str] = None):
-    """Convert MoE expert weights between sonic and g_gemm formats in safetensor files.
+def _moe_load_safetensor_config(input_path: Path, config_path: Optional[str]) -> Dict[str, Any]:
+    cfg_file = Path(config_path) if config_path else input_path / "config.json"
+    if cfg_file.exists():
+        with open(cfg_file) as f:
+            cfg = json.load(f)
+        if cfg.get("hidden_size") and (cfg.get("intermediate_size") or cfg.get("moe_intermediate_size")):
+            return cfg
+    if (input_path / "composer_state.pt").exists():
+        composer = torch.load(input_path / "composer_state.pt", weights_only=False)
+        return get_language_model_config_from_fsdp_state_dict(composer)
+    raise ValueError(
+        "Could not determine num_routed_experts and hidden_size from config. "
+        f"Provide config_path or ensure config.json / composer_state.pt exists in {input_path}"
+    )
 
-    Reads safetensors from input_path, applies conversion on MoE expert weight keys,
-    writes converted safetensors to output_path. Non-weight files (config, tokenizer, etc.)
-    are copied as-is.
 
-    Args:
-        input_path: Path to input safetensor checkpoint directory.
-        output_path: Path to output directory.
-        direction: 'ggemm_to_sonic' or 'sonic_to_ggemm'.
-        config_path: Optional path to config.json. If None, looks for config.json in input_path
-                     or composer_state.pt.
-    """
+def _moe_rewrite_safetensor_configs(output_path: Path, direction: str, dst_layout: str) -> None:
+    cfg_file = output_path / "config.json"
+    if cfg_file.exists():
+        with open(cfg_file) as f:
+            cfg = json.load(f)
+        if "moe_impl" in cfg or "num_routed_experts" in cfg or "n_routed_experts" in cfg:
+            _moe_update_config_after_conversion(direction, cfg, dst_layout)
+            with open(cfg_file, "w") as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+            logger.info(f"Updated {cfg_file}: moe_impl={cfg.get('moe_impl')}")
+    composer_file = output_path / "composer_state.pt"
+    if composer_file.exists():
+        composer = torch.load(composer_file, weights_only=False)
+        try:
+            cfg = get_language_model_config_from_fsdp_state_dict(composer)
+        except (KeyError, TypeError):
+            cfg = None
+        if cfg is not None:
+            _moe_update_config_after_conversion(direction, cfg, dst_layout)
+            torch.save(composer, composer_file)
+            logger.info(f"Updated {composer_file}: moe_impl={cfg.get('moe_impl')}")
+
+
+def _apply_moe_safetensor_conversion(input_path: str, output_path: str, direction: str,
+                                     config_path: Optional[str] = None, args=None):
+    """Safetensors checkpoint dir: permute expert weights file by file, copy the other
+    files and rewrite moe_impl in config.json / composer_state.pt."""
     from safetensors.torch import load_file as load_safetensors
     try:
         from utils.safetensors_local import _save_chunk_as_safetensors
     except ImportError:
         from safetensors_local import _save_chunk_as_safetensors
 
+    if direction not in _MOE_KERNEL_DIRECTIONS:
+        raise ValueError(f"unknown direction {direction!r}, expected one of {list(_MOE_KERNEL_DIRECTIONS)}")
+    ml = _moe_layout()
     input_path = Path(input_path)
     output_path = Path(output_path)
     os.makedirs(output_path, exist_ok=True)
 
-    # --- Resolve config to get E, H ---
-    E, H = None, None
-    # Try config.json in input dir
-    cfg_file = Path(config_path) if config_path else input_path / "config.json"
-    if cfg_file.exists():
-        with open(cfg_file) as f:
-            cfg = json.load(f)
-        E = cfg.get("num_routed_experts") or cfg.get("n_routed_experts")
-        H = cfg.get("hidden_size")
-    # Try composer_state.pt
-    if (E is None or H is None) and (input_path / "composer_state.pt").exists():
-        composer = torch.load(input_path / "composer_state.pt", weights_only=False)
-        cfg = composer["state"]["integrations"]["huggingface"]["model"]["config"]["content"]
-        E = cfg.get("num_routed_experts") or cfg.get("n_routed_experts")
-        H = cfg.get("hidden_size")
+    cfg = _moe_load_safetensor_config(input_path, config_path)
+    hidden_size, intermediate_size = _moe_conversion_dims(cfg)
+    dst_layout = _moe_target_layout(direction, args)
 
-    if E is None or H is None:
-        raise ValueError(
-            f"Could not determine num_routed_experts and hidden_size from config. "
-            f"Provide config_path or ensure config.json / composer_state.pt exists in {input_path}"
-        )
-
-    # --- Find and process safetensor files ---
-    # Collect safetensor files (support: flat dir, index, rank dirs)
     safetensor_files = sorted(input_path.rglob("*.safetensors"))
     if not safetensor_files:
         raise ValueError(f"No .safetensors files found in {input_path}")
 
+    n_converted = 0
     for sf in safetensor_files:
         rel = sf.relative_to(input_path)
         out_sf = output_path / rel
@@ -711,29 +777,24 @@ def _apply_moe_safetensor_conversion(input_path: str, output_path: str, directio
         tensors = load_safetensors(str(sf))
         converted = {}
         for key, tensor in tensors.items():
-            if "block_sparse_moe.experts.weight1" in key:
-                # Both formats: (H, 2*I*E) — derive I
-                I = tensor.shape[1] // (2 * E)
-                if direction == "ggemm_to_sonic":
-                    tensor = _convert_w1_ggemm_to_sonic(tensor, E, H, I)
-                else:
-                    tensor = _convert_w1_sonic_to_ggemm(tensor, E, H, I)
-                logger.info(f"Converted {key}: {tensors[key].shape} -> {tensor.shape}")
-            elif "block_sparse_moe.experts.weight2" in key:
-                # Both formats: (I*E, H) — derive I
-                I = tensor.shape[0] // E
-                if direction == "ggemm_to_sonic":
-                    tensor = _convert_w2_ggemm_to_sonic(tensor, E, H, I)
-                else:
-                    tensor = _convert_w2_sonic_to_ggemm(tensor, E, H, I)
-                logger.info(f"Converted {key}: {tensors[key].shape} -> {tensor.shape}")
+            idx = ml.expert_weight_index(key)
+            if idx is not None:
+                src_layout = _moe_source_layout(direction, cfg, tensor)
+                new_tensor = ml.convert_expert_weight(
+                    tensor, idx, src_layout, dst_layout,
+                    hidden_size=hidden_size, intermediate_size=intermediate_size)
+                logger.info(f"Converted {key} ({src_layout} -> {dst_layout}): {tuple(tensor.shape)} -> {tuple(new_tensor.shape)}")
+                tensor = new_tensor
+                n_converted += 1
             converted[key] = tensor
 
         _save_chunk_as_safetensors(converted, str(out_sf))
         logger.info(f"Saved {rel}")
         del tensors, converted
 
-    # --- Copy non-safetensor files (config, index, tokenizer, etc.) ---
+    if n_converted == 0:
+        warnings.warn(f"No MoE expert weights found in {input_path}; safetensors copied unchanged.")
+
     for f in input_path.rglob("*"):
         if f.is_file() and not f.suffix == ".safetensors":
             rel = f.relative_to(input_path)
@@ -742,6 +803,7 @@ def _apply_moe_safetensor_conversion(input_path: str, output_path: str, directio
             if not dst.exists():
                 shutil.copy2(str(f), str(dst))
 
+    _moe_rewrite_safetensor_configs(output_path, direction, dst_layout)
     logger.info(f"MoE weight conversion ({direction}) complete: {input_path} -> {output_path}")
 
 
@@ -752,7 +814,7 @@ def map_safetensor_ggemm_to_sonic(checkpoint_path, args=None):
         checkpoint_path = args.input_checkpoint_path
     output_path = args.output_checkpoint_path if args else str(Path(checkpoint_path).parent / "sonic_output")
     config_path = getattr(args, "config_path", None) if args else None
-    _apply_moe_safetensor_conversion(checkpoint_path, output_path, "ggemm_to_sonic", config_path)
+    _apply_moe_safetensor_conversion(checkpoint_path, output_path, "ggemm_to_sonic", config_path, args)
 
 
 @time_memory_stat
@@ -762,7 +824,213 @@ def map_safetensor_sonic_to_ggemm(checkpoint_path, args=None):
         checkpoint_path = args.input_checkpoint_path
     output_path = args.output_checkpoint_path if args else str(Path(checkpoint_path).parent / "ggemm_output")
     config_path = getattr(args, "config_path", None) if args else None
-    _apply_moe_safetensor_conversion(checkpoint_path, output_path, "sonic_to_ggemm", config_path)
+    _apply_moe_safetensor_conversion(checkpoint_path, output_path, "sonic_to_ggemm", config_path, args)
+
+
+
+# ============================================================================
+# Sharded gigafsdp -> gigafsdp (same topology) MoE kernel conversion
+# ============================================================================
+
+_GIGAFSDP_PARAM_GROUPS = ("main", "freezed", "layernorm", "layernormfreezed")
+_RANK_DIR_RE = re.compile(r"tp_rank(\d+).*?ep_rank(\d+)", re.IGNORECASE)
+
+
+def _gigafsdp_rank_dirs(checkpoint_path: Path) -> List[Path]:
+    if list(checkpoint_path.glob("__*_0.distcp")):
+        return [checkpoint_path]
+    dirs = sorted(
+        (p for p in checkpoint_path.iterdir() if p.is_dir() and _RANK_DIR_RE.search(p.name)),
+        key=lambda p: tuple(int(x) for x in _RANK_DIR_RE.search(p.name).groups()),
+    )
+    if not dirs:
+        raise ValueError(f"No gigafsdp shards (`__N_0.distcp` or `*tp_rank*ep_rank*` dirs) found in {checkpoint_path}")
+    return dirs
+
+
+def _load_gigafsdp_rank_dir(rank_dir: Path) -> Tuple[List[Path], List[Dict]]:
+    """Shards in fsdp-rank order; with EP the file indices of one rank dir are not contiguous."""
+    files = sorted(rank_dir.glob("__*_0.distcp"), key=lambda p: int(p.name.split("_")[2]))
+    return files, [torch.load(f, map_location="cpu", mmap=True, weights_only=False, pickle_module=dill) for f in files]
+
+
+def _refresh_gigafsdp_hashes(state_dict: Dict) -> None:
+    metadata = state_dict["state"].get("metadata")
+    if not isinstance(metadata, dict) or "parameter_hashes" not in metadata:
+        return
+    try:
+        from composer.utils.checkpoint import add_hash_to_state_dict
+    except ImportError:
+        metadata.pop("parameter_hashes", None)
+        metadata.pop("optimizers_hashes", None)
+        return
+    add_hash_to_state_dict(state_dict)
+
+
+def _convert_gigafsdp_shards_expert_kernel(state_dicts: List[Dict], direction: str, args) -> None:
+    """One fsdp group of gigafsdp shards: permute expert weights (+ EMA, Adam moments)
+    inside the flat per-layer tensors in place; shard boundaries are unchanged."""
+    ml = _moe_layout()
+    from giga_fsdp import EMA_SUFFIX
+
+    config = get_language_model_config_from_fsdp_state_dict(state_dicts[0])
+    if not (args is not None and getattr(args, "skip_moe_impl_check", False)):
+        _moe_check_direction_matches_config(direction, config)
+    hidden_size, intermediate_size = _moe_conversion_dims(config)
+    src_layout = _moe_source_layout(direction, config, None)
+    dst_layout = _moe_target_layout(direction, args)
+
+    skip_optimizer = True if args is None else bool(getattr(args, "skip_optimizer", True))
+    has_optimizer = "optimizers" in state_dicts[0]["state"]
+    if has_optimizer and skip_optimizer:
+        logger.warning(f"{direction}: skip_optimizer=True, dropping the optimizer state from the converted shards")
+        for sd in state_dicts:
+            del sd["state"]["optimizers"]
+        has_optimizer = False
+
+    meta = state_dicts[0]["state"]["model"]["model.meta"]
+    param_to_layer = meta["param_name_to_layer_name"]
+    opt_name = list(state_dicts[0]["state"]["optimizers"])[0] if has_optimizer else None
+    layer_to_opt_idx = {v: k for k, v in meta.get("optimizer_state_idx_to_layer_name", {}).items()}
+
+    converted_shapes = {}
+    for group in _GIGAFSDP_PARAM_GROUPS:
+        for fqns, shapes in zip(meta.get(f"{group}_shards_fqns", []),
+                                meta.get(f"{group}_parameter_orig_shapes", [])):
+            for fqn, shape in zip(fqns, shapes):
+                index = ml.expert_weight_index(fqn)
+                if index is not None:
+                    converted_shapes[fqn] = list(ml.convert_expert_weight(
+                        torch.empty(shape, device="meta"), index, src_layout, dst_layout,
+                        hidden_size=hidden_size, intermediate_size=intermediate_size).shape)
+    if has_optimizer:
+        for sd in state_dicts:
+            _convert_muon_checkpoint_layout(
+                sd["state"]["optimizers"][opt_name], converted_shapes, src_layout, dst_layout)
+
+    def convert_key(getter, setter, fqns, numels, shapes):
+        shards = [getter(sd) for sd in state_dicts]
+        new_shards, new_shapes = ml.convert_expert_layer_flat_shards(
+            shards, fqns, numels, shapes, src_layout, dst_layout,
+            hidden_size=hidden_size, intermediate_size=intermediate_size)
+        for sd, t in zip(state_dicts, new_shards):
+            setter(sd, t.clone())
+        return new_shapes
+
+    n_layers = 0
+    for group in _GIGAFSDP_PARAM_GROUPS:
+        for i, fqns in enumerate(meta.get(f"{group}_shards_fqns", [])):
+            if not any(ml.expert_weight_index(f) is not None for f in fqns):
+                continue
+            numels = meta[f"{group}_shards_numels"][i]
+            shapes = meta[f"{group}_parameter_orig_shapes"][i]
+            layer = param_to_layer[fqns[0]]
+            key = f"model.{layer}"
+            new_shapes = shapes
+            for suffix in ("", EMA_SUFFIX):
+                if key + suffix in state_dicts[0]["state"]["model"]:
+                    new_shapes = convert_key(
+                        lambda sd, k=key + suffix: sd["state"]["model"][k],
+                        lambda sd, t, k=key + suffix: sd["state"]["model"].__setitem__(k, t),
+                        fqns, numels, shapes)
+            converted_shapes.update({f: list(s) for f, s in zip(fqns, new_shapes) if ml.expert_weight_index(f) is not None})
+            if has_optimizer and layer in layer_to_opt_idx:
+                opt_idx = layer_to_opt_idx[layer]
+                param_state = state_dicts[0]["state"]["optimizers"][opt_name]["state"][opt_idx]
+                for name, value in param_state.items():
+                    if not torch.is_tensor(value) or value.ndim == 0 or name in ml.PASSTHROUGH_OPTIMIZER_KEYS:
+                        continue
+                    if name not in ml.ELEMENTWISE_MOMENT_KEYS:
+                        raise NotImplementedError(
+                            f"optimizer state {name!r} of {layer} is not one of {ml.ELEMENTWISE_MOMENT_KEYS}; only "
+                            "Adam-family and Muon optimizers can be converted between MoE expert layouts")
+                    convert_key(
+                        lambda sd, n=name: sd["state"]["optimizers"][opt_name]["state"][opt_idx][n],
+                        lambda sd, t, n=name: sd["state"]["optimizers"][opt_name]["state"][opt_idx].__setitem__(n, t),
+                        fqns, numels, shapes)
+            for sd in state_dicts:
+                sd["state"]["model"]["model.meta"][f"{group}_parameter_orig_shapes"][i] = [list(s) for s in new_shapes]
+            n_layers += 1
+            logger.info(f"Converted {layer} ({src_layout} -> {dst_layout})")
+
+    if n_layers == 0:
+        warnings.warn("No MoE expert weights found in gigafsdp shards. Nothing to change.")
+    for sd in state_dicts:
+        if has_optimizer:
+            _update_muon_meta_shapes(sd["state"]["optimizers"][opt_name].get("muon_meta"), converted_shapes)
+        _moe_update_config_after_conversion(direction, get_language_model_config_from_fsdp_state_dict(sd), dst_layout)
+        _refresh_gigafsdp_hashes(sd)
+
+
+def _convert_muon_checkpoint_layout(optimizer, converted_shapes, src_layout, dst_layout):
+    return _moe_layout().convert_muon_checkpoint_layout(optimizer, converted_shapes, src_layout, dst_layout)
+
+
+def _converted_muon_shape(fqn, converted_shapes):
+    return next((shape for name, shape in converted_shapes.items()
+                 if fqn == name or fqn.endswith("." + name) or name.endswith("." + fqn)), None)
+
+
+def _update_muon_meta_shapes(muon_meta: Optional[Dict[str, Any]], converted_shapes: Dict[str, List[int]]) -> None:
+    """Muon saves its view of the parameter shapes (``muon_meta``); keep it in step with the new layout."""
+    if not muon_meta or "params_fqns" not in muon_meta or "params_shapes" not in muon_meta:
+        return
+    for fqns, shapes in zip(muon_meta["params_fqns"], muon_meta["params_shapes"]):
+        for j, fqn in enumerate(fqns):
+            hit = _converted_muon_shape(fqn, converted_shapes)
+            if hit is not None:
+                shapes[j] = type(shapes[j])(hit) if isinstance(shapes[j], (list, tuple)) else hit
+
+
+def _apply_gigafsdp_moe_conversion(checkpoint_path, direction: str, args) -> None:
+    input_path = Path(checkpoint_path)
+    output_path = Path(args.output_checkpoint_path)
+    if output_path.resolve() == input_path.resolve():
+        raise ValueError("output_checkpoint_path must differ from input_checkpoint_path")
+    for rank_dir in _gigafsdp_rank_dirs(input_path):
+        files, state_dicts = _load_gigafsdp_rank_dir(rank_dir)
+        logger.info(f"{direction}: {rank_dir.name} ({len(state_dicts)} shards)")
+        _convert_gigafsdp_shards_expert_kernel(state_dicts, direction, args)
+        out_dir = output_path if rank_dir == input_path else output_path / rank_dir.name
+        os.makedirs(out_dir, exist_ok=True)
+        for f, sd in zip(files, state_dicts):
+            torch.save(sd, out_dir / f.name, pickle_module=dill)
+        del state_dicts
+        gc.collect()
+    artifacts = input_path / "artifacts"
+    if artifacts.is_dir() and not (output_path / "artifacts").exists():
+        for name in ("tokenizer", "llm_foundry_config.yaml", "convertation_config.yaml", "pam_config.yaml"):
+            src = artifacts / name
+            if src.is_dir():
+                shutil.copytree(src, output_path / "artifacts" / name)
+            elif src.is_file():
+                os.makedirs(output_path / "artifacts", exist_ok=True)
+                shutil.copy2(src, output_path / "artifacts" / name)
+    logger.info(f"MoE kernel conversion ({direction}) of gigafsdp shards complete: {input_path} -> {output_path}")
+
+
+@time_memory_stat
+def map_gigafsdp_ggemm_to_sonic(checkpoint_path, args=None):
+    """gigafsdp shards -> gigafsdp shards of the same topology, experts in the sonic layout."""
+    if not isinstance(checkpoint_path, (str, Path)):
+        checkpoint_path = args.input_checkpoint_path
+    _apply_gigafsdp_moe_conversion(checkpoint_path, "ggemm_to_sonic", args)
+
+
+@time_memory_stat
+def map_gigafsdp_sonic_to_ggemm(checkpoint_path, args=None):
+    """Inverse of ``map_gigafsdp_ggemm_to_sonic``."""
+    if not isinstance(checkpoint_path, (str, Path)):
+        checkpoint_path = args.input_checkpoint_path
+    _apply_gigafsdp_moe_conversion(checkpoint_path, "sonic_to_ggemm", args)
+
+
+@time_memory_stat
+def map_gigafsdp_ggemm_to_ggemm3d(checkpoint_path, args=None):
+    """gigafsdp shards: 2D grouped-GEMM expert layout -> 3D (use_new_expert_weight_layout), same topology."""
+    if not isinstance(checkpoint_path, (str, Path)):
+        checkpoint_path = args.input_checkpoint_path
+    _apply_gigafsdp_moe_conversion(checkpoint_path, "ggemm_to_ggemm3d", args)
 
 
 @sequence_apply
@@ -1589,10 +1857,14 @@ def map_gigafsdp_to_fsdp(
     assert len(unshard_state_dict) == 1, "Use map_mixed_gigafsdp_to_fsdp for mixed tp convertation"
 
     mono_state_dict['state']['model'] = unshard_state_dict[1][0] # tp_size=1 and it's the only one state_dict
-    _normalize_single_shard_moe_expert_weights(
-        mono_state_dict['state']['model'],
-        get_language_model_config_from_fsdp_state_dict(mono_state_dict),
-    )
+    preserve_muon_layout = not getattr(args, 'skip_optimizer', False) and any(
+        name == 'Muon' or 'muon_meta' in state
+        for name, state in mono_state_dict['state'].get('optimizers', {}).items())
+    if not preserve_muon_layout:
+        _normalize_single_shard_moe_expert_weights(
+            mono_state_dict['state']['model'],
+            get_language_model_config_from_fsdp_state_dict(mono_state_dict),
+        )
 
     merge_lora = getattr(args, 'merge_lora', False)
     skip_optimizer = getattr(args, 'skip_optimizer', False)
@@ -1605,6 +1877,8 @@ def map_gigafsdp_to_fsdp(
                                                                              for sd in state_dicts], meta)
         model_config = get_language_model_config_from_fsdp_state_dict(mono_state_dict)
         for optimizer_sd in mono_state_dict['state']['optimizers'].values():
+            if 'muon_meta' in optimizer_sd:
+                continue
             _normalize_single_shard_moe_expert_optimizer_states(
                 optimizer_sd['state'],
                 model_config,
@@ -1701,9 +1975,14 @@ def build_monolith_from_mixed_gigafsdp_state(
     # for tp==1 or map_tp_to_monolith for tp>1). Declare the output as old-layout so
     # downstream loaders relying on `start_from_sf_checkpoint_in_old_expert_weight_layout`
     # don't trip the ckpt-vs-flag assert (gigafsdp/papayafsdp utils_checkpoint.py:463-467).
-    if cfg_content.get("use_new_expert_weight_layout", False):
-        mono_cfg = get_language_model_config_from_fsdp_state_dict(mono_state_dict)
-        mono_cfg["use_new_expert_weight_layout"] = False
+    # Only the 3D layout is unpacked here; 2D tensors are passed through, so a native-sonic source
+    # stays sonic. Record which of the two it is -- they have the same shapes, and
+    # `use_new_expert_weight_layout: False` alone reads as "native sonic order" for a SonicMoE
+    # checkpoint, which would make a consumer undo a permutation that was never applied.
+    mono_cfg = get_language_model_config_from_fsdp_state_dict(mono_state_dict)
+    src_layout = _moe_layout().config_expert_weight_layout(cfg_content, assume_legacy_sonic_2d=True)
+    mono_cfg["use_new_expert_weight_layout"] = False
+    mono_cfg["expert_weight_layout"] = "sonic" if src_layout == "sonic" else "ggemm"
 
     return mono_state_dict
 
@@ -1958,7 +2237,10 @@ def map_hf_safetensor_to_local(checkpoint_path: str, args=None):
         hf_config.get("quantization_config", {}).get("weight_block_size", [128, 128])
     )
 
-    if hf_config.get("moe_kernel") == "sonic" or hf_config.get("moe_impl") == "SonicGMMMoeBlock":
+    declared_layout = hf_config.get("expert_weight_layout") or None
+    if declared_layout is not None:
+        moe_layout = "sonicmoe" if declared_layout == "sonic" else "ggemm"
+    elif hf_config.get("moe_kernel") == "sonic" or hf_config.get("moe_impl") == "SonicGMMMoeBlock":
         moe_layout = "sonicmoe"
     else:
         moe_layout = getattr(args, "moe_layout", "ggemm") or "ggemm"
@@ -2020,7 +2302,12 @@ def map_merge_lora(fsdp_state_dict: Dict,
 
     state_dict = fsdp_state_dict['state']['model']
     model_config = get_language_model_config_from_fsdp_state_dict(fsdp_state_dict)
-    lora_config = LoraConfig(**model_config['lora']['args'])
+    lora_args = model_config.get('lora_config')
+    if lora_args is None:
+        lora_args = (model_config.get('lora') or {}).get('args')
+    if lora_args is None:
+        raise ValueError('LoRA configuration is missing from checkpoint')
+    lora_config = LoraConfig(**lora_args)
 
     scaling = lora_config.lora_alpha / math.sqrt(lora_config.r) if lora_config.use_rslora else lora_config.lora_alpha / lora_config.r
 
@@ -2249,12 +2536,32 @@ def map_fsdp_lora_adapter_to_hf(fsdp_state_dict: Dict,
             del state_dict_part[key]
         
         # Process LoRA A and B weights
-        for qkv_proj_key in get_matched_weight(state_dict_part, patterns['lora']):
-            for proj in ["q_proj", "k_proj", "v_proj"]:
-                new_key = qkv_proj_key.replace(f"qkv_proj.{proj}", proj)
-                state_dict_part[new_key] = state_dict_part[qkv_proj_key]
-            
-            del state_dict_part[qkv_proj_key]
+        for key in list(state_dict_part):
+            if patterns['lora'] not in key or '.lora_' not in key:
+                continue
+            prefix, suffix = key.split('qkv_proj.', 1)
+            if suffix.startswith(('q_proj.', 'k_proj.', 'v_proj.')):
+                replacements = {prefix + suffix: state_dict_part[key]}
+            elif suffix.startswith('lora_A.'):
+                replacements = {
+                    prefix + proj + '.' + suffix: state_dict_part[key].clone()
+                    for proj in ('q_proj', 'k_proj', 'v_proj')
+                }
+            elif suffix.startswith('lora_B.'):
+                replacements = {
+                    prefix + proj + '.' + suffix: part.clone()
+                    for proj, part in zip(
+                        ('q_proj', 'k_proj', 'v_proj'),
+                        torch.split(state_dict_part[key], split_sizes, dim=0),
+                    )
+                }
+            else:
+                raise ValueError(f'Unsupported packed QKV LoRA tensor: {key}')
+            collisions = set(replacements).intersection(state_dict_part) - {key}
+            if collisions:
+                raise ValueError(f'Duplicate QKV LoRA output keys: {sorted(collisions)}')
+            state_dict_part.pop(key)
+            state_dict_part.update(replacements)
 
 
     model_state = fsdp_state_dict
@@ -2894,8 +3201,12 @@ MAP_CHECKPOINT_FUNCTIONS = {
     "map_gfsdp2_dcp_to_hf": map_gfsdp2_dcp_to_hf,
     "map_ggemm_to_sonic": map_ggemm_to_sonic,
     "map_sonic_to_ggemm": map_sonic_to_ggemm,
+    "map_ggemm_to_ggemm3d": map_ggemm_to_ggemm3d,
     "map_safetensor_ggemm_to_sonic": map_safetensor_ggemm_to_sonic,
     "map_safetensor_sonic_to_ggemm": map_safetensor_sonic_to_ggemm,
+    "map_gigafsdp_ggemm_to_sonic": map_gigafsdp_ggemm_to_sonic,
+    "map_gigafsdp_ggemm_to_ggemm3d": map_gigafsdp_ggemm_to_ggemm3d,
+    "map_gigafsdp_sonic_to_ggemm": map_gigafsdp_sonic_to_ggemm,
     "map_hf_safetensor_to_local": map_hf_safetensor_to_local,
     "map_local_safetensor_to_hf": map_local_safetensor_to_hf,
 }

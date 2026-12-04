@@ -1,25 +1,40 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+from typing import cast
+from uuid import uuid4
 
-from ...config_model import HarborRliEvaluatorConfig, ModelInfoConfig
+import yaml
+
+from ...config_model import (
+    HarborRliEvaluatorConfig,
+    MetricsEvaluatorConfig,
+    ModelInfoConfig,
+)
 from ...job_dispatcher import JD
 from ...job_dispatcher.cache_scores.scalar import ScalarCacheScoresBuilder
 from ...job_dispatcher.measurement import MeasurementUpload
+from ...job_dispatcher.submetrics import MetricValue
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
-from ...subprocess_manager import SubprocessManager
-from ...subprocess_pool_runner import SubprocessPoolRunner
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from .harbor import task_rewards
 
 
 class HarborRliEvaluator(MetricsEvaluator):
+    autometric_runs_config: HarborRliEvaluatorConfig
+    artifacts_path: Path
+    metrics_dir: Path
+    shooter_version: str
+
     LATENCY = True
 
     NAME = "harbor_rli"
+    CLI_MODULE = "harbor_rli.cli"
     VERSION_FILE = "/home/user/harbor_rli/harbor_rli_version.txt"
     ENV_ROOT = "/home/user/harbor_rli_env"
     REWARD_KEY: str | None = None
@@ -35,42 +50,41 @@ class HarborRliEvaluator(MetricsEvaluator):
 
     def setup(
         self,
-        autometric_runs_config: HarborRliEvaluatorConfig,
+        autometric_runs_config: MetricsEvaluatorConfig,
         artifacts_path: Path,
         hf_checkpoint_path: Path,
         model_info: ModelInfoConfig,
-        *,
-        _metrics_root: Path | None = None,
     ) -> None:
+        autometric_runs_config = cast(HarborRliEvaluatorConfig, autometric_runs_config)
         self.autometric_runs_config = autometric_runs_config
         self.artifacts_path = Path(artifacts_path)
         self.hf_checkpoint_path = Path(hf_checkpoint_path)
         self.model_info = model_info
         self.node_runner_root = Path(__file__).resolve().parents[3]
-        self._runs: list[HarborRliEvaluator] = []
         self._version_error = False
-        if autometric_runs_config.runs is not None:
-            self._create_metrics_dir(self.artifacts_path, self.NAME)
-            for config in autometric_runs_config.runs:
-                evaluator = type(self)()
-                evaluator.setup(
-                    config,
-                    artifacts_path,
-                    hf_checkpoint_path,
-                    model_info,
-                    _metrics_root=self.metrics_dir,
-                )
-                self._runs.append(evaluator)
-            return
-        if _metrics_root is None:
-            self._create_metrics_dir(self.artifacts_path, self.NAME)
-            _metrics_root = self.metrics_dir
-        self.metrics_dir = _metrics_root / autometric_runs_config.benchmark
+        self._identity_error = False
+        self._run_fingerprint: dict[str, object] | None = None
+        self._create_metrics_dir(self.artifacts_path, self.NAME)
+        self.metrics_dir = self.metrics_dir / autometric_runs_config.benchmark
         self.metrics_dir.mkdir(parents=True, exist_ok=True)
-        self.shooter_version = JD.get_shooter_version(self.VERSION_FILE)
+        self._yt_sdk_version = None
+        self.runtime_root = self.ENV_ROOT
+        version_file = self.VERSION_FILE
+        python_path = Path(autometric_runs_config.venv_python)
+        if python_path.is_absolute() and python_path.parent.name == "bin":
+            self.runtime_root = str(python_path.parent.parent)
+            if self.runtime_root != self.ENV_ROOT:
+                package = self.CLI_MODULE.split(".", 1)[0]
+                version_file = str(
+                    Path(self.runtime_root) / package / f"{package}_version.txt"
+                )
+        self.shooter_version = JD.get_shooter_version(version_file)
+        if self.runtime_root != self.ENV_ROOT and self.shooter_version == "PAM_FILE":
+            self._version_error = True
         if self.shooter_version.startswith("{"):
             try:
                 versions = json.loads(self.shooter_version)
+                self._yt_sdk_version = versions.get("yt")
                 self.shooter_version = (
                     versions.get("rli")
                     + "+"
@@ -82,32 +96,43 @@ class HarborRliEvaluator(MetricsEvaluator):
                 self._version_error = True
                 Logger.error(
                     f"Skipping {self.NAME} benchmark={autometric_runs_config.benchmark}: "
-                    f"invalid shooter version in {self.VERSION_FILE}: {error}"
+                    f"invalid shooter version in {version_file}: {error}"
                 )
         self.metrics_path = self.metrics_dir / "metrics.json"
         self.fingerprint_path = self.metrics_dir / f"{self.NAME}_setup.json"
 
     def _build_env(self) -> dict[str, str]:
         env = dict(os.environ)
-        env["RLI_API_BASE"] = self.get_rli_url()
-        python_paths = [self.ENV_ROOT]
+        if self.autometric_runs_config.backend in {"rli", "auto"}:
+            env.update(self.rli_env())
+        if self.autometric_runs_config.backend in {"yt", "auto"}:
+            env.setdefault("SWE_SESSION_RUN_ID", "pam_cluster")
+            if robot_token := env.get("YT_ROBOT_SWE_TOKEN"):
+                env["SWE_YT_TOKEN"] = robot_token
+        python_paths = [self.runtime_root]
         if env.get("PYTHONPATH"):
             python_paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = ":".join(python_paths)
         return env
 
     def _build_cmd(self) -> list[str]:
-        payload = self.autometric_runs_config.to_dict()
-        benchmark = payload.pop("benchmark")
-        payload.update(payload.pop("benchmark-kwargs"))
+        payload = self.autometric_runs_config.to_shooter_config()
+        if self._run_fingerprint is not None:
+            identity = hashlib.sha256(
+                json.dumps(self._run_fingerprint, sort_keys=True).encode()
+            ).hexdigest()
+            if self.autometric_runs_config.force_recalc:
+                identity += f"-{uuid4().hex}"
+            job_name = payload.get("job-name", self.autometric_runs_config.benchmark)
+            payload["job-name"] = f"{job_name}-{identity}"
         config_json = json.dumps(payload)
         return [
             self.autometric_runs_config.venv_python,
             "-m",
-            f"{self.NAME}.cli",
+            self.CLI_MODULE,
             "run",
             "--benchmark",
-            benchmark,
+            self.autometric_runs_config.benchmark,
             "--metrics-dir",
             str(self.metrics_dir),
             "--config-json",
@@ -115,19 +140,48 @@ class HarborRliEvaluator(MetricsEvaluator):
         ]
 
     def _fingerprint(self) -> dict[str, object]:
-        return {
+        fingerprint: dict[str, object] = {
             "checkpoint": str(self.hf_checkpoint_path),
-            "config": self.autometric_runs_config.model_dump(
-                mode="json",
-                by_alias=True,
-                exclude_none=True,
-                exclude={"runs", "job_name", "model_api_base"},
-            ),
+            "config": self.autometric_runs_config.cache_config(),
             "shooter_version": self.shooter_version,
         }
+        if self.autometric_runs_config.backend in {"yt", "auto"}:
+            profile_path = Path(
+                cast(str, self.autometric_runs_config.yt_config)
+            ).resolve()
+            profile = yaml.safe_load(profile_path.read_text())
+            identities: dict[str, str] = {}
+            for name in ("deployment_config", "manifest"):
+                profile_file = Path(profile[name])
+                path: Path | None = (
+                    profile_file
+                    if profile_file.is_absolute()
+                    else profile_path.parent / profile_file
+                )
+                digest = hashlib.sha256()
+                seen = set()
+                while path is not None:
+                    path = path.resolve()
+                    if path in seen:
+                        raise ValueError(f"YT deployment config extends cycle: {path}")
+                    seen.add(path)
+                    contents = path.read_bytes()
+                    digest.update(hashlib.sha256(contents).digest())
+                    parent = None
+                    if name == "deployment_config":
+                        deployment = yaml.safe_load(contents)
+                        if not isinstance(deployment, dict):
+                            raise ValueError(f"YT deployment must be a mapping: {path}")
+                        parent = deployment.get("extends")
+                    if parent and "/" not in parent and not parent.endswith(".yaml"):
+                        parent += ".yaml"
+                    path = path.parent / parent if parent else None
+                identities[name] = digest.hexdigest()
+            fingerprint["yt"] = {**identities, "sdk_version": self._yt_sdk_version}
+        return fingerprint
 
     def _load_metrics_payload(self) -> dict | None:
-        if self._version_error:
+        if self._version_error or self._identity_error:
             return None
         if self.metrics_dir is None or not self.metrics_path.exists():
             Logger.error(f"{self.NAME} metrics file not found at {self.metrics_path}")
@@ -171,53 +225,36 @@ class HarborRliEvaluator(MetricsEvaluator):
             return False
         try:
             return self._load_json_file(self.fingerprint_path) == self._fingerprint()
-        except (OSError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
             return False
 
     @property
     def offered_load(self) -> int:
-        if self.autometric_runs_config.runs is not None:
-            return sum(
-                int(config.n_concurrent or 1)
-                for config in self.autometric_runs_config.runs
-            )
         return int(self.autometric_runs_config.n_concurrent or 1)
-
-    def _run_multiple(self) -> None:
-        pending = [
-            run
-            for run in self._runs
-            if not run._version_error and not run._is_already_calculated()
-        ]
-        if not pending:
-            Logger.info(f"No pending {self.NAME} runs")
-            return
-        commands = {run.metrics_dir.name: run._build_cmd() for run in pending}
-        for run in pending:
-            run.metrics_path.unlink(missing_ok=True)
-            run.fingerprint_path.unlink(missing_ok=True)
-        pool = SubprocessPoolRunner(
-            cmds_to_run=commands,
-            max_parallel=len(pending),
-            autometrics_log_file=self.log_file,
-            cwd=str(self.node_runner_root),
-            env=self._build_env(),
-        )
-        pool.run_all()
-        for run in pending:
-            run._save_fingerprint()
 
     def run(self) -> None:
         if self._version_error:
             return
-        if self._runs:
-            self._run_multiple()
-            return
         if self._is_already_calculated():
             Logger.info(f"{self.NAME} already calculated at {self.metrics_path}")
             return
+        if not self._capture_fingerprint():
+            return
         self.metrics_path.unlink(missing_ok=True)
         self.fingerprint_path.unlink(missing_ok=True)
+        env = self._build_env()
+        if token_file := self.autometric_runs_config.yt_token_file:
+            try:
+                with Path(token_file).open() as stream:
+                    private = not os.fstat(stream.fileno()).st_mode & 0o077
+                    token = stream.read().strip()
+            except OSError as error:
+                Logger.error(f"Cannot read YT credential file: {error}")
+                return
+            if not private or not token:
+                Logger.error("YT credential file must be private and nonempty")
+                return
+            env["SWE_YT_TOKEN"] = token
         cmd = self._build_cmd()
         Logger.info(f"Starting {self.NAME} run: {cmd}")
         manager = SubprocessManager(
@@ -225,7 +262,8 @@ class HarborRliEvaluator(MetricsEvaluator):
             self.log_file,
             cwd=str(self.node_runner_root),
             run_name=self.NAME,
-            env=self._build_env(),
+            env=env,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         manager.start()
         manager.wait_for_completion()
@@ -233,26 +271,31 @@ class HarborRliEvaluator(MetricsEvaluator):
         self._save_fingerprint()
         Logger.info(f"{self.NAME} run completed")
 
+    def _capture_fingerprint(self) -> bool:
+        try:
+            self._run_fingerprint = self._fingerprint()
+        except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+            self._identity_error = True
+            Logger.error(f"Cannot prepare {self.NAME} cache identity: {error}")
+            return False
+        self._identity_error = False
+        return True
+
     def _save_fingerprint(self) -> None:
+        if self._run_fingerprint is None:
+            return
         payload = self._load_metrics_payload()
         if payload is not None and self._is_publishable_payload(payload):
             self.fingerprint_path.write_text(
-                json.dumps(self._fingerprint(), ensure_ascii=False, indent=2),
+                json.dumps(
+                    self._run_fingerprint,
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
 
     def get_metrics(self) -> dict[str, float]:
-        if self._runs:
-            metrics = {}
-            for run in self._runs:
-                for name, value in run.get_metrics().items():
-                    if name in metrics:
-                        Logger.error(
-                            f"Duplicate {self.NAME} metric name: {name} "
-                            f"(benchmark={run.autometric_runs_config.benchmark})"
-                        )
-                    metrics[name] = value
-            return metrics
         payload = self._load_metrics_payload()
         if payload is None or not self._is_publishable_payload(payload):
             return {}
@@ -262,10 +305,6 @@ class HarborRliEvaluator(MetricsEvaluator):
         self, metrics: dict[str, float], uploaded: MeasurementUpload | None = None
     ) -> None:
         if self._version_error:
-            return
-        if self._runs:
-            for run in self._runs:
-                run.after_run(run.get_metrics())
             return
         payload = self._load_metrics_payload()
         if payload is None or not self._is_publishable_payload(payload):
@@ -290,13 +329,19 @@ class HarborRliEvaluator(MetricsEvaluator):
         ):
             return
 
-        jd_metrics = {
+        jd_metrics: dict[str, MetricValue] = {
             metric_name.replace("/", "_").upper(): value
             for metric_name, value in processed_metrics.items()
         }
-        scores = ScalarCacheScoresBuilder(self.metrics_dir, jd_metrics)
+        scores = ScalarCacheScoresBuilder(self.metrics_dir, dict(jd_metrics))
+        reported_backend: str = self.autometric_runs_config.backend
+        if reported_backend == "auto":
+            reported_backend = "unknown"
         try:
             payload = json.loads(self.metrics_path.read_text())
+            if self.autometric_runs_config.backend == "auto":
+                job_result = self._load_json_file(Path(payload["job_result_path"]))
+                reported_backend = job_result["execution"]["backend"] or "unknown"
             k = self.autometric_runs_config.pass_at_k
             rewards = task_rewards(
                 Path(payload["job_result_path"]),
@@ -305,6 +350,12 @@ class HarborRliEvaluator(MetricsEvaluator):
                 binary=True,
                 reward_key=self.REWARD_KEY,
             )
+            identity = self.autometric_runs_config.cache_config()
+            if self.autometric_runs_config.backend in {"yt", "auto"}:
+                fingerprint = self._run_fingerprint or self._load_json_file(
+                    self.fingerprint_path
+                )
+                identity = {**identity, "yt": fingerprint["yt"]}
         except (OSError, ValueError, KeyError, TypeError) as error:
             Logger.warning(f"{self.NAME} CI unavailable: {error}")
         else:
@@ -318,7 +369,7 @@ class HarborRliEvaluator(MetricsEvaluator):
                 scores.add_metric(
                     key,
                     values,
-                    self._fingerprint()["config"],
+                    identity,
                 )
         JD.send_evaluator_metrics_with_scores(
             scores=scores,
@@ -330,4 +381,5 @@ class HarborRliEvaluator(MetricsEvaluator):
             ),
             shooter_version=f"{self.shooter_version}-{self.autometric_runs_config.benchmark}",
             model_info=self.model_info,
+            extra_body={"backend": reported_backend},
         )

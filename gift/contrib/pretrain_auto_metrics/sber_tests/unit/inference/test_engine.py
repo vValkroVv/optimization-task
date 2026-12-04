@@ -1,4 +1,5 @@
 import pytest
+from unittest.mock import Mock
 
 import node_runner.src.inference.engine as engine_module
 from node_runner.src.config_model import ObmProxyConfig
@@ -46,6 +47,13 @@ class TestInferenceEngineAbstract:
         engine = _DummyEngine()
         engine.close()
         assert engine.stopped is True
+
+    def test_default_probe_does_not_claim_resources_are_released(self):
+        engine = _DummyEngine()
+        engine.prepare_stop()
+        engine.stop()
+
+        assert engine.is_stopped() is False
 
     def test_log_file_follows_log_profile(self, tmp_path):
         Logger.node_log_dir = tmp_path
@@ -144,6 +152,30 @@ class TestEngineUnitAllocationCost:
 
 
 class TestInferenceEngineObmProxy:
+    def test_dead_proxy_restarts_with_a_new_scraper(self):
+        engine = _DummyEngine()
+        proxy = Mock()
+        proxy.subprocess_manager.is_alive.return_value = True
+        proxy.metrics_dir = "/tmp/obm_proxy_metrics_restarted"
+        proxy.api_port = 29999
+        proxy.base_url = "http://127.0.0.1:29999"
+        engine.obm_proxy_manager = proxy
+        old_scraper = Mock()
+        engine.obm_proxy_scraper = old_scraper
+        engine._start_scraper = Mock()
+
+        engine._start_proxies()
+        proxy.start.assert_not_called()
+
+        proxy.subprocess_manager.is_alive.return_value = False
+        engine._start_proxies()
+
+        proxy.start.assert_called_once()
+        old_scraper.stop.assert_called_once()
+        assert engine.obm_proxy_scraper is engine._start_scraper.return_value
+        (target,) = engine._start_scraper.call_args.args[0]
+        assert target.endpoint == ":29999/obm_proxy_metrics_restarted"
+
     def test_an_obm_proxy_needs_the_checkpoint(self):
         with pytest.raises(ValueError, match="hf_checkpoint_path is required"):
             DummyEngine(

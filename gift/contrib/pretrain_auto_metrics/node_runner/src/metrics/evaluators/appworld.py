@@ -14,7 +14,7 @@ from ...config_model import AppWorldEvaluatorConfig, ModelInfoConfig
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 
 APPWORLD_VERSION_FILE = "/home/user/appworld_version.txt"
@@ -88,6 +88,7 @@ class AppWorldEvaluator(MetricsEvaluator):
             cwd=str(self.appworld_root),
             run_name=run_name,
             env=self._build_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         manager.start()
         manager.wait_for_completion()

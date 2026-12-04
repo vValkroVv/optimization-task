@@ -38,13 +38,13 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
                     "--config-file configs/experiments/deepseek_v3_debug.yaml",
                     "--parallelism.pipeline_parallel_degree 2",
                     "--parallelism.pipeline_parallel_schedule Interleaved1F1B",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.expert_parallel_degree 4",
                 ],
             ],
-            "DeepSeek V3 PP+FSDP+TP+EP",
-            "deepseek_v3_pp+fsdp+tp+ep",
+            "DeepSeek V3 PP+FSDP+EP",
+            "deepseek_v3_pp+fsdp+ep",
             ngpu=8,
         ),
         OverrideDefinitions(
@@ -76,6 +76,99 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
             ngpu=8,
         ),
         # Integration Test Cases for gift_moe (DeepSeek-V3-style MoE clone)
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend gfsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--optimizer.use_normuon true",
+                    "--training.steps 12",
+                    "--parallelism.expert_parallel_degree 2",
+                ]
+            ],
+            "gift_moe Muon/NorMuon ragged GFSDP2 and EP",
+            "gift_moe_muon_gfsdp_ep",
+            ngpu=4,
+        ),
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend gfsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--optimizer.use_normuon true",
+                    "--training.steps 12",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--parallelism.pipeline_parallel_degree 2",
+                    "--parallelism.pipeline_parallel_schedule Interleaved1F1B",
+                    "--parallelism.fsdp_reshard_after_forward never",
+                ]
+            ],
+            "gift_moe Muon/NorMuon ragged GFSDP2 with PP and EP",
+            "gift_moe_muon_gfsdp_pp_ep",
+            ngpu=8,
+        ),
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend fsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--optimizer.use_normuon true",
+                    "--training.steps 12",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--parallelism.pipeline_parallel_degree 2",
+                    "--parallelism.pipeline_parallel_schedule Interleaved1F1B",
+                    "--parallelism.fsdp_reshard_after_forward never",
+                ]
+            ],
+            "gift_moe Muon/NorMuon FSDP with PP and EP",
+            "gift_moe_muon_fsdp_pp_ep",
+            ngpu=8,
+        ),
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon.yaml",
+                    "--parallelism.fsdp_backend fsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--optimizer.head_split_grouping null",
+                    "--training.steps 12",
+                ]
+            ],
+            "gift_moe Muon FSDP with whole MLA K/V matrices",
+            "gift_moe_muon_fsdp",
+            ngpu=4,
+        ),
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon.yaml",
+                    "--parallelism.fsdp_backend fsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--optimizer.head_split_grouping adjacent",
+                    "--training.steps 12",
+                ]
+            ],
+            "gift_moe Muon FSDP with attention head splitting",
+            "gift_moe_muon_fsdp_headsplit",
+            ngpu=4,
+        ),
+        OverrideDefinitions(
+            [
+                [
+                    "--config-file configs/experiments/gift_moe_debug_muon_ep.yaml",
+                    "--parallelism.fsdp_backend fsdp2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.expert_parallel_degree 2",
+                    "--training.steps 12",
+                ]
+            ],
+            "gift_moe Muon FSDP and expert parallelism",
+            "gift_moe_muon_fsdp_ep",
+            ngpu=4,
+        ),
         OverrideDefinitions(
             [
                 [
@@ -322,43 +415,43 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
             [
                 [
                     "--config-file configs/experiments/qwen3_debug_param_groups.yaml",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "Qwen3 FSDP+TP (param groups)",
-            "qwen3_fsdp+tp_param_groups",
+            "Qwen3 FSDP (param groups)",
+            "qwen3_fsdp_param_groups",
             ngpu=4,
         ),
         OverrideDefinitions(
             [
                 [
                     "--config-file configs/experiments/qwen3_debug.yaml",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.enable_sequence_parallel false",
                 ],
                 [
                     "--config-file configs/experiments/qwen3_debug_fused_qkv.yaml",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "Qwen3 FSDP+TP (SP disabled + fused QKV)",
-            "qwen3_fsdp+tp_no_sp_fused_qkv",
+            "Qwen3 FSDP (SP disabled + fused QKV)",
+            "qwen3_fsdp_no_sp_fused_qkv",
             ngpu=4,
         ),
         OverrideDefinitions(
             [
                 [
                     "--config-file configs/experiments/qwen3_debug.yaml",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.context_parallel_degree 2",
                 ],
             ],
-            "Qwen3 FSDP+TP+CP",
-            "qwen3_fsdp+tp+cp",
+            "Qwen3 FSDP+CP",
+            "qwen3_fsdp+cp",
             ngpu=8,
         ),
         # Integration Test Cases for Llama 4
@@ -370,14 +463,14 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
                     "--config-file configs/experiments/llama4_debug.yaml",
                     "--parallelism.pipeline_parallel_degree 2",
                     "--parallelism.pipeline_parallel_schedule Interleaved1F1B",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.expert_parallel_degree 4",
                     # "--compile.enable",
                 ],
             ],
-            "Llama 4 PP+FSDP+TP+EP+compile",
-            "llama4_pp+fsdp+tp+ep+compile",
+            "Llama 4 PP+FSDP+EP+compile",
+            "llama4_pp+fsdp+ep+compile",
             ngpu=8,
         ),
         # Integration Test Cases for Qwen3-VL
@@ -385,13 +478,13 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
             [
                 [
                     "--config-file configs/experiments/qwen3_vl_moe_debug.yaml",
-                    "--parallelism.data_parallel_shard_degree 4",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 8",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.expert_parallel_degree 4",
                 ],
             ],
-            "Qwen3-VL MoE FSDP+TP+EP",
-            "qwen3_vl_moe_fsdp+tp+ep",
+            "Qwen3-VL MoE FSDP+EP",
+            "qwen3_vl_moe_fsdp+ep",
             ngpu=8,
         ),
         # Integration Test Cases for gpt-oss
@@ -401,14 +494,14 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
             [
                 [
                     "--config-file configs/experiments/gpt_oss_debug.yaml",
-                    "--parallelism.data_parallel_shard_degree 4",
-                    "--parallelism.tensor_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 8",
+                    "--parallelism.tensor_parallel_degree 1",
                     "--parallelism.expert_parallel_degree 4",
                     # "--compile.enable",
                 ],
             ],
-            "Gpt-oss FSDP+TP+EP+compile",
-            "gpt_oss_fsdp+tp+ep+compile",
+            "Gpt-oss FSDP+EP+compile",
+            "gpt_oss_fsdp+ep+compile",
             ngpu=8,
         ),
     ]

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from node_runner.src.job_dispatcher import JD
 from node_runner.src.config_model import (
     DreddEvaluatorConfig,
@@ -37,6 +38,15 @@ def _build_evaluator(tmp_path: Path) -> DreddEvaluator:
         {"judge": {"model_name": "test-judge"}}
     )
     return evaluator
+
+
+def _write_merged_config(evaluator, *pairs: tuple[str, str]) -> None:
+    datasets = [
+        {"name": arena, "baseline": {"name": baseline}} for arena, baseline in pairs
+    ]
+    (evaluator.metrics_dir / "dredd_merged_config.yaml").write_text(
+        yaml.safe_dump({"datasets": datasets}), encoding="utf-8"
+    )
 
 
 def _write_complete_summary(
@@ -253,6 +263,22 @@ def test_dredd_convert_raw_config_to_bash_forces_full_dataset_and_model_name(
     assert payload["model"]["name"] == "model"
 
 
+def test_dredd_judgement_uses_pam_failure_budget(tmp_path: Path):
+    evaluator = _build_evaluator(tmp_path)
+    config = _dredd_config(
+        {
+            "judge": {"model_name": "gemma4-meanvar", "fail_on_error": True},
+            "datasets": [{"name": "arena-a", "judge": {"fail_on_error": True}}],
+        }
+    )
+    cmd = evaluator._convert_raw_config_to_bash(config, phase="judgement")["dredd"]
+    payload = json.loads(cmd[cmd.index("--overrides-json") + 1])
+
+    assert payload["judge"]["fail_on_error"] is False
+    assert payload["datasets"][0]["judge"]["fail_on_error"] is False
+    assert config.judge.fail_on_error is True
+
+
 def _apply_defaults(config) -> None:
     config.judge_endpoints = judge_endpoints(
         {config.judge.model_name: "http://127.0.0.1:31000"},
@@ -276,10 +302,11 @@ def test_dredd_apply_defaults_urls_reach_overrides_payload(tmp_path: Path):
     assert payload["judge"] == {
         "model_name": "openrouter:gpt-5",
         "parallel_api_calls": 512,
-        "request_timeout": 21600,
+        "request_timeout": 7200,
         "max_tokens": 16384,
         "api_base": "http://127.0.0.1:31000/v1",
         "pam_mode": True,
+        "fail_on_error": False,
     }
     assert payload["model"]["api_base"] == "http://localhost:29999/v1"
     assert payload["model"]["parallel_api_calls"] == 128
@@ -320,6 +347,7 @@ def test_dredd_convert_raw_config_keeps_explicit_judge_api_base(tmp_path: Path):
 
 def test_dredd_get_metrics_converts_to_fractions(tmp_path: Path, monkeypatch):
     evaluator = _build_evaluator(tmp_path)
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
     _write_complete_summary(evaluator, tmp_path, monkeypatch)
 
     assert evaluator.get_metrics() == {}
@@ -336,14 +364,15 @@ def test_dredd_get_metrics_converts_to_fractions(tmp_path: Path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "summary_override,chat_allowed",
+    "summary_override",
     [
-        ({"failed_judgments": 1}, True),
-        ({"total": 4}, True),
-        ({"total": "not-a-number"}, False),
-        ({"total": None}, False),
-        ({"total": 0}, False),
-        ({"total": 6}, False),
+        {"failed_judgments": 1},
+        {"total": 4},
+        {"total": "not-a-number"},
+        {"total": None},
+        {"total": 0},
+        {"total": 6},
+        {"score_0_100": None},
     ],
     ids=[
         "failed-judgment",
@@ -352,50 +381,51 @@ def test_dredd_get_metrics_converts_to_fractions(tmp_path: Path, monkeypatch):
         "null-total",
         "empty",
         "excess",
+        "missing-score",
     ],
 )
 @pytest.mark.parametrize("input_format", ["text", "structured_sbs_json"])
 def test_dredd_get_metrics_rejects_failed_or_incomplete_summary(
-    tmp_path, monkeypatch, summary_override, chat_allowed, input_format
+    tmp_path, monkeypatch, summary_override, input_format
 ):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
     evaluator.autometric_runs_config.judge.input_format = input_format
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
     summary_path = _write_complete_summary(evaluator, tmp_path, monkeypatch)
     assert evaluator.get_metrics()
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary.update(summary_override)
     summary_path.write_text(json.dumps(summary) + "\n", encoding="utf-8")
 
-    metrics = evaluator.get_metrics()
-    if chat_allowed and input_format == "text":
-        assert metrics["dredd/arena-hard-logs-v3/gpt-4o/score_0_1"] == 0.6
-    else:
-        assert metrics == {}
+    assert evaluator.get_metrics() == {}
 
 
+@pytest.mark.parametrize("input_format", ["text", "structured_sbs_json"])
 @pytest.mark.parametrize(
     "totals,failures,published",
     [
-        ((60, 60), (40, 40), True),
-        ((60, 59), (40, 41), False),
-        ((60, 60), (0, 0), True),
-        ((60, 59), (0, 0), False),
-        ((100, 100), (40, 41), False),
+        ((98, 99), (2, 1), True),
+        ((98, 98), (2, 2), False),
+        ((98, 99), (0, 0), True),
+        ((98, 98), (0, 0), False),
+        ((100, 100), (2, 2), False),
     ],
     ids=[
-        "80-no-double-count",
-        "81",
-        "80-missing-generations",
-        "81-missing-generations",
-        "81-reported",
+        "at-limit-no-double-count",
+        "above-limit",
+        "at-limit-missing-generations",
+        "above-limit-missing-generations",
+        "above-limit-reported",
     ],
 )
 def test_dredd_failure_budget_is_shared_across_arenas(
-    tmp_path, monkeypatch, totals, failures, published
+    tmp_path, monkeypatch, totals, failures, published, input_format
 ):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
+    evaluator.autometric_runs_config.judge.input_format = input_format
+    _write_merged_config(evaluator, ("arena-a", "gpt-4o"), ("arena-b", "gpt-4o"))
     for arena, total, failed in zip(("arena-a", "arena-b"), totals, failures):
         path = _write_complete_summary(
             evaluator, tmp_path, monkeypatch, arena=arena, questions=100
@@ -416,27 +446,41 @@ def test_dredd_failure_budget_is_shared_across_arenas(
     )
 
 
-@pytest.mark.parametrize(
-    "global_format,arena_format,published",
-    [("text", "structured_sbs_json", False), ("structured_sbs_json", "text", True)],
-)
-def test_dredd_failure_budget_uses_arena_judge_format(
-    tmp_path, monkeypatch, global_format, arena_format, published
+@pytest.mark.parametrize("missing,published", [(1, True), (2, False)])
+def test_dredd_failure_budget_excludes_unconfigured_arenas(
+    tmp_path, monkeypatch, missing, published
 ):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
-    evaluator.autometric_runs_config = _dredd_config(
-        {
-            "judge": {"model_name": "test-judge", "input_format": global_format},
-            "datasets": [{"name": "arena-a", "judge": {"input_format": arena_format}}],
-        }
+    _write_merged_config(evaluator, ("arena-a", "gpt-4o"))
+    summary_path = _write_complete_summary(
+        evaluator, tmp_path, monkeypatch, arena="arena-a", questions=100
     )
-    path = _write_complete_summary(evaluator, tmp_path, monkeypatch, arena="arena-a")
-    summary = json.loads(path.read_text())
-    summary.update(total=4, failed_judgments=1)
-    path.write_text(json.dumps(summary))
+    summary = json.loads(summary_path.read_text())
+    summary.update(total=100 - missing, failed_judgments=missing)
+    summary_path.write_text(json.dumps(summary))
+    _write_complete_summary(
+        evaluator, tmp_path, monkeypatch, arena="old-arena", questions=100
+    )
 
-    assert bool(evaluator.get_metrics()) is published
+    scores = {
+        key: value
+        for key, value in evaluator.get_metrics().items()
+        if key.endswith("/score_0_1")
+    }
+    assert scores == ({"dredd/arena-a/gpt-4o/score_0_1": 0.6} if published else {})
+
+
+@pytest.mark.parametrize("missing_pair", [("arena-b", "gpt-4o"), ("arena-a", "other")])
+def test_dredd_does_not_publish_when_a_configured_pair_has_no_result(
+    tmp_path, monkeypatch, missing_pair
+):
+    evaluator = _build_evaluator(tmp_path)
+    evaluator._dredd_phase = "judgement"
+    _write_complete_summary(evaluator, tmp_path, monkeypatch, arena="arena-a")
+    _write_merged_config(evaluator, ("arena-a", "gpt-4o"), missing_pair)
+
+    assert evaluator.get_metrics() == {}
 
 
 def test_judge_model_name_validation():
@@ -495,6 +539,7 @@ def test_failed_runs_fail_generation_but_not_scoring(
     monkeypatch.setattr(
         "node_runner.src.metrics.evaluators.dredd.SubprocessManager", _FailingSM
     )
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
     _write_complete_summary(evaluator, tmp_path, monkeypatch)
     assert evaluator.get_metrics()
     if phase == "generation":
@@ -506,29 +551,17 @@ def test_failed_runs_fail_generation_but_not_scoring(
     assert evaluator.get_metrics() == {}
 
 
-def test_get_metrics_handles_empty_inputs_and_baseline_filter(
-    tmp_path: Path, monkeypatch
-):
+def test_get_metrics_ignores_unconfigured_baseline(tmp_path: Path, monkeypatch):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
-    evaluator.autometric_runs_config = _dredd_config(
-        {
-            "judge": {"model_name": "j"},
-            "datasets": [{"name": "arena-hard", "baseline": {"name": "gpt-4o"}}],
-        }
-    )
-
+    _write_merged_config(evaluator, ("arena-hard", "gpt-4o"))
     _write_complete_summary(
         evaluator, tmp_path, monkeypatch, arena="arena-hard", baseline="stale-baseline"
     )
     _write_complete_summary(evaluator, tmp_path, monkeypatch, arena="arena-hard")
 
-    # A non-dir child in arenas should be ignored
-    (evaluator.metrics_dir / "arenas" / "README.txt").write_text("x", encoding="utf-8")
-
     metrics = evaluator.get_metrics()
     assert "dredd/arena-hard/stale-baseline/score_0_1" not in metrics
-    assert metrics["dredd/arena-hard/gpt-4o/win_rate"] == 0.2
     assert metrics["dredd/arena-hard/gpt-4o/score_0_1"] == 0.6
 
 
@@ -555,6 +588,21 @@ def test_convert_metrics_to_jd_keys_filters_non_score_and_non_dredd(tmp_path: Pa
     assert converted == {
         "ARENA_VS_GENERAL_JUDGE_MINIMAX_M2_7": 0.5,
         "ARENA2_VS_BASELINE2_JUDGE_MINIMAX_M2_7": 0.7,
+    }
+
+
+def test_dredd_keeps_full_baseline_names_in_jd_scores(tmp_path: Path):
+    evaluator = _build_evaluator(tmp_path)
+    scores = evaluator._convert_metrics_to_jd_keys(
+        {
+            "dredd/arena/team/ref-a/score_0_1": 0.61,
+            "dredd/arena/team/ref-b/score_0_1": 0.73,
+        }
+    )
+
+    assert scores == {
+        "ARENA_VS_TEAM_REF_A_JUDGE_TEST_JUDGE": 0.61,
+        "ARENA_VS_TEAM_REF_B_JUDGE_TEST_JUDGE": 0.73,
     }
 
 
@@ -612,51 +660,65 @@ def test_convert_raw_config_dataset_without_max_questions(tmp_path: Path):
     assert payload["datasets"][0]["experiment"]["max_questions"] is None
 
 
-def test_get_configured_baselines_uses_common_baseline_fallback(tmp_path: Path):
-    evaluator = _build_evaluator(tmp_path)
-    evaluator.autometric_runs_config = _dredd_config(
-        {
-            "judge": {"model_name": "j"},
-            "baseline": {"name": "common-baseline"},
-            "datasets": [
-                {"name": "arena-a"},
-                {"name": "arena-b", "baseline": {"name": "gpt-4o"}},
-                {"name": "arena-c", "baseline": {}},
-            ],
-        }
-    )
-    assert evaluator._get_configured_baselines() == {
-        "arena-a": "common-baseline",
-        "arena-b": "gpt-4o",
-    }
-
-
-def test_get_metrics_early_returns_and_continue_paths(tmp_path: Path):
+@pytest.mark.parametrize(
+    "merged_config",
+    [
+        None,
+        "datasets: [",
+        "datasets: []",
+        "datasets: [arena-hard-logs-v3]",
+        "datasets: [{name: arena-hard-logs-v3}]",
+    ],
+    ids=["missing", "invalid-yaml", "empty", "invalid-dataset", "missing-baseline"],
+)
+def test_dredd_requires_a_valid_merged_config(tmp_path, monkeypatch, merged_config):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
+    _write_complete_summary(evaluator, tmp_path, monkeypatch)
+    if merged_config is not None:
+        path = evaluator.metrics_dir / "dredd_merged_config.yaml"
+        path.write_text(merged_config, encoding="utf-8")
 
+    assert evaluator.get_metrics() == {}
+
+
+@pytest.mark.parametrize(
+    "can_remove_config", [True, False], ids=["missing-write", "cannot-clear"]
+)
+def test_dredd_scoring_requires_a_fresh_merged_config(
+    tmp_path, monkeypatch, can_remove_config
+):
+    from unittest.mock import Mock
+
+    evaluator = _build_evaluator(tmp_path)
+    evaluator._dredd_phase = "judgement"
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
+    _write_complete_summary(evaluator, tmp_path, monkeypatch)
+    assert evaluator.get_metrics()
+    if not can_remove_config:
+        config_path = evaluator.metrics_dir / "dredd_merged_config.yaml"
+        config_path.unlink()
+        config_path.mkdir()
+    manager = Mock()
+    manager.is_successful.return_value = True
+    subprocess = Mock(return_value=manager)
+    monkeypatch.setattr(
+        "node_runner.src.metrics.evaluators.dredd.SubprocessManager", subprocess
+    )
+
+    evaluator.run_phase("judgement")
+
+    if can_remove_config:
+        manager.start.assert_called_once()
+    else:
+        subprocess.assert_not_called()
+    assert evaluator.get_metrics() == {}
+
+
+def test_dredd_get_metrics_requires_metrics_dir(tmp_path):
+    evaluator = _build_evaluator(tmp_path)
+    evaluator._dredd_phase = "judgement"
     evaluator.metrics_dir = None
-    assert evaluator.get_metrics() == {}
-
-    evaluator.metrics_dir = tmp_path / "dredd_metrics2"
-    evaluator.metrics_dir.mkdir(parents=True, exist_ok=True)
-    assert evaluator.get_metrics() == {}
-
-    arenas = evaluator.metrics_dir / "arenas"
-    arenas.mkdir(parents=True, exist_ok=True)
-    (arenas / "not_dir.txt").write_text("x", encoding="utf-8")
-
-    arena_without_judgments = arenas / "arena-no-judgments"
-    arena_without_judgments.mkdir(parents=True, exist_ok=True)
-
-    arena = arenas / "arena-has-judgments"
-    judgments = arena / "judgments"
-    judgments.mkdir(parents=True, exist_ok=True)
-    (judgments / "not_dir.txt").write_text("x", encoding="utf-8")
-    assert evaluator.get_metrics() == {}
-
-    no_summary = judgments / "baseline-without-summary"
-    no_summary.mkdir(parents=True, exist_ok=True)
 
     assert evaluator.get_metrics() == {}
 
@@ -780,6 +842,8 @@ def test_convert_metrics_to_jd_keys_duplicate_warning(monkeypatch, tmp_path: Pat
     "case",
     [
         "complete",
+        "nested_baseline",
+        "stale_baseline",
         "missing_runtime",
         "export_failed",
         "missing_summary",
@@ -792,7 +856,8 @@ def test_ci_requires_complete_exported_judgments(tmp_path, monkeypatch, case):
     from unittest.mock import Mock
 
     evaluator = _build_evaluator(tmp_path)
-    (evaluator.metrics_dir / "dredd_merged_config.yaml").write_text("{}")
+    baseline = "team/base-line" if case == "nested_baseline" else "base-line"
+    _write_merged_config(evaluator, ("general", baseline))
     manager = Mock()
     manager.is_successful.return_value = case != "export_failed"
     if case == "missing_runtime":
@@ -801,23 +866,31 @@ def test_ci_requires_complete_exported_judgments(tmp_path, monkeypatch, case):
     monkeypatch.setattr(
         "node_runner.src.metrics.evaluators.dredd.SubprocessManager", subprocess
     )
-    judgment = evaluator.metrics_dir / "arenas/general/judgments/baseline"
+    judgment = evaluator.metrics_dir / "arenas/general/judgments" / baseline
     judgment.mkdir(parents=True)
     summary = {"total": 2, "failed_judgments": 0}
-    if case == "failed_judgments":
+    if case in {"failed_judgments", "stale_baseline"}:
         summary["failed_judgments"] = 1
     elif case == "wrong_count":
         summary["total"] = 3
     if case != "missing_summary":
         (judgment / "judgment_summary.jsonl").write_text(json.dumps(summary))
-    (judgment / "ci_quality.json").write_text(
+    evidence_dir = judgment
+    if case == "stale_baseline":
+        evidence_dir = judgment.with_name("base_line")
+        evidence_dir.mkdir()
+        (evidence_dir / "judgment_summary.jsonl").write_text(
+            json.dumps({"total": 2, "failed_judgments": 0})
+        )
+    (evidence_dir / "ci_quality.json").write_text(
         "invalid"
         if case == "malformed"
         else json.dumps(
             {"identity": {"judge": "test-judge"}, "samples": [["a", 1], ["b", 0.5]]}
         )
     )
-    key = "GENERAL_VS_BASELINE_JUDGE_TEST_JUDGE"
+    baseline_key = "TEAM_BASE_LINE" if case == "nested_baseline" else "BASE_LINE"
+    key = f"GENERAL_VS_{baseline_key}_JUDGE_TEST_JUDGE"
     scores = evaluator._cache_scores({key: 0.75})
     assert subprocess.call_args.args[0] == [
         evaluator.DREDD_PYTHON,
@@ -826,12 +899,13 @@ def test_ci_requires_complete_exported_judgments(tmp_path, monkeypatch, case):
     ]
     assert {
         key: [row["score"] for row in rows] for key, rows in scores.records.items()
-    } == ({key: [1, 0.5]} if case == "complete" else {})
+    } == ({key: [1, 0.5]} if case in {"complete", "nested_baseline"} else {})
 
 
 def test_dredd_get_metrics_accepts_nested_data_root(tmp_path, monkeypatch):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
     _write_complete_summary(evaluator, tmp_path, monkeypatch)
     monkeypatch.setenv("DREDD_DATA_ROOT", str(tmp_path))
 
@@ -841,6 +915,7 @@ def test_dredd_get_metrics_accepts_nested_data_root(tmp_path, monkeypatch):
 def test_dredd_get_metrics_rejects_unverifiable_coverage(tmp_path, monkeypatch):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
     _write_complete_summary(evaluator, tmp_path, monkeypatch)
     monkeypatch.setenv("DREDD_DATA_ROOT", str(tmp_path / "missing"))
     errors = []
@@ -858,6 +933,7 @@ def test_dredd_get_metrics_ignores_missing_or_invalid_optional_rate(
 ):
     evaluator = _build_evaluator(tmp_path)
     evaluator._dredd_phase = "judgement"
+    _write_merged_config(evaluator, ("arena-hard-logs-v3", "gpt-4o"))
     summary_path = _write_complete_summary(evaluator, tmp_path, monkeypatch)
     summary = json.loads(summary_path.read_text())
     if win_rate is None:

@@ -17,7 +17,11 @@ from node_runner.src.config_model import (
 from node_runner.src.config_model import (
     ModelInfoConfig as ModelInfo,
 )
-from node_runner.src.metrics.evaluators.obm import ObmEvaluator
+from node_runner.src.metrics.evaluators.obm import (
+    NewObmEvaluator,
+    NewObmJudgedEvaluator,
+    ObmEvaluator,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -477,6 +481,42 @@ class TestObmEvaluatorConfigNormalization:
 
 
 class TestObmEvaluatorMetricsCollection:
+    @pytest.mark.parametrize(
+        "evaluator_cls", [ObmEvaluator, NewObmEvaluator, NewObmJudgedEvaluator]
+    )
+    @pytest.mark.parametrize("encoded", [False, True])
+    @pytest.mark.parametrize("failure", [{"error": True}, {"cancelled": True}])
+    @pytest.mark.parametrize("failed_last", [False, True])
+    def test_parse_metrics_uses_latest_resumed_dataset_result(
+        self,
+        tmp_path: Path,
+        failure: dict,
+        failed_last: bool,
+        encoded: bool,
+        evaluator_cls,
+    ) -> None:
+        failed = {"name": "resumed", **failure}
+        success = {
+            "name": "resumed",
+            "metric": {"name": "accuracy", "value": 0.5},
+        }
+        entries = [success, failed] if failed_last else [failed, success]
+        entries.insert(1, {"name": "other", "error": True})
+        metrics_file = tmp_path / METRICS_JSONL_FILENAME
+        content = "\n".join(map(json.dumps, entries))
+        evaluator = evaluator_cls()
+        if encoded:
+            metrics_file = encoded_path(metrics_file)
+            evaluator._write_obm_encoded_file(metrics_file, content)
+        else:
+            metrics_file.write_text(content, encoding="utf-8")
+
+        expected = {"other": "failed"}
+        expected.update(
+            {"resumed": "failed"} if failed_last else {"resumed/accuracy": 0.5}
+        )
+        assert evaluator._parse_metrics(str(metrics_file)) == expected
+
     def test_parse_metrics_success(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -516,6 +556,32 @@ class TestObmEvaluatorMetricsCollection:
 
         out = evaluator._parse_metrics(str(metrics_file))
         assert out == {}
+
+    @pytest.mark.parametrize("latest_failed", [False, True])
+    def test_parse_metrics_uses_latest_retry_with_extra_metrics(
+        self, tmp_path: Path, latest_failed: bool
+    ) -> None:
+        evaluator = ObmEvaluator()
+        successful = {
+            "name": "gpqa",
+            "metric": {
+                "name": "accuracy/pass@16",
+                "value": 0.9,
+                "extra_metrics": [{"name": "accuracy/mean@16", "value": 0.7}],
+            },
+        }
+        failed = {"name": "gpqa", "error": True}
+        entries = [successful, failed] if latest_failed else [failed, successful]
+        metrics_file = tmp_path / METRICS_JSONL_FILENAME
+        metrics_file.write_text("\n".join(json.dumps(entry) for entry in entries))
+
+        out = evaluator._parse_metrics(str(metrics_file))
+
+        assert out == (
+            {"gpqa": "failed"}
+            if latest_failed
+            else {"gpqa/accuracy/pass@16": 0.9, "gpqa/accuracy/mean@16": 0.7}
+        )
 
     def test_parse_metrics_reports_cancelled_and_skips_missing_name_or_metric(
         self, tmp_path: Path
@@ -750,7 +816,8 @@ class TestObmEvaluatorMetricsCollection:
         called = {"start": 0, "wait": 0, "log": 0}
 
         class _SP:
-            def __init__(self, cmd, log_file, cwd, env):
+            def __init__(self, cmd, log_file, cwd, env, timeout=None):
+                assert timeout == 86400
                 self.cmd = cmd
 
             def start(self):

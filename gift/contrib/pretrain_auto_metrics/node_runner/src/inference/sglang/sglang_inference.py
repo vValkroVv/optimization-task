@@ -31,11 +31,13 @@ class SglangInference:
         nnodes: int,
         node_rank: int,
         dist_init_address: str,
+        base_gpu_id: int | None = None,
     ):
         self.hf_checkpoint_path = hf_checkpoint_path
         self.inference_config = inference_config
         self.log_profile = log_profile
         self.url = url
+        self.base_gpu_id = base_gpu_id
         self.subprocess_manager: Optional[SubprocessManager] = None
         self.inference_envs: dict[str, str] = {}
         Logger.info("Sglang inference initialized successfully")
@@ -44,6 +46,7 @@ class SglangInference:
         dist_init_args: list[str] = []
         if nnodes != 1:
             multinode_args = ["--nnodes", str(nnodes), "--node-rank", str(node_rank)]
+        if nnodes != 1 or base_gpu_id is not None:
             dist_init_args = ["--dist-init-addr", dist_init_address]
         self.bash_cmd_list = [
             "/home/user/sglang/bin/python",
@@ -58,6 +61,7 @@ class SglangInference:
             *multinode_args,
             *self.inference_config.to_bash_list(),
             *dist_init_args,
+            *(["--base-gpu-id", str(base_gpu_id)] if base_gpu_id is not None else []),
         ]
         self._setup_deepgemm_cache_dir(
             self._get_dg_cache_dir(), self._get_dg_cache_dir_local()
@@ -127,7 +131,10 @@ class SglangInference:
         return Path(os.getenv("PAM_DG_CACHE_DIR", "/tmp/dg_cache"))
 
     def _get_dg_cache_dir_local(self) -> Path:
-        return Path("/home/user/dg_cache")
+        path = Path("/home/user/dg_cache")
+        if self.base_gpu_id is None:
+            return path
+        return path / f"gpu{self.base_gpu_id}"
 
     def _setup_deepgemm_cache_dir(
         self, dg_cache_dir_nfs: Path, dg_cache_dir_local: Path
@@ -208,7 +215,10 @@ class SglangInference:
 
     @property
     def inference_log_file(self) -> Path:
-        return Logger.inference_log_file_for(self.log_profile)
+        path = Logger.inference_log_file_for(self.log_profile)
+        if self.base_gpu_id is None:
+            return path
+        return path.with_name(f"{path.stem}_gpu{self.base_gpu_id}{path.suffix}")
 
     def start_inference(self) -> None:
         Logger.info(f"Starting inference with command: {self.bash_cmd_list}")
@@ -233,4 +243,4 @@ class SglangInference:
 
     def stop(self):
         if self.subprocess_manager:
-            self.subprocess_manager.graceful_stop()
+            self.subprocess_manager.kill_process_group()

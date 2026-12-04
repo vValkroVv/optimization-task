@@ -11,6 +11,7 @@ from ...logger import Logger
 from ...metrics.evaluators.interface import (
     ParallelInferenceEvaluator,
 )
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS
 from ...subprocess_pool_runner import SubprocessPoolRunner
 
 
@@ -80,6 +81,7 @@ class Tau2Evaluator(ParallelInferenceEvaluator):
             max_parallel=self.autometric_runs_config.max_parallel_domains,
             autometrics_log_file=self.log_file,
             cwd=str(self.tau2_src),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         ).run_all()
 
     def run_on_model_name(self, model_name: str) -> None:

@@ -166,7 +166,16 @@ class HuggingFaceTextDataset(IterableDataset, Stateful):
                     input = x[:-1]
                     label = x[1:]
                     positions = pos[:-1]
-                    yield {"input": input, "positions": positions}, label
+                    yield (
+                        {
+                            "input": input,
+                            "positions": positions,
+                            "pre_shift_target_counts": torch.tensor(
+                                input.numel(), dtype=torch.int64
+                            ),
+                        },
+                        label,
+                    )
 
             if not self.infinite:
                 logger.warning(f"Dataset {self.dataset_name} has run out of data")
@@ -507,7 +516,9 @@ class ChatDataset(IterableDataset, Stateful):
                     self._positions_buffer.extend(range(pad_len))
                     self._pending_input_ids = input_ids
                     self._pending_label_ids = label_ids
-                    yield self._flush_buffers()
+                    yield self._flush_buffers(
+                        num_physical_tokens=self.seq_len - pad_len
+                    )
                     # resumed generator continues here or fresh generator handles pending at top (resume path)
                     input_ids = self._pending_input_ids
                     label_ids = self._pending_label_ids
@@ -531,7 +542,7 @@ class ChatDataset(IterableDataset, Stateful):
                     self._labels_buffer.extend([IGNORE_INDEX] * pad_len)
                     self._positions_buffer.extend(range(pad_len))
 
-                yield self._flush_buffers()
+                yield self._flush_buffers(num_physical_tokens=self.seq_len - pad_len)
 
             if not self.infinite:
                 logger.warning(f"Chat dataset '{self._dataset_id}' has run out of data")
@@ -554,15 +565,26 @@ class ChatDataset(IterableDataset, Stateful):
             f"(epoch {self._epoch})"
         )
 
-    def _flush_buffers(self):
-        """Convert buffers to tensors, clear them, and return the batch."""
+    def _flush_buffers(self, *, num_physical_tokens: int | None = None):
+        """Flush one packed sequence and reset the buffers."""
         input_tensor = torch.tensor(self._inputs_buffer, dtype=torch.long)
         label_tensor = torch.tensor(self._labels_buffer, dtype=torch.long)
         positions_tensor = torch.tensor(self._positions_buffer, dtype=torch.long)
+        if num_physical_tokens is None:
+            num_physical_tokens = input_tensor.numel()
+        token_mask = torch.arange(input_tensor.numel()) < num_physical_tokens
         self._inputs_buffer = []
         self._labels_buffer = []
         self._positions_buffer = []
-        return {"input": input_tensor, "positions": positions_tensor}, label_tensor
+        return {
+            "input": input_tensor,
+            "positions": positions_tensor,
+            "token_mask": token_mask,
+            # Chat targets are already aligned; retain the legacy row divisor.
+            "pre_shift_target_counts": (label_tensor != IGNORE_INDEX).sum(
+                dtype=torch.int64
+            ),
+        }, label_tensor
 
     def state_dict(self):
         _state_dict: dict[str, Any] = {

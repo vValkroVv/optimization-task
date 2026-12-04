@@ -28,6 +28,19 @@ def model_fits_parallelism(model_config, parallelism) -> list[Issue]:
     issues: list[Issue] = model_config.validate_parallelism(parallelism)
     tp = parallelism.tensor_parallel_degree
     ep = parallelism.expert_parallel_degree
+    if parallelism.pipeline_parallel_degree > 1 and (
+        getattr(model_config, "hidden_z_loss_eps", 0.0) != 0.0
+        or any(
+            moe.router_z_loss_coef != 0.0
+            for _, moe, _, _ in model_config.traverse(MoEConfig)
+        )
+    ):
+        issues.append(
+            Issue(
+                path="parallelism.pipeline_parallel_degree",
+                message="Router and final hidden z-loss require pipeline_parallel_degree=1.",
+            )
+        )
     if tp > 1:
         # One issue per distinct head count: the projections under an
         # attention repeat its counts.
@@ -219,11 +232,11 @@ def fp8_grouped_experts_issues(experts, *, path: str = "model.experts") -> list[
             )
         )
     if isinstance(dispatcher, HybridEPTokenDispatcherConfig):
-        if experts.dim is None or experts.dim % 512:
+        if experts.dim is None or experts.dim % 128:
             issues.append(
                 Issue(
                     path=path + ".dim",
-                    message=f"fp8 HybridEP dispatch requires dim % 512 == 0, got dim={experts.dim}",
+                    message=f"fp8 HybridEP dispatch requires dim % 128 == 0, got dim={experts.dim}",
                 )
             )
         if dispatcher.pad_multiple is None or dispatcher.pad_multiple % 128:
@@ -328,6 +341,18 @@ def model_fits_fp8(model_config, fp8, parallelism) -> list[Issue]:
                             runtime_path=issue.path,
                         )
                 issues.append(mapped)
+        elif isinstance(experts.token_dispatcher, HybridEPTokenDispatcherConfig) and (
+            experts.token_dispatcher.pad_multiple not in (None, 1)
+        ):
+            issues.append(
+                issue_for_field(
+                    experts.token_dispatcher,
+                    key="pad_multiple",
+                    path=f"model.{fqn}.token_dispatcher.pad_multiple",
+                    message="BF16 HybridEP dispatch requires pad_multiple=None or 1; "
+                    "padding is supported only with FP8 grouped GEMMs",
+                )
+            )
     unique = {}
     for issue in issues:
         unique.setdefault(
@@ -400,3 +425,80 @@ def require_model_module_fields(model_config) -> None:
     issues = model_module_field_issues(model_config)
     if issues:
         raise ValueError("; ".join(str(issue) for issue in issues))
+
+
+def packed_sft_matches_model(model_config, dataloader, validator) -> list[Issue]:
+    """Packed stored-label rows require document-isolated decoder attention."""
+    from torchtitan.config.schema.datasets.streaming.text.dataloader import (
+        StreamingTextDataLoaderConfig,
+    )
+    from torchtitan.config.schema.models.common.decoder_blocks.decoder import (
+        DecoderConfig,
+    )
+    from torchtitan.config.schema.models.common.attention.const import (
+        AttentionMaskKind,
+        MaskType,
+    )
+
+    producers = [dataloader]
+    if validator.enable:
+        producers.append(validator.dataloader)
+    if not any(
+        isinstance(producer, StreamingTextDataLoaderConfig) and producer.packed_sft
+        for producer in producers
+    ):
+        return []
+    if (
+        not isinstance(model_config, DecoderConfig)
+        or model_config.attention.attention_mask_kind != AttentionMaskKind.VARLEN
+        or model_config.attention.mask_type != MaskType.BLOCK_CAUSAL
+    ):
+        return [
+            Issue(
+                path="model.attention",
+                message="packed_sft requires Decoder VARLEN attention with BLOCK_CAUSAL masking",
+            )
+        ]
+    return []
+
+
+def sft_embedding_padding_matches_model(
+    model_config, dataloader, validator
+) -> list[Issue]:
+    """Streaming SFT must zero physical PAD slots in decoder token embeddings."""
+    from torchtitan.config.schema.components.lora import unwrap_frozen
+    from torchtitan.config.schema.datasets.streaming.text.dataloader import (
+        StreamingTextDataLoaderConfig,
+    )
+    from torchtitan.config.schema.models.common.embeddings.token_embeddings import (
+        EmbeddingConfig,
+    )
+
+    train_sft = (
+        isinstance(dataloader, StreamingTextDataLoaderConfig) and dataloader.sft_mode
+    )
+    validator_dataloader = getattr(validator, "dataloader", None)
+    validation_sft = (
+        validator.enable
+        and isinstance(validator_dataloader, StreamingTextDataLoaderConfig)
+        and validator_dataloader.sft_mode
+    )
+    if not (train_sft or validation_sft):
+        return []
+
+    token_embeddings = unwrap_frozen(getattr(model_config, "tok_embeddings", None))
+    if not isinstance(token_embeddings, EmbeddingConfig):
+        return []
+    if token_embeddings.zero_padded_inputs is True:
+        return []
+    return [
+        issue_for_field(
+            token_embeddings,
+            key="zero_padded_inputs",
+            path="model.tok_embeddings.zero_padded_inputs",
+            message=(
+                "must be true when streaming SFT is enabled so physical PAD slots "
+                "are zeroed before decoder layers"
+            ),
+        )
+    ]

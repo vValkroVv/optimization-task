@@ -10,6 +10,7 @@ include:
       - 'components/build.yml'
       - 'components/validate.yml'
       - 'components/test_templates.yml'
+      - 'components/mlspace.yml'
       - 'components/pre_commit.yml'
       - 'components/papaya.yml'
       - 'pipelines/check_submodules.yml'
@@ -26,7 +27,9 @@ variables:
   # Integration jobs run on the torchtitan image pinned in gift_docker/images.json.
   TORCHTITAN_VENV: "$CI_PROJECT_DIR/.ci-venv"
   TORCHTITAN_JS_VENV: "$CI_PROJECT_DIR/.ci-js-venv"
+  MLSPACE_CI_PYTHON: "$TORCHTITAN_JS_VENV/bin/python"
   CI_CD_SCRIPTS: "/tmp/ci-cd-$CI_JOB_ID"
+  CI_CD_REF: "main"
   PYPI_EXTRA_INDEX_PROJECT_IDS: "2577"
 
 stages:
@@ -86,6 +89,22 @@ validate:merge_request:title:
       [trainer, tests] feat: add convergence smoke test
       [BREAKING] [config] refactor: rename optimizer section
 
+# Runs without Torch; a new module cannot bypass coverage through inheritance.
+validate:muon_module_inventory:
+  extends: .test:python
+  stage: validate
+  allow_failure: false
+  before_script: []
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  script:
+    - python3 scripts/ci/muon_module_inventory.py
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_success
+
 .torchtitan:install_unit_dev:
   variables:
     UV_INDEX_PYTORCH_NIGHTLY_CU130_USERNAME: "gitlab-ci-token"
@@ -141,6 +160,24 @@ test:unit:
     - when: manual
       allow_failure: true
 
+# test:unit already runs these tests on non-draft MRs and pushes to main.
+test:muon_module_coverage:
+  extends: test:unit
+  allow_failure: false
+  variables:
+    CUDA_VISIBLE_DEVICES: ""
+  script:
+    - source "$TORCHTITAN_VENV/bin/activate"
+    - >
+      python3 -m pytest tests/unit_tests/test_muon_repository_coverage.py
+      tests/unit_tests/test_muon_module_inventory.py
+      --tb=short --junitxml=pytest-report.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TITLE =~ /(?i)^(draft:)/'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "push"'
+      when: on_success
+
 .torchtitan:integration:
   extends:
     - .test:sr008_remote
@@ -173,14 +210,27 @@ test:unit:
     - python --version
     - python -m pip install --upgrade pip uv
     - rm -rf "${CI_CD_SCRIPTS}"
-    - git clone --depth 1 --branch main https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/gigallms/ci-cd.git "${CI_CD_SCRIPTS}"
+    - git clone --depth 1 --branch "${CI_CD_REF:-main}" https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/gigallms/ci-cd.git "${CI_CD_SCRIPTS}"
     - bash "${CI_CD_SCRIPTS}/scripts/bootstrap_private_pypi.sh"
     - (cd contrib/job_submitter && uv sync --frozen --active --no-install-project)
     - uv pip install --no-deps ./contrib/job_submitter
-    - !reference [.sr008_remote_job, before_script]
+    - !reference [.mlspace:sr008_remote_job, before_script]
 
-test:integration:smoke:
-  extends: .torchtitan:integration
+.torchtitan:integration:result:
+  extends: .mlspace:result:remote
+  before_script:
+    - !reference [.torchtitan:integration, before_script]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_PROTECTED == "true"'
+      when: on_success
+      allow_failure: false
+    - when: on_success
+      allow_failure: true
+
+test:integration:smoke:submit:
+  extends:
+    - .torchtitan:integration
+    - .mlspace:submit
   needs: []
   variables:
     NGPU: "1"
@@ -193,8 +243,10 @@ test:integration:smoke:
       --output-dir "$OUTPUT_DIR"
       --artifact-dir "$TORCHTITAN_CLOUD_ARTIFACT_DIR"
 
-test:integration:features:
-  extends: .torchtitan:integration
+test:integration:features:submit:
+  extends:
+    - .torchtitan:integration
+    - .mlspace:submit
   needs: []
   variables:
     NGPU: "8"
@@ -207,8 +259,10 @@ test:integration:features:
       --output-dir "$OUTPUT_DIR"
       --artifact-dir "$TORCHTITAN_CLOUD_ARTIFACT_DIR"
 
-test:integration:features:torchcomms:
-  extends: .torchtitan:integration
+test:integration:features:torchcomms:submit:
+  extends:
+    - .torchtitan:integration
+    - .mlspace:submit
   needs: []
   variables:
     NGPU: "8"
@@ -221,8 +275,10 @@ test:integration:features:torchcomms:
       --output-dir "$OUTPUT_DIR"
       --artifact-dir "$TORCHTITAN_CLOUD_ARTIFACT_DIR"
 
-test:integration:models:
-  extends: .torchtitan:integration
+test:integration:models:submit:
+  extends:
+    - .torchtitan:integration
+    - .mlspace:submit
   needs: []
   variables:
     NGPU: "8"
@@ -235,8 +291,10 @@ test:integration:models:
       --output-dir "$OUTPUT_DIR"
       --artifact-dir "$TORCHTITAN_CLOUD_ARTIFACT_DIR"
 
-test:integration:h100:
-  extends: .torchtitan:integration
+test:integration:h100:submit:
+  extends:
+    - .torchtitan:integration
+    - .mlspace:submit
   needs: []
   variables:
     NGPU: "8"
@@ -260,6 +318,17 @@ build:docker_base:
     - uv --version
     - uv lock --project gift_docker --python python3.12 --prerelease allow
   allow_failure: true
+
+build:docker_a100:
+  extends:
+    - .build:docker_simple
+    - .rules:manual_no_mr
+  allow_failure: true
+  variables:
+    DOCKER_BUILD_EXTRA_ARGS: "--build-arg NVIDIA_GDRCOPY= --build-arg NVIDIA_IMEX_CHANNELS="
+  before_script:
+    - !reference [.build:docker_base, before_script]
+    - export IMAGE_PATH=${REGISTRY_BASE}/${CI_PROJECT_NAME}_a100:$(date +"%Y_%m_%d")_commit${CI_COMMIT_SHORT_SHA}
 
 build:papaya_docker:
   extends: .build:papaya_docker
@@ -299,3 +368,43 @@ sync_mirror:
     - if: '$CI_COMMIT_BRANCH'
       when: manual
       allow_failure: true
+
+test:integration:smoke:
+  extends:
+    - test:integration:smoke:submit
+    - .torchtitan:integration:result
+  needs:
+    - job: test:integration:smoke:submit
+      artifacts: true
+
+test:integration:features:
+  extends:
+    - test:integration:features:submit
+    - .torchtitan:integration:result
+  needs:
+    - job: test:integration:features:submit
+      artifacts: true
+
+test:integration:features:torchcomms:
+  extends:
+    - test:integration:features:torchcomms:submit
+    - .torchtitan:integration:result
+  needs:
+    - job: test:integration:features:torchcomms:submit
+      artifacts: true
+
+test:integration:models:
+  extends:
+    - test:integration:models:submit
+    - .torchtitan:integration:result
+  needs:
+    - job: test:integration:models:submit
+      artifacts: true
+
+test:integration:h100:
+  extends:
+    - test:integration:h100:submit
+    - .torchtitan:integration:result
+  needs:
+    - job: test:integration:h100:submit
+      artifacts: true

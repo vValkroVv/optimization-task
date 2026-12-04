@@ -8,23 +8,30 @@ per-expert token offsets produced by the token dispatcher.
 from typing import TYPE_CHECKING, TypeAlias
 
 import torch
+import torch.distributed._functional_collectives as funcol
 from torch import nn
 from torch.distributed.tensor import DTensor
 
 from torchtitan.config.schema.models.common.moe.experts.gmm import GroupedExpertsConfig
 from torchtitan.models.common.moe.dispatch import dispatcher_for
+
+from torchtitan.models.common.aux_loss_math import expert_hidden_z_loss
 from torchtitan.models.common.regularization import (
     AddAuxiliaryLoss,
-    aux_loss_args,
     declare_aux_loss,
+    aux_loss_args,
 )
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    DeclarativeOptimSpec,
+    MatrixSplitSpec,
+    OptimParamSpec,
+)
 
 from .swiglu import fused_swiglu
 
 if TYPE_CHECKING:
     from torchtitan.distributed.deepep.fp8_state import FP8DispatchState
-    from torchtitan.ops.float8.deep_gemm_handle import PreparedExpertWeight
 
 __all__ = ["GroupedExperts"]
 
@@ -32,41 +39,12 @@ __all__ = ["GroupedExperts"]
 _HIDDEN_Z_LOSS_KINDS = ("hidden_z_loss.w1", "hidden_z_loss.w3")
 
 
-def _routed_row_mask(
-    num_rows: int, group_sizes_E: torch.Tensor, num_tokens_E: torch.Tensor
-) -> torch.Tensor:
-    """Which rows of an expert-major layout hold a routed token.
-
-    Expert ``e`` owns ``group_sizes_E[e]`` consecutive rows, the first
-    ``num_tokens_E[e]`` of which are real; the rest, and any tail past the last
-    group, are padding. Sync-free: no host round-trip of the counts.
-    """
-    ends_E = group_sizes_E.cumsum(0)
-    rows_R = torch.arange(num_rows, device=ends_E.device)
-    # Tail rows land on the last expert past its group, so the offset check drops them.
-    expert_R = torch.searchsorted(ends_E, rows_R, right=True).clamp(
-        max=ends_E.numel() - 1
+class GroupedExperts(Module, DeclarativeOptimSpec):
+    optim_policies = (
+        OptimParamSpec("w13_E2FD", "muon", MatrixSplitSpec(1, batch_ndim=2)),
+        OptimParamSpec("w2_EDF", "muon", MatrixSplitSpec(1, batch_ndim=1)),
     )
-    offset_R = rows_R - (ends_E - group_sizes_E)[expert_R]
-    return offset_R < num_tokens_E[expert_R]
 
-
-def _masked_hidden_z_loss(
-    h_RF: torch.Tensor, row_mask_R: torch.Tensor, coef: float
-) -> torch.Tensor:
-    """``coef * logsumexp(|h|)**2`` averaged over the routed rows of ``h_RF``."""
-    # mask padding rows, calculate logsumexp with another path for torch.compile.
-    routed_RF = torch.where(row_mask_R.unsqueeze(-1), h_RF.float(), 0.0)
-    abs_RF = routed_RF.abs()
-    shift_R1 = abs_RF.detach().amax(dim=-1, keepdim=True)
-    sum_exp_R = (abs_RF - shift_R1).exp().sum(dim=-1)
-    lse_R = sum_exp_R.log() + shift_R1.squeeze(-1)
-    routed_sum = torch.where(row_mask_R, lse_R.square(), 0.0).sum()
-    # A sum over routed rows, not a mean: 0 on a rank that received none.
-    return coef * routed_sum / row_mask_R.sum().clamp(min=1)
-
-
-class GroupedExperts(Module):
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = GroupedExpertsConfig
 
@@ -99,11 +77,6 @@ class GroupedExperts(Module):
                 )
         self.num_experts = config.num_experts
         self._use_float8_grouped_gemm = config.use_float8_grouped_gemm
-        self._gfsdp_fp8_weights: (
-            tuple[PreparedExpertWeight, PreparedExpertWeight] | None
-        ) = None
-        self._gfsdp_direct_dw_slot: torch.Tensor | None = None
-        self._gfsdp_direct_dw_offsets = (0, 0)
         assert config.dim is not None, "partial GroupedExperts.Config"
         self._sparse_fused_swiglu_quant = config.sparse_fused_swiglu_quant
         self.swiglu_limit = config.swiglu_limit
@@ -113,6 +86,7 @@ class GroupedExperts(Module):
             config.w1_hidden_z_loss_coef,
             config.w3_hidden_z_loss_coef,
         )
+        self._tp_degree = 1
         for kind, coef in zip(_HIDDEN_Z_LOSS_KINDS, self._hidden_z_loss_coefs):
             if coef != 0.0:
                 declare_aux_loss(self, kind)
@@ -128,9 +102,8 @@ class GroupedExperts(Module):
             torch.empty(config.num_experts, 2, config.hidden_dim, config.dim)
         )
         if config.use_float8_grouped_gemm:
-            from torchtitan.ops.float8.grouped_gemm import GroupedGemmFp8Wrapper
-
             from torchtitan.ops.float8 import quantize_expert_weights  # noqa: F401
+            from torchtitan.ops.float8.grouped_gemm import GroupedGemmFp8Wrapper
 
             self.handle1 = GroupedGemmFp8Wrapper(num_sms=config.deep_gemm_num_sms)
             self.handle2 = GroupedGemmFp8Wrapper(num_sms=config.deep_gemm_num_sms)
@@ -177,30 +150,73 @@ class GroupedExperts(Module):
         """Where the SwiGLU adds its clamp counts; None when nothing is clamped."""
         return self.swiglu_clip_counts if self.swiglu_limit > 0.0 else None
 
+    @property
+    def needs_token_mask(self) -> bool:
+        return self.training and any(self._hidden_z_loss_coefs)
+
+    @property
+    def needs_capacity_mask(self) -> bool:
+        return self.token_dispatcher.needs_capacity_mask
+
     def _apply_hidden_z_loss(
         self,
         h_R2F: torch.Tensor,
         *,
-        group_sizes_E: torch.Tensor,
-        num_tokens_E: torch.Tensor,
+        num_tokens_per_expert: torch.Tensor,
+        num_tokens_per_expert_padded: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply the w1/w3 hidden z-loss to the fused w13 output (value unchanged).
 
-        Split as ``fused_swiglu`` splits it (gate first), spliced per half, and
-        rejoined, so downstream ops see the same tensor.
+        Compute each penalty on its half (gate first), then splice both into
+        the original fused tensor without copying its activations.
+        ``num_tokens_per_expert`` counts real rows per local expert; FP8 also
+        supplies ``num_tokens_per_expert_padded`` including alignment padding.
+        BF16 real rows form one prefix before any buffer slack.
         """
         if not self.training or not any(self._hidden_z_loss_coefs):
             return h_R2F
-        row_mask_R = _routed_row_mask(h_R2F.shape[0], group_sizes_E, num_tokens_E)
-        halves = []
+        assignment_count = num_tokens_per_expert.sum(dtype=torch.int64)
+        rows = torch.arange(h_R2F.shape[0], device=h_R2F.device, dtype=torch.int64)
+        if num_tokens_per_expert_padded is None:
+            token_mask = rows < assignment_count
+        else:
+            group_ends = num_tokens_per_expert_padded.cumsum(0, dtype=torch.int64)
+            real_ends = (
+                group_ends - num_tokens_per_expert_padded + num_tokens_per_expert
+            )
+            experts = torch.searchsorted(group_ends, rows, right=True).clamp_max(
+                real_ends.numel() - 1
+            )
+            token_mask = rows < real_ends[experts]
+        ownership_factor = 1.0
+        ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
+        if ep_mesh is not None:
+            ep_degree = ep_mesh.size()
+            ownership_factor = ep_degree / self._tp_degree
+            if ep_degree > 1:
+                assignment_count = funcol.all_reduce(
+                    assignment_count, "sum", ep_mesh.get_group()
+                )
+        output = h_R2F
         for kind, coef, half in zip(
-            _HIDDEN_Z_LOSS_KINDS, self._hidden_z_loss_coefs, h_R2F.chunk(2, dim=-1)
+            _HIDDEN_Z_LOSS_KINDS,
+            self._hidden_z_loss_coefs,
+            h_R2F.chunk(2, dim=-1),
         ):
             if coef != 0.0:
-                loss = _masked_hidden_z_loss(half, row_mask_R, coef)
-                half = AddAuxiliaryLoss.apply(half, loss, *aux_loss_args(self, kind))
-            halves.append(half)
-        return torch.cat(halves, dim=-1)
+                loss = (
+                    expert_hidden_z_loss(
+                        half,
+                        coef=coef,
+                        token_mask=token_mask,
+                        assignment_count=assignment_count,
+                    )
+                    * ownership_factor
+                )
+                output = AddAuxiliaryLoss.apply(
+                    output, loss, *aux_loss_args(self, kind)
+                )
+        return output
 
     def _experts_forward(
         self,
@@ -214,6 +230,9 @@ class GroupedExperts(Module):
         expert weights shard hidden dimensions instead; under SP, R may be a
         local token shard. Keep logical capital suffixes here to avoid encoding
         a specific parallel layout in these local tensor names.
+
+        ``num_tokens_per_expert_E`` counts retained assignments per expert;
+        BF16 expert groups have no alignment padding.
         """
         w13_E2FD, w2_EDF = self._local_expert_weights()
         offsets_E = torch.cumsum(num_tokens_per_expert_E, dim=0, dtype=torch.int32)
@@ -224,8 +243,7 @@ class GroupedExperts(Module):
         )
         h_R2F = self._apply_hidden_z_loss(
             h_R2F,
-            group_sizes_E=num_tokens_per_expert_E,
-            num_tokens_E=num_tokens_per_expert_E,
+            num_tokens_per_expert=num_tokens_per_expert_E,
         )
         clip_counts = self._clip_counts()
         h_RF = fused_swiglu(
@@ -255,18 +273,11 @@ class GroupedExperts(Module):
         )
         from torchtitan.ops.float8.triton_kernels.utils import build_m_indices
 
-        if self._gfsdp_fp8_weights is not None:
-            prepared_w13, prepared_w2 = self._gfsdp_fp8_weights
-            # Keep the original parameter edges for autograd. The GEMMs
-            # resolve the prepared values only while the GFSDP slot is live.
-            w13_E2FD, w2_EDF = self._local_expert_weights()
-        else:
-            prepared_w13 = prepared_w2 = None
-            fp8_weights = fp8_state.fp8_expert_weights
-            if fp8_weights is None:
-                # The backend had nothing to overlap the quantization with.
-                fp8_weights = self._quantize_local_expert_weights()
-            w13_E2FD, w2_EDF = fp8_weights
+        fp8_weights = fp8_state.fp8_expert_weights
+        if fp8_weights is None:
+            # The backend had nothing to overlap the quantization with.
+            fp8_weights = self._quantize_local_expert_weights()
+        w13_E2FD, w2_EDF = fp8_weights
         # ``x_RD`` is whatever the dispatcher returned: the payload, or the edge
         # carrying its gradient. See the gradient-edge note in hybridep.py.
         use_edges = fp8_state.uses_gradient_edges
@@ -288,8 +299,6 @@ class GroupedExperts(Module):
 
         # fused_swiglu_quant=False return BF16 grads, so we don't need to return edge
         fused_swiglu_quant = self._sparse_fused_swiglu_quant
-        direct_dw_slot = self._gfsdp_direct_dw_slot
-        w13_dw_offset, w2_dw_offset = self._gfsdp_direct_dw_offsets
         fc1_output, fc1_edge = self.handle1.group_gemm(
             tensor_groups=payload,
             weights=w13_E2FD,
@@ -299,9 +308,6 @@ class GroupedExperts(Module):
             tensor_groups_sizes_padded=fp8_state.padded_group_sizes_t,
             m_indices=m_indices_R,
             fp8_grad_output=use_edges and fused_swiglu_quant,
-            prepared_weight=prepared_w13,
-            direct_dw_slot=direct_dw_slot,
-            direct_dw_offset=w13_dw_offset,
         )
         clip_counts = self._clip_counts()
         if fused_swiglu_quant:
@@ -315,8 +321,8 @@ class GroupedExperts(Module):
         else:
             fc1_output = self._apply_hidden_z_loss(
                 fc1_output,
-                group_sizes_E=fp8_state.padded_group_sizes_t,
-                num_tokens_E=num_tokens_per_expert_E,
+                num_tokens_per_expert=num_tokens_per_expert_E,
+                num_tokens_per_expert_padded=fp8_state.padded_group_sizes_t,
             )
             intermediate = fused_swiglu(
                 fc1_output,
@@ -340,9 +346,6 @@ class GroupedExperts(Module):
             tensor_groups_sizes_padded=fp8_state.padded_group_sizes_t,
             m_indices=m_indices_R,
             fp8_grad_output=use_edges,
-            prepared_weight=prepared_w2,
-            direct_dw_slot=direct_dw_slot,
-            direct_dw_offset=w2_dw_offset,
         )
         if use_edges:
             fp8_state.output_fp8_edge = output_edge
@@ -354,6 +357,7 @@ class GroupedExperts(Module):
         topk_scores_BLK: torch.Tensor,
         topk_expert_ids_BLK: torch.Tensor,
         num_local_tokens_per_expert_E: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dispatch tokens to experts, compute, combine, and scatter_add.
 
@@ -375,8 +379,9 @@ class GroupedExperts(Module):
             # fp8 layout exists for these grouped GEMMs, so the two are one
             # choice, made here.
             dispatch_kwargs["use_fp8_dispatch"] = True
-            if self._gfsdp_fp8_weights is None:
-                dispatch_kwargs["expert_weights"] = self._local_expert_weights()
+            dispatch_kwargs["expert_weights"] = self._local_expert_weights()
+        if self.needs_capacity_mask and token_mask is not None:
+            dispatch_kwargs["capacity_mask_T"] = token_mask.reshape(-1)
         dispatch_result = self.token_dispatcher.dispatch(
             x_TD,
             topk_scores_TK,
@@ -398,11 +403,14 @@ class GroupedExperts(Module):
                     f"{type(self.token_dispatcher).__name__} did not produce one."
                 )
             routed_output_RD = self._fp8_experts_forward(
-                routed_input_RD, num_global_tokens_per_local_expert_e, fp8_state
+                routed_input_RD,
+                num_global_tokens_per_local_expert_e,
+                fp8_state,
             )
         else:
             routed_output_RD = self._experts_forward(
-                routed_input_RD, num_global_tokens_per_local_expert_e
+                routed_input_RD,
+                num_global_tokens_per_local_expert_e,
             )
         out_TD = self.token_dispatcher.combine(routed_output_RD, metadata, x_TD)
         # Reshaped here, under local_map: the flat (T, D) view is row-major over
@@ -416,6 +424,7 @@ class GroupedExperts(Module):
 
     def parallelize(self, parallel_dims) -> None:
         """Parallelize expert weights, then settle the dispatcher's EP mesh."""
+        self._tp_degree = parallel_dims.tp
         super().parallelize(parallel_dims)
         w13 = self.w13_E2FD
         if (

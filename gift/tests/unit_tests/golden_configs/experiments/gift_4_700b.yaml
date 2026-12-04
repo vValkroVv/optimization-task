@@ -1,6 +1,6 @@
 materialized_model:
   __type__: model:gift_3_5
-  blocks: &mapping_dfdd4e55781cfe2d
+  blocks: &mapping_2aada321c7161e60
     gdn_dense:
       __type__: transformer_block:residual
       attention: &attention_gdn_83e54ed27f6823cf
@@ -95,7 +95,7 @@ materialized_model:
       hidden_z_loss: null
       init_role: null
       layer_id: null
-      moe: &moe_token_choice_a2722292f4ecadd1
+      moe: &moe_token_choice_74625aa880f55b4e
         __type__: moe:token_choice
         experts:
           __type__: torchtitan.config.schema.models.common.moe.experts.gmm.GroupedExpertsConfig
@@ -138,6 +138,7 @@ materialized_model:
           sharding_config: null
           top_k: 8
         router_aux_loss_coef: 0.0001
+        router_balance_without_prefix: false
         router_z_loss_coef: 0.0
         sharding_config: null
         shared_experts:
@@ -160,7 +161,7 @@ materialized_model:
       sharding_config: null
     mla_moe:
       __type__: transformer_block:residual
-      attention: &attention_mla_abb6edd7252a5eee
+      attention: &attention_mla_29671946fba43ed2
         __type__: attention:mla
         dim: null
         gate:
@@ -178,6 +179,7 @@ materialized_model:
           init_role: null
           param_init: null
           sharding_config: null
+        kv_latent_hidden_z_loss_abs_zero_grad: 0
         kv_latent_hidden_z_loss_coef: 0.0
         kv_lora_rank: 512
         kv_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
@@ -185,6 +187,7 @@ materialized_model:
         mscale: 1.0
         n_heads: 64
         param_init: null
+        q_latent_hidden_z_loss_abs_zero_grad: 0
         q_latent_hidden_z_loss_coef: 0.0
         q_lora_rank: 1536
         q_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
@@ -209,14 +212,14 @@ materialized_model:
       hidden_z_loss: null
       init_role: null
       layer_id: null
-      moe: *moe_token_choice_a2722292f4ecadd1
+      moe: *moe_token_choice_74625aa880f55b4e
       param_init: null
       post_attn_norm: *norm_gated_rmsnorm_8c9c6f66871453ce
       post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
       sharding_config: null
     mtp:
       __type__: transformer_block:residual
-      attention: *attention_mla_abb6edd7252a5eee
+      attention: *attention_mla_29671946fba43ed2
       attention_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
       attn_residual_scale: null
       dim: null
@@ -234,6 +237,7 @@ materialized_model:
   converters: []
   dim: 7168
   hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
   hidden_z_loss_patterns: &mapping_5a885be4fc9cce82
     layers.*.attention.kv_latent: 0.0
     layers.*.attention.q_latent: 0.0
@@ -311,7 +315,7 @@ materialized_model:
   init_role: null
   layers:
   - __type__: transformer_block:residual
-    attention: &attention_gdn_fe62b6fe2313d0b1
+    attention: &attention_gdn_19d6343b29120787
       __type__: attention:gdn
       allow_neg_eigval: false
       ba_proj:
@@ -404,6 +408,7 @@ materialized_model:
           bias: false
           hidden_z_loss:
             __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+            abs_zero_grad: 0
             coef: 0.0
             'on': output
           in_features: 7168
@@ -458,7 +463,7 @@ materialized_model:
       zero_centered: false
     attn_residual_scale: null
     dim: 7168
-    feed_forward: &feed_forward_swiglu_b4d27aff2c36e0d1
+    feed_forward: &feed_forward_swiglu_2cb8b022f5bab73a
       __type__: feed_forward:swiglu
       dense_fused_swiglu_quant: true
       dim: 7168
@@ -474,6 +479,7 @@ materialized_model:
         bias: false
         hidden_z_loss:
           __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+          abs_zero_grad: 0
           coef: 0.0
           'on': output
         in_features: 7168
@@ -507,6 +513,7 @@ materialized_model:
         bias: false
         hidden_z_loss:
           __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+          abs_zero_grad: 0
           coef: 0.0
           'on': output
         in_features: 7168
@@ -552,11 +559,11 @@ materialized_model:
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
-    feed_forward: *feed_forward_swiglu_b4d27aff2c36e0d1
+    feed_forward: *feed_forward_swiglu_2cb8b022f5bab73a
     ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     ffn_residual_scale: null
     hidden_z_loss: null
@@ -568,11 +575,11 @@ materialized_model:
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
-    feed_forward: *feed_forward_swiglu_b4d27aff2c36e0d1
+    feed_forward: *feed_forward_swiglu_2cb8b022f5bab73a
     ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     ffn_residual_scale: null
     hidden_z_loss: null
@@ -584,7 +591,7 @@ materialized_model:
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: &attention_mla_f7088be1d3e474bd
+    attention: &attention_mla_b0c76de1265d42f7
       __type__: attention:mla
       dim: 7168
       gate:
@@ -602,6 +609,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm:
@@ -620,6 +628,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 64
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm:
@@ -725,7 +734,7 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 3
-    moe: &moe_token_choice_b204ea1013a3d688
+    moe: &moe_token_choice_cf26e64eea1d3109
       __type__: moe:token_choice
       experts:
         __type__: torchtitan.config.schema.models.common.moe.experts.gmm.GroupedExpertsConfig
@@ -776,6 +785,7 @@ materialized_model:
         sharding_config: null
         top_k: 8
       router_aux_loss_coef: 0.0001
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -794,6 +804,7 @@ materialized_model:
           bias: false
           hidden_z_loss:
             __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+            abs_zero_grad: 0
             coef: 0.0
             'on': output
           in_features: 7168
@@ -827,6 +838,7 @@ materialized_model:
           bias: false
           hidden_z_loss:
             __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+            abs_zero_grad: 0
             coef: 0.0
             'on': output
           in_features: 7168
@@ -845,7 +857,7 @@ materialized_model:
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -855,13 +867,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 4
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -871,13 +883,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 5
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -887,13 +899,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 6
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -903,13 +915,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 7
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -919,13 +931,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 8
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -935,13 +947,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 9
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -951,13 +963,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 10
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -967,13 +979,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 11
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -983,13 +995,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 12
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -999,13 +1011,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 13
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1015,13 +1027,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 14
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1031,13 +1043,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 15
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1047,13 +1059,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 16
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1063,13 +1075,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 17
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1079,13 +1091,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 18
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1095,13 +1107,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 19
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1111,13 +1123,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 20
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1127,13 +1139,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 21
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1143,13 +1155,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 22
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1159,13 +1171,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 23
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1175,13 +1187,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 24
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1191,13 +1203,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 25
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1207,13 +1219,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 26
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1223,13 +1235,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 27
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1239,13 +1251,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 28
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1255,13 +1267,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 29
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1271,13 +1283,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 30
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1287,13 +1299,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 31
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1303,13 +1315,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 32
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1319,13 +1331,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 33
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1335,13 +1347,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 34
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1351,13 +1363,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 35
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1367,13 +1379,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 36
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1383,13 +1395,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 37
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1399,13 +1411,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 38
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1415,13 +1427,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 39
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1431,13 +1443,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 40
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1447,13 +1459,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 41
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1463,13 +1475,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 42
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1479,13 +1491,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 43
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1495,13 +1507,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 44
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1511,13 +1523,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 45
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1527,13 +1539,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 46
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1543,13 +1555,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 47
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1559,13 +1571,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 48
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1575,13 +1587,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 49
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1591,13 +1603,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 50
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1607,13 +1619,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 51
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1623,13 +1635,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 52
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1639,13 +1651,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 53
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1655,13 +1667,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 54
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1671,13 +1683,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 55
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1687,13 +1699,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 56
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1703,13 +1715,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 57
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1719,13 +1731,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 58
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1735,13 +1747,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 59
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1751,13 +1763,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 60
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1767,13 +1779,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 61
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_gdn_fe62b6fe2313d0b1
+    attention: *attention_gdn_19d6343b29120787
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1783,13 +1795,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 62
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_f7088be1d3e474bd
+    attention: *attention_mla_b0c76de1265d42f7
     attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
     attn_residual_scale: null
     dim: 7168
@@ -1799,7 +1811,7 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 63
-    moe: *moe_token_choice_b204ea1013a3d688
+    moe: *moe_token_choice_cf26e64eea1d3109
     param_init: null
     post_attn_norm: *norm_gated_rmsnorm_779cde7873615bee
     post_ffn_norm: *norm_gated_rmsnorm_873ebb73a4c03097
@@ -1822,13 +1834,14 @@ materialized_model:
     sharding_config: null
   mtp:
     __type__: torchtitan.config.schema.models.common.decoder_blocks.mtp.MTPConfig
+    draft_input_postnorm: false
     hidden_z_loss: null
     init_role: ''
     layers:
     - __type__: torchtitan.config.schema.models.common.decoder_blocks.mtp.MTPBlockConfig
       block:
         __type__: transformer_block:residual
-        attention: *attention_mla_f7088be1d3e474bd
+        attention: *attention_mla_b0c76de1265d42f7
         attention_norm: *norm_gated_rmsnorm_873ebb73a4c03097
         attn_residual_scale: null
         dim: 7168
@@ -1930,21 +1943,24 @@ materialized_model:
     hidden_z_loss: null
     init_role: embedding
     num_embeddings: 128256
+    padding_idx: null
     param_init:
       weight:
         __type__: param_init:normal
         mean: 0.0
         std: 0.006
     sharding_config: null
+    zero_padded_inputs: false
   vocab_size: 128256
 model:
   __type__: torchtitan.config.sections.ModelSection
   config:
     __type__: model:gift_3_5
-    blocks: *mapping_dfdd4e55781cfe2d
+    blocks: *mapping_2aada321c7161e60
     converters: []
     dim: 7168
     hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
     hidden_z_loss_patterns: *mapping_5a885be4fc9cce82
     init: *InitPolicy_8c8e71fda93eff74
     init_role: null
@@ -1977,6 +1993,7 @@ model:
       sharding_config: null
     mtp:
       __type__: torchtitan.config.schema.models.common.decoder_blocks.mtp.MTPConfig
+      draft_input_postnorm: false
       hidden_z_loss: null
       init_role: null
       layers:
@@ -2013,15 +2030,9 @@ trainer:
     early_stop: false
     memory_budget: 0.5
     mode: full
-    module_modes: []
     per_op_sac_force_recompute_mm_shapes_by_fqns:
     - moe.router.gate
     preserve_rng_state: true
-    selective_save:
-    - mm_half
-    - attn
-    - comm
-    - other
     visualize_memory_budget_pareto: false
   callbacks: {}
   checkpoint:
@@ -2060,8 +2071,8 @@ trainer:
     backend: inductor
     components:
     - loss
-    cudagraph_exclude_blocks: []
     enable: true
+    recompile_limit: null
   dataloader:
     __type__: dataloader:hf_text
     dataset: c4
@@ -2098,18 +2109,19 @@ trainer:
     loss_weights:
     - 0.1
     num_chunks: 8
-    num_chunks_on_monitoring_steps: null
+    z_loss_eps: 0.0
   lr_scheduler:
     __type__: torchtitan.config.schema.components.lr_scheduler.LRSchedulersContainerConfig
     decay_ratio: null
     decay_type: linear
     min_lr_factor: 0.0
     total_steps: null
+    warmup_start_factor: null
     warmup_steps: 2000
   metrics:
     __type__: torchtitan.config.schema.components.metrics.MetricsProcessorConfig
     disable_color_printing: false
-    enable_tensorboard: false
+    enable_tensorboard: true
     enable_wandb: false
     log_freq: 10
     save_for_all_ranks: false
@@ -2142,10 +2154,6 @@ trainer:
     fsdp_reshard_after_forward: default
     full_dtensor: false
     gfsdp_match_fsdp2_init: false
-    gfsdp_reuse_bf16_expert_weights: false
-    gfsdp_row_owner_embeddings: false
-    gfsdp_split_layer0_ffn: false
-    gfsdp_split_mtp_ffn: false
     module_fqns_per_model_part: null
     pipeline_parallel_balancing: layer_count
     pipeline_parallel_degree: 1
@@ -2164,14 +2172,15 @@ trainer:
     __type__: torchtitan.config.schema.tools.profiler.ProfilerConfig
     enable_memory_snapshot: false
     enable_profiling: false
+    memory_end_step: 5
+    memory_start_step: 1
+    profile_all_ranks: false
     profile_freq: 10
-    profile_ranks: null
     profiler_active: 1
     profiler_repeat: null
     profiler_skip_first: null
     profiler_skip_first_wait: null
     profiler_warmup: 3
-    record_shapes: true
     save_memory_snapshot_folder: profiling/memory_snapshot
     save_traces_folder: profiling/traces
     trace_post_processor: null

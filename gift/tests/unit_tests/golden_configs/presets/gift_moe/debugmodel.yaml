@@ -1,9 +1,9 @@
 materialized_model:
   __type__: model:gift_moe
-  blocks: &mapping_e7b20df742c83bf0
+  blocks: &mapping_000b2947b0209791
     mla_dense:
       __type__: transformer_block:residual
-      attention: &attention_mla_10172da637949b2f
+      attention: &attention_mla_58f62ed33c97eb82
         __type__: attention:mla
         dim: null
         gate: null
@@ -15,6 +15,7 @@ materialized_model:
           init_role: null
           param_init: null
           sharding_config: null
+        kv_latent_hidden_z_loss_abs_zero_grad: 0
         kv_latent_hidden_z_loss_coef: 0.0
         kv_lora_rank: 512
         kv_norm: &norm_rmsnorm_420c6f4a5f3651c1
@@ -30,6 +31,7 @@ materialized_model:
         mscale: 1.0
         n_heads: 16
         param_init: null
+        q_latent_hidden_z_loss_abs_zero_grad: 0
         q_latent_hidden_z_loss_coef: 0.0
         q_lora_rank: 0
         q_norm: null
@@ -74,7 +76,7 @@ materialized_model:
       sharding_config: null
     mla_moe:
       __type__: transformer_block:residual
-      attention: *attention_mla_10172da637949b2f
+      attention: *attention_mla_58f62ed33c97eb82
       attention_norm: *norm_rmsnorm_420c6f4a5f3651c1
       attn_residual_scale: null
       dim: null
@@ -126,6 +128,7 @@ materialized_model:
           sharding_config: null
           top_k: 3
         router_aux_loss_coef: 0.0001
+        router_balance_without_prefix: false
         router_z_loss_coef: 0.0
         sharding_config: null
         shared_experts:
@@ -149,6 +152,7 @@ materialized_model:
   converters: []
   dim: 256
   hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
   hidden_z_loss_patterns: {}
   init: &InitPolicy_ae624e1b36525ebb
     __type__: torchtitan.config.schema.models.common.init_policy.InitPolicy
@@ -195,7 +199,7 @@ materialized_model:
   init_role: null
   layers:
   - __type__: transformer_block:residual
-    attention: &attention_mla_89043bb4dad7f627
+    attention: &attention_mla_9513487e6c655d61
       __type__: attention:mla
       dim: 256
       gate: null
@@ -207,6 +211,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm:
@@ -226,6 +231,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -379,7 +385,7 @@ materialized_model:
     post_ffn_norm: null
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_89043bb4dad7f627
+    attention: *attention_mla_9513487e6c655d61
     attention_norm: *norm_rmsnorm_98e7752e8c417631
     attn_residual_scale: null
     dim: 256
@@ -389,7 +395,7 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 1
-    moe: &moe_token_choice_7f09552be93a1b09
+    moe: &moe_token_choice_91488ea1b5e73105
       __type__: moe:token_choice
       experts:
         __type__: torchtitan.config.schema.models.common.moe.experts.gmm.GroupedExpertsConfig
@@ -445,6 +451,7 @@ materialized_model:
         sharding_config: null
         top_k: 3
       router_aux_loss_coef: 0.0001
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -508,7 +515,7 @@ materialized_model:
     post_ffn_norm: null
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_89043bb4dad7f627
+    attention: *attention_mla_9513487e6c655d61
     attention_norm: *norm_rmsnorm_98e7752e8c417631
     attn_residual_scale: null
     dim: 256
@@ -518,13 +525,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 2
-    moe: *moe_token_choice_7f09552be93a1b09
+    moe: *moe_token_choice_91488ea1b5e73105
     param_init: null
     post_attn_norm: null
     post_ffn_norm: null
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_89043bb4dad7f627
+    attention: *attention_mla_9513487e6c655d61
     attention_norm: *norm_rmsnorm_98e7752e8c417631
     attn_residual_scale: null
     dim: 256
@@ -534,13 +541,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 3
-    moe: *moe_token_choice_7f09552be93a1b09
+    moe: *moe_token_choice_91488ea1b5e73105
     param_init: null
     post_attn_norm: null
     post_ffn_norm: null
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_89043bb4dad7f627
+    attention: *attention_mla_9513487e6c655d61
     attention_norm: *norm_rmsnorm_98e7752e8c417631
     attn_residual_scale: null
     dim: 256
@@ -550,13 +557,13 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 4
-    moe: *moe_token_choice_7f09552be93a1b09
+    moe: *moe_token_choice_91488ea1b5e73105
     param_init: null
     post_attn_norm: null
     post_ffn_norm: null
     sharding_config: null
   - __type__: transformer_block:residual
-    attention: *attention_mla_89043bb4dad7f627
+    attention: *attention_mla_9513487e6c655d61
     attention_norm: *norm_rmsnorm_98e7752e8c417631
     attn_residual_scale: null
     dim: 256
@@ -566,7 +573,7 @@ materialized_model:
     hidden_z_loss: null
     init_role: ''
     layer_id: 5
-    moe: *moe_token_choice_7f09552be93a1b09
+    moe: *moe_token_choice_91488ea1b5e73105
     param_init: null
     post_attn_norm: null
     post_ffn_norm: null
@@ -608,21 +615,24 @@ materialized_model:
     hidden_z_loss: null
     init_role: embedding
     num_embeddings: 2048
+    padding_idx: null
     param_init:
       weight:
         __type__: param_init:normal
         mean: 0.0
         std: 0.006
     sharding_config: null
+    zero_padded_inputs: false
   vocab_size: 2048
 model:
   __type__: torchtitan.config.sections.ModelSection
   config:
     __type__: model:gift_moe
-    blocks: *mapping_e7b20df742c83bf0
+    blocks: *mapping_000b2947b0209791
     converters: []
     dim: 256
     hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
     hidden_z_loss_patterns: {}
     init: *InitPolicy_ae624e1b36525ebb
     init_role: null

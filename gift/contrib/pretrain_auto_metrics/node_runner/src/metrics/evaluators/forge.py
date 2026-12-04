@@ -14,7 +14,7 @@ from ...logger import Logger
 from ...metrics.evaluators.interface import (
     ParallelInferenceEvaluator,
 )
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 
 class ForgeEvaluator(ParallelInferenceEvaluator):
@@ -102,6 +102,7 @@ class ForgeEvaluator(ParallelInferenceEvaluator):
             str(self.forge_root),
             f"FORGE {model_name}",
             self._build_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         sm.start()
         sm.wait_for_completion()

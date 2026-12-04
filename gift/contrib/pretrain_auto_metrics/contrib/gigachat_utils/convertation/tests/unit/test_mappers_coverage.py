@@ -520,6 +520,7 @@ class TestBuildMonolithFromMixedGigafsdpState:
                                 "config": {
                                     "content": {
                                         "model_type": "gigar",
+                                        "attention_type": "LlamaPackedAttention",
                                         "hidden_size": 64,
                                         "num_attention_heads": 4,
                                         "num_key_value_heads": 4,

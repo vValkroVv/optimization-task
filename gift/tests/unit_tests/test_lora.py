@@ -11,6 +11,8 @@ from tests.unit_tests.config_helpers import load_model_spec
 from torchtitan.components.lora import _get_lora_cls, LoRAConverter
 from torchtitan.models.common.nn_modules import Linear
 
+from tests.utils import make_batch_metadata
+
 
 def test_lora_model_builds():
     """LoRA debug model builds, has trainable adapters and frozen base."""
@@ -72,7 +74,10 @@ def test_lora_forward():
     vocab_size = model_spec.model.vocab_size
     batch_size, seq_len = 2, 16
     tokens = torch.randint(0, vocab_size, (batch_size, seq_len))
-    output = model(tokens)
+    output = model(
+        tokens,
+        batch_metadata=make_batch_metadata(tokens),
+    )
     assert output.shape == (batch_size, seq_len, vocab_size)
 
 

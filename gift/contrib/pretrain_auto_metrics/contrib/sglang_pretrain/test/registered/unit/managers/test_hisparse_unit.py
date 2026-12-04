@@ -746,6 +746,7 @@ class TestHiSparseUnit(unittest.TestCase):
         from sglang.srt.disaggregation.decode import DecodePreallocQueue
 
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.pp_size = 1
         queue.req_to_token_pool = self.req_to_token_pool
         queue.token_to_kv_pool_allocator = self.allocator
         queue.tree_cache = SimpleNamespace(

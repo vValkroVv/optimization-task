@@ -223,6 +223,25 @@ class ObserverState:
                 return MappingProxyType(state)
         return MappingProxyType({})
 
+    def request_optimizer_metrics(self, parameters: Mapping[torch.Tensor, int]) -> None:
+        """Request transient sufficient statistics for this sampled update only."""
+        for optimizer in self._optimizers:
+            request = getattr(optimizer, "request_metrics", None)
+            if request is not None:
+                request(parameters, step=self.step)
+
+    def optimizer_metrics(
+        self, param: torch.Tensor, *, num_segments: int = 1
+    ) -> Mapping[str, Any]:
+        """Read actual-update statistics, never reconstructed optimizer history."""
+        for optimizer in self._optimizers:
+            read = getattr(optimizer, "parameter_metrics", None)
+            if read is not None:
+                result = read(param, num_segments=num_segments)
+                if result:
+                    return result
+        return MappingProxyType({})
+
     # -- the only ways to act ---------------------------------------------- #
 
     def record(self, name: str, value: Any, reduce: Any = None) -> None:

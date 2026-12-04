@@ -41,6 +41,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import (
     create_load_snapshot_reader,
     is_load_aware_method,
+    should_use_zmq,
 )
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
@@ -81,6 +82,7 @@ class LoadBalanceMethod(Enum):
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
     PREFIX_AFFINITY = auto()
+    STICKY_LEAST_LOADED = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -92,38 +94,126 @@ class LoadBalanceMethod(Enum):
 
 
 class DPBudget:
+    LOAD_TTL = 10.0
+
     def __init__(self, dp_size: int):
         self.dp_size = dp_size
         self.total_requests = [0] * dp_size
         self.total_tokens = [0] * dp_size
         self.last_timestamp = [0.0] * dp_size
+        self.last_update = [0.0] * dp_size
+        self.last_report_seq = [0] * dp_size
+        self.sent_requests = [0] * dp_size
+        self.sent_tokens = [0] * dp_size
+        self.receiver_id = [""] * dp_size
+        self.retired_receiver_ids = [set() for _ in range(dp_size)]
+        self.next_rank = 0
 
     def update_budget(self, loads):
-        """Update budget from shm snapshots, skipping stale reads."""
         for load in loads:
-            if load.timestamp == self.last_timestamp[load.dp_rank]:
+            rank = load.dp_rank
+            if not 0 <= rank < self.dp_size or load.timestamp <= 0:
                 continue
-            self.last_timestamp[load.dp_rank] = load.timestamp
-            self.total_requests[load.dp_rank] = (
-                load.num_running_reqs + load.num_waiting_reqs
+            if load.dp_receiver_id in self.retired_receiver_ids[rank]:
+                continue
+            if load.dp_receiver_id != self.receiver_id[rank]:
+                if self.receiver_id[rank]:
+                    self.retired_receiver_ids[rank].add(self.receiver_id[rank])
+                # Old-generation messages cannot acknowledge new-generation reservations.
+                self.sent_requests[rank] = 0
+                self.sent_tokens[rank] = 0
+                self.last_timestamp[rank] = 0.0
+                self.last_report_seq[rank] = 0
+                self.receiver_id[rank] = load.dp_receiver_id
+            if load.dp_report_seq:
+                if load.dp_report_seq <= self.last_report_seq[rank]:
+                    continue
+            elif load.timestamp <= self.last_timestamp[rank]:
+                continue
+            self.last_report_seq[rank] = load.dp_report_seq
+            self.last_timestamp[rank] = load.timestamp
+            self.last_update[rank] = time.monotonic()
+            self.total_requests[rank] = (
+                load.num_running_reqs
+                + load.num_waiting_reqs
+                + load.dp_pending_requests
+                + max(0, self.sent_requests[rank] - load.dp_received_requests)
             )
-            self.total_tokens[load.dp_rank] = load.num_total_tokens
+            self.total_tokens[rank] = (
+                load.num_total_tokens
+                + load.dp_pending_tokens
+                + max(0, self.sent_tokens[rank] - load.dp_received_tokens)
+            )
 
-    def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
-        if method == LoadBalanceMethod.TOTAL_REQUESTS:
-            target_rank = self.total_requests.index(min(self.total_requests))
-        elif method == LoadBalanceMethod.TOTAL_TOKENS:
-            # Use total_requests as a tie-breaker when total_tokens are equal
-            target_rank = min(
-                range(self.dp_size),
-                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
-            )
-        else:
+    def reserve(self, rank: int, tokens: int):
+        self.sent_requests[rank] += 1
+        self.sent_tokens[rank] += tokens
+        self.total_requests[rank] += 1
+        self.total_tokens[rank] += tokens
+
+    def dispatch(
+        self, method: LoadBalanceMethod, estimated_tokens: int = 0, active=None
+    ):
+        if method not in (
+            LoadBalanceMethod.TOTAL_REQUESTS,
+            LoadBalanceMethod.TOTAL_TOKENS,
+        ):
             return None
-
-        # Increment the load of that worker by one as a heuristic
-        self.total_requests[target_rank] += 1
-        self.total_tokens[target_rank] += estimated_tokens
+        # Preserve the existing all-ranks fallback during a complete elastic outage.
+        if active is not None and not any(active):
+            active = None
+        all_active = active is None or all(active)
+        ranks = (
+            range(self.dp_size)
+            if all_active
+            else [rank for rank in range(self.dp_size) if active[rank]]
+        )
+        if not ranks:
+            return None
+        oldest = (
+            min(self.last_update)
+            if all_active
+            else min(self.last_update[rank] for rank in ranks)
+        )
+        if oldest <= 0 or time.monotonic() - oldest > self.LOAD_TTL:
+            target_rank = (
+                self.next_rank
+                if all_active
+                else next((rank for rank in ranks if rank >= self.next_rank), ranks[0])
+            )
+        elif all_active and method == LoadBalanceMethod.TOTAL_REQUESTS:
+            least = min(self.total_requests)
+            try:
+                target_rank = self.total_requests.index(least, self.next_rank)
+            except ValueError:
+                target_rank = self.total_requests.index(least, 0, self.next_rank)
+        else:
+            loads = (
+                self.total_tokens
+                if method == LoadBalanceMethod.TOTAL_TOKENS
+                else self.total_requests
+            )
+            target_rank = ranks[0]
+            best = loads[target_rank]
+            best_requests = self.total_requests[target_rank]
+            for rank in ranks:
+                load = loads[rank]
+                requests = self.total_requests[rank]
+                if load < best or (
+                    load == best
+                    and (
+                        requests < best_requests
+                        or (
+                            requests == best_requests
+                            and target_rank < self.next_rank <= rank
+                        )
+                    )
+                ):
+                    target_rank, best, best_requests = rank, load, requests
+        self.next_rank = target_rank + 1
+        if self.next_rank == self.dp_size:
+            self.next_rank = 0
+        self.reserve(target_rank, estimated_tokens)
         return target_rank
 
 
@@ -159,6 +249,7 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
             LoadBalanceMethod.PREFIX_AFFINITY: self.prefix_affinity_scheduler,
+            LoadBalanceMethod.STICKY_LEAST_LOADED: self.sticky_least_loaded_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = is_load_aware_method(
@@ -177,12 +268,16 @@ class DataParallelController:
 
         # Load balance budget
         self.dp_budget = DPBudget(server_args.dp_size)
+        self._sticky_dp_ranks: dict[str, int] = {}
         self.load_snapshot_reader = create_load_snapshot_reader(
             server_args,
             port_args,
             caller="DataParallelController",
         )
         self._last_refresh_time = 0.0
+        self.poll_loads_on_idle = (
+            self.refresh_load_budget_on_dispatch and should_use_zmq(server_args)
+        )
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()
@@ -231,16 +326,7 @@ class DataParallelController:
         self.status = ranks.status
 
     def refresh_load_budget(self):
-        # Throttle to at most once per 20ms.  When a burst of requests
-        # arrives, dispatching_with_trace() calls this before every
-        # dispatch.  Each call reads the latest scheduler snapshot and
-        # overwrites the speculative +1 increments that DPBudget.dispatch()
-        # added for previously dispatched requests in this burst.  Without
-        # throttling, the budget resets to the (stale) scheduler-reported
-        # value on every request, causing the entire burst to land on a
-        # single DP rank.  The 20ms interval lets the burst complete
-        # using speculative counters, then refreshes from the real
-        # scheduler load for the next batch.
+        # Read shared snapshots at most once per 20ms; reservations survive until acknowledged.
         now = time.perf_counter()
         if now - self._last_refresh_time < 0.02:
             return
@@ -644,19 +730,23 @@ class DataParallelController:
         self.workers[target_rank].send_pyobj(req)
 
     def total_requests_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
-            return
-        target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        self.workers[target_worker].send_pyobj(req)
+        self._dispatch_by_load(req, LoadBalanceMethod.TOTAL_REQUESTS)
 
     def total_tokens_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
+        self._dispatch_by_load(req, LoadBalanceMethod.TOTAL_TOKENS)
+
+    def _dispatch_by_load(self, req: Req, method: LoadBalanceMethod):
+        if req.routed_dp_rank is not None:
+            self._increment_rank_budget(req.routed_dp_rank, req)
+            self.maybe_external_dp_rank_routing(req)
             return
-        estimated_tokens = len(req.input_ids)
-        target_worker = self.dp_budget.dispatch(
-            LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
+        tokens = self._estimated_tokens(req)
+        rank = self.dp_budget.dispatch(
+            method, estimated_tokens=tokens, active=self.status
         )
-        self.workers[target_worker].send_pyobj(req)
+        req.dp_budget_tokens = tokens
+        req.dp_budget_receiver_id = self.dp_budget.receiver_id[rank]
+        self.workers[rank].send_pyobj(req)
 
     def prefix_affinity_scheduler(self, req: Req):
         """Routing-key/session-affinity routing for single-instance DP attention.
@@ -727,6 +817,30 @@ class DataParallelController:
         # the overload heuristic so a request is never silently dropped.
         self._affinity_fallback_dispatch(req)
 
+    def sticky_least_loaded_scheduler(self, req: Req):
+        """Assign new routing keys by load and retain them for this process lifetime."""
+        if self.maybe_external_dp_rank_routing(req):
+            return
+
+        route_key = (
+            None if isinstance(req, TokenizedEmbeddingReqInput) else req.routing_key
+        )
+        live = self._live_ranks()
+        rank = self._sticky_dp_ranks.get(route_key) if route_key else None
+        if rank not in live:
+            rank = min(
+                live,
+                key=lambda r: (
+                    self.dp_budget.total_requests[r],
+                    self.dp_budget.total_tokens[r],
+                ),
+            )
+            if route_key:
+                self._sticky_dp_ranks[route_key] = rank
+
+        self._increment_rank_budget(rank, req)
+        self.workers[rank].send_pyobj(req)
+
     def _affinity_fallback_dispatch(self, req: Req):
         """Dispatch via the configured load-aware fallback method.
 
@@ -781,7 +895,10 @@ class DataParallelController:
     @staticmethod
     def _estimated_tokens(req: Req) -> int:
         input_ids = getattr(req, "input_ids", None)
-        return 0 if input_ids is None else len(input_ids)
+        if input_ids is not None:
+            return len(input_ids)
+        input_embeds = getattr(req, "input_embeds", None)
+        return 0 if input_embeds is None else len(input_embeds)
 
     def _increment_rank_budget(self, rank: int, req: Req):
         """Speculatively record the dispatch, mirroring ``DPBudget.dispatch``.
@@ -790,8 +907,9 @@ class DataParallelController:
         ``DPBudget.dispatch``, so it must apply the same +1 request / +tokens
         increment to keep the load estimate accurate between snapshot refreshes.
         """
-        self.dp_budget.total_requests[rank] += 1
-        self.dp_budget.total_tokens[rank] += self._estimated_tokens(req)
+        req.dp_budget_tokens = self._estimated_tokens(req)
+        req.dp_budget_receiver_id = self.dp_budget.receiver_id[rank]
+        self.dp_budget.reserve(rank, req.dp_budget_tokens)
 
     def _rank_load(self, rank: int) -> float:
         # Request count, not resident KV tokens: a rank decoding one long
@@ -801,6 +919,8 @@ class DataParallelController:
 
     def event_loop(self):
         while True:
+            if self.poll_loads_on_idle:
+                self.refresh_load_budget()
             while True:
                 self.soft_watchdog.feed()
                 try:
@@ -808,6 +928,9 @@ class DataParallelController:
                 except zmq.ZMQError:
                     break
                 self._request_dispatcher(recv_req)
+            if self.poll_loads_on_idle:
+                # Keep the API mirror fresh even when routing sends this node no work.
+                self.recv_from_tokenizer.poll(timeout=20)
 
 
 def run_data_parallel_controller_process(

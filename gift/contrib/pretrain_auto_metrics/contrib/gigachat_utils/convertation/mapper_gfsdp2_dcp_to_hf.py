@@ -336,6 +336,15 @@ _MLA_DIRECT = {
     "wkv_b.weight": "kv_b_proj.weight",
     "wo.weight": "o_proj.weight",
     "gate.gate_proj.weight": "gate_proj.weight",
+    # DSA lightning indexer. Targets are the ones the llm-foundry path already
+    # writes (`_DeepseekPerLayerTransformer._ATTN_INNER_RENAMES`), so both
+    # converters land on the same HF names. `k_norm` is a plain affine RMSNorm,
+    # never a gated one -- hf_config.py rejects anything else -- so it belongs
+    # here as a flat weight rather than in `_MLA_NORMS`.
+    "indexer.wq.weight": "indexer.wq_b.weight",
+    "indexer.wk.weight": "indexer.wk.weight",
+    "indexer.weights_proj.weight": "indexer.weights_proj.weight",
+    "indexer.k_norm.weight": "indexer.k_norm.weight",
 }
 
 _MLA_NORMS = {"q_norm": "q_a_layernorm", "kv_norm": "kv_a_layernorm"}

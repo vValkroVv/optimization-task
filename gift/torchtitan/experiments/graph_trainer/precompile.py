@@ -43,6 +43,9 @@ def compute_config_fingerprint(
     compile configuration. Returns the first 16 chars of a SHA-256 hex digest.
     """
     h = hashlib.sha256()
+    # Text training forwards carry physical validity through batch metadata;
+    # this contract version also covers the loss-step user-input signature.
+    h.update(b"forward_contract:required_batch_metadata_optional_physical_mask_v5\n")
 
     for name, param in model.named_parameters():
         h.update(f"param:{name}:{list(param.shape)}:{param.dtype}\n".encode())

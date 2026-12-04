@@ -1,0 +1,10 @@
+# No pipeline parallelism, 4 sequences per GPU per optimizer step.
+config_version: 1
+imports:
+- 9b_long_common.yaml
+training:
+  local_batch_size: 4
+parallelism:
+  pipeline_parallel_degree: 1
+  data_parallel_shard_degree: 8
+dump_folder: outputs/9b_long_nopp

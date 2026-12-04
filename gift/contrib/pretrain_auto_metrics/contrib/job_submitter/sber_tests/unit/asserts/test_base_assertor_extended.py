@@ -1,4 +1,5 @@
 import pytest
+
 from job_submitter.asserts.base import BaseJobAssertor
 from sber_tests.factories import DummyJob
 
@@ -70,55 +71,32 @@ class TestBaseAssertorMoreBranches:
         with pytest.raises(AssertionError):
             BaseJobAssertor().assert_job(job, bad_template)
 
-    def test_assert_job_accepts_o5_middle_partition_with_64_workers(
-        self, slurm_template
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
+    @pytest.mark.parametrize("n_workers", [64, 65, 128])
+    def test_assert_job_accepts_team_partition_with_many_workers(
+        self, slurm_template, region, n_workers
     ) -> None:
-        slurm_template.region = "o5"
-        slurm_template.n_workers = 64
-        job = DummyJob(
-            user_login="u", exp_name="e", submission_type="slurm", region="o5"
-        )
-        BaseJobAssertor().assert_job(job, slurm_template)
-
-    def test_assert_job_accepts_o5_middle_partition_with_65_workers(
-        self, slurm_template
-    ) -> None:
-        slurm_template.region = "o5"
-        slurm_template.n_workers = 65
-        job = DummyJob(
-            user_login="u", exp_name="e", submission_type="slurm", region="o5"
-        )
-        BaseJobAssertor().assert_job(job, slurm_template)
-
-    def test_assert_job_accepts_o5_main_partition_with_many_workers(
-        self, slurm_template
-    ) -> None:
-        slurm_template.region = "o5"
-        slurm_template.partition = "main"
-        slurm_template.n_workers = 128
+        slurm_template.region = region
+        slurm_template.partition = "pretrain"
+        slurm_template.queue_name = "pretrain"
         slurm_template.qos = "pretrain"
+        slurm_template.account = "pretrain"
+        slurm_template.priority_class = "high"
+        slurm_template.n_workers = n_workers
         job = DummyJob(
-            user_login="u", exp_name="e", submission_type="slurm", region="o5"
+            user_login="u", exp_name="e", submission_type="slurm", region=region
         )
         BaseJobAssertor().assert_job(job, slurm_template)
 
-    def test_assert_job_accepts_main_partition_with_valid_qos(
-        self, slurm_template
-    ) -> None:
-        slurm_template.region = "o5"
-        slurm_template.partition = "main"
-        slurm_template.qos = "pretrain"
-        job = DummyJob(
-            user_login="u", exp_name="e", submission_type="slurm", region="o5"
-        )
-        BaseJobAssertor().assert_job(job, slurm_template)
-
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
+    @pytest.mark.parametrize("qos", ["normal", "transfer_high"])
     def test_assert_job_accepts_cpu_only_transfer_partition(
-        self, slurm_template
+        self, slurm_template, region, qos
     ) -> None:
+        slurm_template.region = region
         slurm_template.cpu_only = True
         slurm_template.partition = "transfer"
-        slurm_template.qos = None
+        slurm_template.qos = qos
         slurm_template.cpus_per_task = 16
         slurm_template.memory = "32G"
         slurm_template.base_image = None
@@ -126,7 +104,7 @@ class TestBaseAssertorMoreBranches:
             user_login="u",
             exp_name="e",
             submission_type="slurm",
-            region="o1",
+            region=region,
             n_gpus=0,
         )
 
@@ -137,6 +115,8 @@ class TestBaseAssertorMoreBranches:
         [
             ("partition", "middle"),
             ("qos", "pretrain"),
+            ("qos", None),
+            ("qos", "pretrain_low"),
             ("cpus_per_task", 0),
             ("cpus_per_task", -1),
             ("memory", None),
@@ -147,7 +127,7 @@ class TestBaseAssertorMoreBranches:
     ) -> None:
         slurm_template.cpu_only = True
         slurm_template.partition = "transfer"
-        slurm_template.qos = None
+        slurm_template.qos = "normal"
         slurm_template.cpus_per_task = 16
         slurm_template.memory = "32G"
         setattr(slurm_template, field_name, field_value)
@@ -195,7 +175,7 @@ class TestBaseAssertorMoreBranches:
             (None, "leads", "leads"),
         ],
     )
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_assert_job_accepts_team_queue_and_priority_class(
         self, slurm_template, region, queue_name, priority_class, partition
     ) -> None:
@@ -218,7 +198,7 @@ class TestBaseAssertorMoreBranches:
             ("data", "weird"),
         ],
     )
-    @pytest.mark.parametrize("region", ["o1", "o2"])
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
     def test_assert_job_rejects_team_qos_non_team_queue_or_unknown_priority_class(
         self, slurm_template, region, queue_name, priority_class
     ) -> None:

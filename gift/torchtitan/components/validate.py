@@ -4,8 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, closing
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, TypeAlias
 
 import torch
@@ -20,15 +20,19 @@ from torchtitan.components.dataloader import (
     BaseDataLoader,
     build_replicated_dataloader,
 )
-from torchtitan.components.loss import IGNORE_INDEX, LossFunction
+from torchtitan.components.aux_loss import AuxLossTracker
+from torchtitan.components.loss import BaseLoss, ChunkedCELoss, MSELoss, MTPLoss
+from torchtitan.components.batch import (
+    prepare_decoder_batch,
+    prepare_pipeline_inputs,
+    split_pipeline_batch,
+)
+from torchtitan.components.sft_state import preserve_sft_validation_state
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.tokenizer import BaseTokenizer
 from torchtitan.config import Configurable, ParallelismConfig
-from torchtitan.distributed import full_dtensor, ParallelDims, utils as dist_utils
-from torchtitan.distributed.context_parallel import prepare_context_parallel_input
+from torchtitan.distributed import ParallelDims, utils as dist_utils
 from torchtitan.distributed.data_world import DataWorld
-from torchtitan.models.common.attention import AttentionMaskKind, MaskType
-from torchtitan.models.common.decoder_blocks import Decoder
 from torchtitan.observability import structured_logger as sl
 from torchtitan.tools import utils
 from torchtitan.tools.logging import logger
@@ -36,18 +40,23 @@ from torchtitan.tools.logging import logger
 ValidationContext: TypeAlias = Callable[[], AbstractContextManager[None]]
 
 
-def _iter_with_loader_cleanup(
-    dataloader: BaseDataLoader,
-) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
-    iterator = iter(dataloader)
-    try:
-        while True:
-            try:
-                yield next(iterator)
-            except StopIteration:
-                return
-    finally:
-        dataloader.close_iteration()
+def validate_sft_pipeline_batch(
+    labels: torch.Tensor,
+    fields: dict[str, Any],
+    *,
+    local_batch_size: int,
+    seq_len: int,
+    role: str,
+) -> None:
+    """Check metadata after callback/input preparation without device-value reads."""
+    expected = (local_batch_size, seq_len)
+    for name, value in (("labels", labels), *fields.items()):
+        if value is not None and tuple(value.shape) != expected:
+            raise ValueError(
+                f"SFT pipeline {role} requires fixed full batch shape {expected}; "
+                f"{name} has shape {tuple(value.shape)}. Dynamic widths and partial "
+                "batches (including callback truncation) are unsupported."
+            )
 
 
 class BaseValidator(Configurable):
@@ -99,7 +108,7 @@ class Validator(BaseValidator):
         dp_rank: int,
         tokenizer: BaseTokenizer,
         parallel_dims: ParallelDims,
-        loss_fn: LossFunction,
+        loss_fn: ChunkedCELoss,
         validation_context: ValidationContext,
         metrics_processor: MetricsProcessor,
         seq_len: int,
@@ -107,13 +116,16 @@ class Validator(BaseValidator):
         pp_schedule: _PipelineSchedule | None = None,
         pp_has_first_stage: bool | None = None,
         pp_has_last_stage: bool | None = None,
+        aux_loss: AuxLossTracker | None = None,
         **kwargs,
     ):
         super().__init__(config=config)
+        self.aux_loss = aux_loss
         self.parallelism = parallelism
         self.tokenizer = tokenizer
         self.parallel_dims = parallel_dims
         self.loss_fn = loss_fn
+        self._builtin_loss = loss_fn if isinstance(loss_fn, BaseLoss) else None
         self.dl_config = config.dataloader._copy(infinite=config.steps != -1)
         self.dp_world_size = dp_world_size
         self.dp_rank = dp_rank
@@ -172,57 +184,15 @@ class Validator(BaseValidator):
             pipeline parallelism: extra_kwargs are forwarded to all pipeline stages,
             while extra_inputs are only available to the first stage.
         """
-        inputs = input_dict.get("input")
-        extra_inputs = {k: v for k, v in input_dict.items() if k != "input"}
-        # For arguments, like attention_masks, we have to put them in a separate
-        # dict as extra_inputs are not forwarded to other stages in PP, but
-        # extra_kwargs are.
-        extra_kwargs: dict[str, Any] = {}
-
-        # TODO: deduplicate with Trainer.post_dataloading_process which has
-        # the same logic; extract a shared function to prevent further drift.
-        # Resolve positions once: per-document positions for block_causal,
-        # sequential positions when CP needs them for shard indexing,
-        # or None (model uses sequential RoPE slice by default).
-        positions = extra_inputs.pop("positions", None)
-        model = model_parts[0]
-        if isinstance(model, Decoder):
-            attn_config = model.attention_config
-
-            if attn_config.mask_type == MaskType.BLOCK_CAUSAL:
-                assert positions is not None, (
-                    "block_causal mask requires per-document positions from the dataloader"
-                )
-            else:
-                # labels match the input's [batch, seq] shape and exist on every PP rank
-                positions = torch.arange(
-                    labels.shape[1], dtype=torch.int32, device=labels.device
-                ).repeat(labels.shape[0], 1)
-
-            if attn_config.attention_mask_kind == AttentionMaskKind.BLOCK_MASK:
-                extra_kwargs["attention_masks"] = model.get_attention_masks(
-                    positions=positions,
-                )
-
-        extra_kwargs["positions"] = positions
-        extra_kwargs["token_mask"] = labels != IGNORE_INDEX
-
-        if self.parallel_dims.cp_enabled:
-            inputs, labels, extra_kwargs = prepare_context_parallel_input(
-                inputs,
-                labels,
-                extra_kwargs,
-                self.parallel_dims.get_mesh("cp"),
-                labels.device,
-                self.parallelism.context_parallel_load_balancer,
-            )
-
-        if self.parallelism.full_dtensor:
-            inputs, labels, extra_kwargs = full_dtensor.parallelize_inputs(
-                self.parallel_dims, inputs, labels, extra_kwargs
-            )
-
-        return inputs, labels, extra_inputs, extra_kwargs
+        return prepare_decoder_batch(
+            input_dict,
+            labels,
+            model_parts,
+            parallel_dims=self.parallel_dims,
+            parallelism=self.parallelism,
+            device=labels.device,
+            sft_mode=self.dl_config.sft_mode,
+        )
 
     @sl.log_trace_span("eval")
     @torch.no_grad()
@@ -231,6 +201,20 @@ class Validator(BaseValidator):
         model_parts: list[nn.Module],
         step: int,
     ) -> None:
+        guard = (
+            preserve_sft_validation_state(
+                model_parts,
+                self.loss_fn,
+                aux_loss=self.aux_loss,
+                validator=self,
+            )
+            if self._builtin_loss is not None and self.dl_config.sft_mode
+            else nullcontext()
+        )
+        with guard:
+            self._validate(model_parts, step)
+
+    def _validate(self, model_parts: list[nn.Module], step: int) -> None:
         sl.add_step_tag("eval")
         # Set model to eval mode
         for model in model_parts:
@@ -238,7 +222,27 @@ class Validator(BaseValidator):
 
         parallel_dims = self.parallel_dims
 
+        if self.aux_loss is None and any(
+            "final_hidden_z_loss" in getattr(module, "_aux_loss_kinds", ())
+            for part in model_parts
+            for module in part.modules()
+        ):
+            self.aux_loss = AuxLossTracker(
+                model_parts,
+                parallel_dims=parallel_dims,
+                device=next(model_parts[0].parameters()).device,
+                loss_fn=self.loss_fn,
+            )
+
         accumulated_losses = []
+        accumulated_samples = []
+        mse_validation = isinstance(self.loss_fn, MSELoss)
+        sft_mode = self.dl_config.sft_mode
+        loss_kwargs = (
+            {"document_aware_loss": sft_mode}
+            if isinstance(self.loss_fn, MTPLoss)
+            else {}
+        )
         device_type = utils.device_type
         num_steps = 0
 
@@ -269,91 +273,157 @@ class Validator(BaseValidator):
             if self._reuse_validation_dataloader:
                 self._validation_dataloader = validation_dataloader
 
-        with closing(_iter_with_loader_cleanup(validation_dataloader)) as batches:
-            for input_dict, labels in batches:
-                # pyrefly: ignore [missing-attribute, unsupported-operation]
-                if self.config.steps != -1 and num_steps >= self.config.steps:
-                    break
+        for input_dict, labels in validation_dataloader:
+            # pyrefly: ignore [missing-attribute, unsupported-operation]
+            if self.config.steps != -1 and num_steps >= self.config.steps:
+                break
 
-                for k, v in input_dict.items():
+            for k, v in input_dict.items():
+                if isinstance(v, torch.Tensor):
                     input_dict[k] = v.to(device_type)
-                labels = labels.to(device_type)
+            labels = labels.to(device_type)
+            self.loss_fn.execution_scale = 1.0
+            if self.aux_loss is not None:
+                self.aux_loss.set_execution_scale(1.0)
 
-                # Count valid tokens for this batch
-                local_valid_tokens = torch.tensor(
-                    0, dtype=torch.int64, device=device_type
+            if not mse_validation:
+                num_samples = torch.tensor(
+                    labels.shape[0], dtype=torch.int64, device=labels.device
                 )
-                local_valid_tokens += (labels != IGNORE_INDEX).sum()
-
-                # All-reduce token count across DP ranks to get global token count
                 if parallel_dims.dp_enabled:
-                    batch_mesh = parallel_dims.get_mesh("batch")
-                    global_valid_tokens = dist_utils.dist_sum(
-                        local_valid_tokens, batch_mesh, None
+                    torch.distributed.all_reduce(
+                        num_samples,
+                        group=parallel_dims.get_mesh("batch").get_group(),
                     )
-                else:
-                    global_valid_tokens = local_valid_tokens.float()
+                accumulated_samples.append(num_samples)
 
-                # Process data (extract inputs, handle attention masks, CP sharding)
-                inputs, labels, extra_inputs, extra_kwargs = (
-                    self.post_dataloading_process(input_dict, labels, model_parts)
+            if sft_mode and parallel_dims.pp_enabled:
+                validate_sft_pipeline_batch(
+                    labels,
+                    {
+                        name: input_dict.get(name)
+                        for name in ("input", "positions", "token_mask")
+                    },
+                    local_batch_size=self.local_batch_size,
+                    seq_len=self.seq_len,
+                    role="validation",
                 )
+            batches = (
+                split_pipeline_batch(
+                    input_dict,
+                    labels,
+                    batch_size=self.local_batch_size,
+                    num_microbatches=self.pp_schedule._n_microbatches,
+                )
+                if parallel_dims.pp_enabled
+                else [(input_dict, labels)]
+            )
+            prepared = [
+                self.post_dataloading_process(data, target, model_parts)
+                for data, target in batches
+            ]
+            if mse_validation:
+                # Count the actual local loss targets after CP sharding.
+                local_elements = sum(target.numel() for _, target, _, _ in prepared)
+                accumulated_samples.append(
+                    torch.tensor(
+                        local_elements, dtype=torch.int64, device=labels.device
+                    )
+                )
+            inputs, labels, extra_inputs, extra_kwargs = prepared[0]
+            loss_metadata = extra_kwargs["batch_metadata"]
+            if (
+                parallel_dims.cp_enabled
+                and self.aux_loss is not None
+                and self.aux_loss.needs_target_counts
+            ):
+                self.aux_loss.set_target_counts(input_dict["pre_shift_target_counts"])
+            targets_prepared = [target for _, target, _, _ in prepared]
+            targets = targets_prepared[0]
 
-                if parallel_dims.pp_enabled:
-                    assert self.pp_schedule is not None
-                    assert self.pp_has_first_stage is not None
-                    assert self.pp_has_last_stage is not None
-                    # Pipeline Parallel forward inside eval() call
-                    with self.validation_context():
-                        targets, losses = (
-                            (labels, []) if self.pp_has_last_stage else (None, None)
-                        )
-                        if self.pp_has_first_stage:
-                            assert inputs is not None, (
-                                "first PP stage must receive 'input' from the dataloader"
-                            )
-                            self.pp_schedule.eval(
-                                inputs,
-                                **extra_inputs,
-                                **extra_kwargs,
-                                target=targets,
-                                losses=losses,
-                            )
-                        else:
-                            self.pp_schedule.eval(
-                                **extra_kwargs,
-                                target=targets,
-                                losses=losses,
-                            )
+            if parallel_dims.pp_enabled:
+                assert self.pp_schedule is not None
+                assert self.pp_has_first_stage is not None
+                assert self.pp_has_last_stage is not None
+                # Pipeline Parallel forward inside eval() call
+                with self.validation_context():
+                    targets = targets_prepared
+                    targets, losses = (
+                        (targets, []) if self.pp_has_last_stage else (None, None)
+                    )
+                    arg_mbs, kwarg_mbs = prepare_pipeline_inputs(
+                        prepared, has_first_stage=self.pp_has_first_stage
+                    )
+                    self.pp_schedule.eval(
+                        arg_mbs=arg_mbs,
+                        kwarg_mbs=kwarg_mbs,
+                        target_mbs=targets,
+                        losses=losses,
+                        loss_kwargs=loss_kwargs,
+                        return_outputs=False,
+                    )
 
-                    # accumulate losses across pipeline microbatches
-                    # TODO: PP+FSDP unexpectedly puts the loss back to the CPU
-                    if self.pp_has_last_stage:
-                        assert losses is not None
-                        # using sum because loss_fn already uses reduction='sum'
+                # accumulate losses across pipeline microbatches
+                # TODO: PP+FSDP unexpectedly puts the loss back to the CPU
+                if self.pp_has_last_stage:
+                    assert losses is not None
+                    # Each scheduled invocation returns a local row mean.
+                    if mse_validation:
                         loss_sum = torch.sum(torch.stack(losses)).to(device_type)
                     else:
-                        loss_sum = torch.tensor([-1.0], device=device_type)
-                else:
-                    with self.validation_context():
-                        assert len(model_parts) == 1
-                        predictions = model_parts[0](
-                            inputs, **extra_inputs, **extra_kwargs
+                        row_counts = [target.shape[0] for _, target, _, _ in prepared]
+                        loss_sum = (
+                            torch.stack(
+                                [
+                                    value * rows
+                                    for value, rows in zip(
+                                        losses, row_counts, strict=True
+                                    )
+                                ]
+                            )
+                            .sum()
+                            .to(device_type)
                         )
-                        loss_sum = self.loss_fn(predictions, labels)
+                else:
+                    loss_sum = torch.tensor([-1.0], device=device_type)
+            else:
+                with self.validation_context():
+                    assert len(model_parts) == 1
+                    predictions = model_parts[0](inputs, **extra_inputs, **extra_kwargs)
+                    loss_sum = self.loss_fn(
+                        predictions,
+                        targets,
+                        **loss_kwargs,
+                        batch_metadata=loss_metadata,
+                    )
 
-                accumulated_losses.append(loss_sum.detach() / global_valid_tokens)
-                num_steps += 1
+            if not parallel_dims.pp_enabled and not mse_validation:
+                loss_sum = loss_sum * labels.shape[0]
+            accumulated_losses.append(loss_sum.detach())
+            num_steps += 1
 
-        # Compute average loss
+        # Language losses pool original rows; MSE pools actual target elements.
+        # Training gradients average microbatch means with equal outer weights.
+        if not accumulated_losses:
+            raise ValueError("Validation dataloader produced no batches")
         loss = torch.sum(torch.stack(accumulated_losses))
-        loss /= num_steps
-        if parallel_dims.dp_cp_enabled:
-            global_avg_loss = dist_utils.dist_sum(
-                loss, parallel_dims.get_optional_mesh("loss")
-            )
+        if mse_validation:
+            elements = torch.stack(accumulated_samples).sum()
+            if parallel_dims.dp_cp_enabled:
+                group = parallel_dims.get_mesh("loss").get_group()
+                torch.distributed.all_reduce(loss, group=group)
+                torch.distributed.all_reduce(elements, group=group)
+            # Retain exact int64 counts through reduction and use fp64 division
+            # so counts beyond fp32's exact integer range are not rounded.
+            global_avg_loss = (loss.double() / elements).item()
         else:
-            global_avg_loss = float(loss.item())
+            loss /= torch.stack(accumulated_samples).sum().clamp_min(1)
+            if parallel_dims.dp_cp_enabled:
+                global_avg_loss = dist_utils.dist_sum(
+                    loss, parallel_dims.get_optional_mesh("loss")
+                )
+            else:
+                global_avg_loss = float(loss.item())
 
         self.metrics_processor.log_validation(loss=global_avg_loss, step=step)
 

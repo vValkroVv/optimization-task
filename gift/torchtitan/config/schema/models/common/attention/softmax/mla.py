@@ -55,9 +55,11 @@ class MLAConfig(SoftmaxAttentionConfig):
     # Scale the Q/KV latents by sqrt(dim / latent_dim) before their
     # up-projections (alpha_q applies only when q_lora_rank > 0).
     use_mla_scaling_factor: bool = False
-    # Q is penalized after norm/scaling; KV before norm, excluding RoPE.
+    # Both latents are penalized after norm/scaling, excluding RoPE.
     q_latent_hidden_z_loss_coef: float = 0.0
+    q_latent_hidden_z_loss_abs_zero_grad: int = 0
     kv_latent_hidden_z_loss_coef: float = 0.0
+    kv_latent_hidden_z_loss_abs_zero_grad: int = 0
     hidden_z_loss_projections: ClassVar[dict[str, str]] = {
         "q_latent": "q_latent_hidden_z_loss_coef",
         "kv_latent": "kv_latent_hidden_z_loss_coef",
@@ -70,6 +72,9 @@ class MLAConfig(SoftmaxAttentionConfig):
         # slots=True breaks super(); call the parent explicitly.
         SoftmaxAttentionConfig.__post_init__(self)
         owner = type(self).__qualname__
+        for name in ("q_latent", "kv_latent"):
+            if getattr(self, f"{name}_hidden_z_loss_abs_zero_grad") not in (0, 1):
+                raise ValueError(f"{name}_hidden_z_loss_abs_zero_grad must be 0 or 1")
         for name in self.hidden_z_loss_projections.values():
             coef = getattr(self, name)
             if not math.isfinite(coef) or coef < 0.0:

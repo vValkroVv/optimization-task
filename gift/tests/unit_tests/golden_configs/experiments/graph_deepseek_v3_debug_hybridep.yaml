@@ -1,9 +1,9 @@
 materialized_model:
   __type__: model:graph_trainer/deepseek_v3
-  blocks: &mapping_bbd51cda39aa83ee
+  blocks: &mapping_0124ca47697b5351
     mla_dense:
       __type__: transformer_block:residual
-      attention: &attention_mla_07f1bbf3d327043a
+      attention: &attention_mla_a085e01ba1bea668
         __type__: attention:mla
         dim: null
         gate: null
@@ -15,6 +15,7 @@ materialized_model:
           init_role: null
           param_init: null
           sharding_config: null
+        kv_latent_hidden_z_loss_abs_zero_grad: 0
         kv_latent_hidden_z_loss_coef: 0.0
         kv_lora_rank: 512
         kv_norm: null
@@ -22,6 +23,7 @@ materialized_model:
         mscale: 1.0
         n_heads: 16
         param_init: null
+        q_latent_hidden_z_loss_abs_zero_grad: 0
         q_latent_hidden_z_loss_coef: 0.0
         q_lora_rank: 0
         q_norm: null
@@ -74,7 +76,7 @@ materialized_model:
       sharding_config: null
     mla_moe:
       __type__: transformer_block:residual
-      attention: *attention_mla_07f1bbf3d327043a
+      attention: *attention_mla_a085e01ba1bea668
       attention_norm: *norm_rmsnorm_420c6f4a5f3651c1
       attn_residual_scale: null
       dim: null
@@ -132,6 +134,7 @@ materialized_model:
           sharding_config: null
           top_k: 3
         router_aux_loss_coef: 0.0
+        router_balance_without_prefix: false
         router_z_loss_coef: 0.0
         sharding_config: null
         shared_experts:
@@ -155,6 +158,7 @@ materialized_model:
   converters: []
   dim: 256
   hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
   hidden_z_loss_patterns: {}
   init: &InitPolicy_ed0342fa18fd5816
     __type__: torchtitan.config.schema.models.common.init_policy.InitPolicy
@@ -245,6 +249,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: &norm_rmsnorm_1657560a8aa9009b
@@ -264,6 +269,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -427,6 +433,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -434,6 +441,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -550,6 +558,7 @@ materialized_model:
         sharding_config: null
         top_k: 3
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -631,6 +640,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -638,6 +648,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -746,6 +757,7 @@ materialized_model:
         sharding_config: null
         top_k: 3
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -795,6 +807,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -802,6 +815,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -910,6 +924,7 @@ materialized_model:
         sharding_config: null
         top_k: 3
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -959,6 +974,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -966,6 +982,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -1074,6 +1091,7 @@ materialized_model:
         sharding_config: null
         top_k: 3
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1123,6 +1141,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1130,6 +1149,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 16
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 0
       q_norm: null
@@ -1238,6 +1258,7 @@ materialized_model:
         sharding_config: null
         top_k: 3
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1313,21 +1334,24 @@ materialized_model:
     hidden_z_loss: null
     init_role: embedding
     num_embeddings: 2048
+    padding_idx: null
     param_init:
       weight:
         __type__: param_init:normal
         mean: 0.0
         std: 1.0
     sharding_config: null
+    zero_padded_inputs: false
   vocab_size: 2048
 model:
   __type__: torchtitan.config.sections.ModelSection
   config:
     __type__: model:graph_trainer/deepseek_v3
-    blocks: *mapping_bbd51cda39aa83ee
+    blocks: *mapping_0124ca47697b5351
     converters: []
     dim: 256
     hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
     hidden_z_loss_patterns: {}
     init: *InitPolicy_ed0342fa18fd5816
     init_role: null
@@ -1369,15 +1393,9 @@ trainer:
     early_stop: false
     memory_budget: 0.5
     mode: selective
-    module_modes: []
     per_op_sac_force_recompute_mm_shapes_by_fqns:
     - moe.router.gate
     preserve_rng_state: true
-    selective_save:
-    - mm_half
-    - attn
-    - comm
-    - other
     visualize_memory_budget_pareto: false
   callbacks: {}
   checkpoint:
@@ -1420,7 +1438,6 @@ trainer:
     cpu_offload_budget_gb: 100.0
     cpu_offload_defer_n_layers: 1
     cpu_offload_prefetch_n_layers: 1
-    cudagraph_exclude_blocks: []
     debug_graph_passes: false
     disable_passes: []
     enable: true
@@ -1434,6 +1451,7 @@ trainer:
     pass_pipeline: default
     passes: []
     precompile_artifact_dir: ''
+    recompile_limit: null
   dataloader:
     __type__: dataloader:hf_text
     dataset: c4_test
@@ -1467,17 +1485,19 @@ trainer:
   hf_assets_path: ./tests/assets/tokenizer
   loss:
     __type__: loss:cross_entropy
+    z_loss_eps: 0.0
   lr_scheduler:
     __type__: torchtitan.config.schema.components.lr_scheduler.LRSchedulersContainerConfig
     decay_ratio: 0.8
     decay_type: linear
     min_lr_factor: 0.0
     total_steps: null
+    warmup_start_factor: null
     warmup_steps: 2
   metrics:
     __type__: torchtitan.config.schema.components.metrics.MetricsProcessorConfig
     disable_color_printing: false
-    enable_tensorboard: false
+    enable_tensorboard: true
     enable_wandb: false
     log_freq: 1
     save_for_all_ranks: false
@@ -1510,10 +1530,6 @@ trainer:
     fsdp_reshard_after_forward: default
     full_dtensor: false
     gfsdp_match_fsdp2_init: false
-    gfsdp_reuse_bf16_expert_weights: false
-    gfsdp_row_owner_embeddings: false
-    gfsdp_split_layer0_ffn: false
-    gfsdp_split_mtp_ffn: false
     module_fqns_per_model_part: null
     pipeline_parallel_balancing: layer_count
     pipeline_parallel_degree: 1
@@ -1532,14 +1548,15 @@ trainer:
     __type__: torchtitan.config.schema.tools.profiler.ProfilerConfig
     enable_memory_snapshot: false
     enable_profiling: false
+    memory_end_step: 5
+    memory_start_step: 1
+    profile_all_ranks: false
     profile_freq: 10
-    profile_ranks: null
     profiler_active: 1
     profiler_repeat: null
     profiler_skip_first: null
     profiler_skip_first_wait: null
     profiler_warmup: 3
-    record_shapes: true
     save_memory_snapshot_folder: profiling/memory_snapshot
     save_traces_folder: profiling/traces
     trace_post_processor: null

@@ -3,17 +3,18 @@
 //! This module provides a unified abstraction for routing policies that work
 //! across both regular and prefill-decode (PD) routing modes.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{fmt::Debug, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use smg_mesh::OptionalMeshSyncManager;
 
-use crate::core::{HashRing, Worker};
+use crate::core::{HashRing, Worker, WorkerLoadGuard};
 
 mod bucket;
 mod cache_aware;
 mod consistent_hashing;
 mod factory;
+mod least_tokens;
 mod manual;
 mod power_of_two;
 mod prefix_hash;
@@ -26,6 +27,8 @@ pub use bucket::BucketPolicy;
 pub use cache_aware::CacheAwarePolicy;
 pub use consistent_hashing::ConsistentHashingPolicy;
 pub use factory::PolicyFactory;
+pub(crate) use least_tokens::estimate_request_tokens;
+pub use least_tokens::LeastTokensPolicy;
 pub use manual::{ManualConfig, ManualPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
@@ -33,6 +36,14 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use tree::PrefixMatchResult;
+
+/// A valid sample; duplicates restore availability without acknowledging reservations.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkerLoadSample {
+    pub tokens: usize,
+    pub observed_at: Instant,
+    pub changed: bool,
+}
 
 /// Core trait for load balancing policies
 ///
@@ -54,6 +65,19 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         info: &SelectWorkerInfo<'_>,
     ) -> Option<usize>;
 
+    /// Acquire request load as part of selection; held until response completion or cancellation.
+    async fn select_worker_with_load_guard(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+    ) -> Option<(usize, WorkerLoadGuard)> {
+        let idx = self.select_worker(workers, info).await?;
+        Some((
+            idx,
+            WorkerLoadGuard::new(workers[idx].clone(), info.headers),
+        ))
+    }
+
     /// Update policy state after request completion
     ///
     /// This is called when a request completes (successfully or not) to allow
@@ -70,12 +94,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false // Default: most policies don't need request text
     }
 
-    /// Update worker load information
-    ///
-    /// This is called periodically with current load information for load-aware policies.
+    /// Update worker load information after a completed poll.
     fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
         // Default: no-op for policies that don't use load information
     }
+
+    /// Independent worker polls must not reset other workers' reservations or freshness.
+    fn begin_worker_load_update(&self, _worker: &Arc<dyn Worker>) {}
+
+    /// None invalidates the sample without acknowledging reservations.
+    fn update_worker_load(&self, _worker: &Arc<dyn Worker>, _load: Option<WorkerLoadSample>) {}
+
+    fn remove_worker_load(&self, _worker: &Arc<dyn Worker>) {}
 
     /// Set mesh sync manager
     fn set_mesh_sync(&mut self, _mesh_sync: OptionalMeshSyncManager) {
@@ -158,6 +188,8 @@ pub(crate) fn normalize_model_key(model_id: &str) -> &str {
 /// Information passed to policy for worker selection
 #[derive(Debug, Clone, Default)]
 pub struct SelectWorkerInfo<'a> {
+    /// HTTP input token estimate, used when token IDs are unavailable.
+    pub estimated_tokens: Option<usize>,
     /// Request text for cache-aware routing
     pub request_text: Option<&'a str>,
     /// Tokenized request for prefix-hash routing

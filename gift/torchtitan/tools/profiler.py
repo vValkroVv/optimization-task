@@ -13,7 +13,10 @@ import time
 import torch
 
 from torchtitan.config import Configurable
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
+
+if TYPE_CHECKING:
+    from torchtitan.distributed import ParallelDims
 
 from torchtitan.config.schema.tools.profiler import ProfilerConfig
 from torchtitan.observability import structured_logger as sl
@@ -35,80 +38,84 @@ MEMORY_SNAPSHOT_MAX_ENTRIES = 100000
 
 
 class MemoryProfiler:
-    """Records periodic memory snapshots during training.
-
-    Started by :meth:`Profiler.build_memory_profiler` when memory snapshots are
-    enabled. Call :meth:`step` once per training iteration to trigger periodic
-    dumps; pass ``exit_ctx=True`` to force a final dump on OOM.
-    """
+    """Record one memory window; ``step(exit_ctx=True)`` dumps it on OOM."""
 
     def __init__(
         self,
         step_num: int,
-        freq: int,
+        start_step: int,
+        end_step: int,
         snapshot_dir: str,
         leaf_folder: str,
         rank: int,
     ) -> None:
-        device_module.memory._record_memory_history(
-            max_entries=MEMORY_SNAPSHOT_MAX_ENTRIES
-        )
-        # when resume training, we start from the last step
         self.step_num = step_num
-        self.freq = freq
+        self._loaded_step = step_num
+        self._start_step = start_step
+        self._end_step = end_step
+        self._active = False
         self._snapshot_dir = snapshot_dir
         self._leaf_folder = leaf_folder
         self._rank = rank
+        if start_step == 1:
+            self.start()
+
+    def start(self) -> None:
+        device_module.memory._record_memory_history(
+            max_entries=MEMORY_SNAPSHOT_MAX_ENTRIES
+        )
+        self._active = True
+
+    def close(self) -> None:
+        if self._active:
+            try:
+                device_module.memory._record_memory_history(enabled=None)
+            finally:
+                self._active = False
 
     def step(self, exit_ctx: bool = False) -> None:
-        self.step_num += 1
-        if not exit_ctx and self.step_num % self.freq != 0:
+        if not exit_ctx:
+            self.step_num += 1
+        relative_step = self.step_num - self._loaded_step
+        if not exit_ctx and relative_step != self._end_step:
+            if relative_step + 1 == self._start_step:
+                self.start()
+            return
+        if not self._active:
             return
         if not exit_ctx:
             curr_step = self.step_num
             dir_name = MEMORY_STEP_DIR.format(step=curr_step)
         else:
-            # dump as step_000000000000_exit if OOM at iter 1
-            curr_step = self.step_num - 1
+            curr_step = self.step_num + 1
             dir_name = MEMORY_EXIT_DIR.format(step=curr_step)
         curr_snapshot_dir = os.path.join(
             self._snapshot_dir, dir_name, self._leaf_folder
         )
-        if not os.path.exists(curr_snapshot_dir):
-            os.makedirs(curr_snapshot_dir, exist_ok=True)
         logger.info(f"Dumping memory snapshot at step {curr_step}")
         begin = time.monotonic()
         output_file = os.path.join(
             curr_snapshot_dir, MEMORY_FILE.format(rank=self._rank, step=curr_step)
         )
-        with open(output_file, "wb") as output:
-            # Protocol 4 for compatibility with pytorch.org/memory_viz JS parser
-            pickle.dump(device_module.memory._snapshot(), output, protocol=4)
+        try:
+            os.makedirs(curr_snapshot_dir, exist_ok=True)
+            with open(output_file, "wb") as output:
+                # Protocol 4 for compatibility with pytorch.org/memory_viz JS parser
+                pickle.dump(device_module.memory._snapshot(), output, protocol=4)
+        finally:
+            self.close()
         logger.info(
             f"Finished dumping memory snapshot in {time.monotonic() - begin:.2f} seconds"
         )
 
 
 class Profiler(Configurable):
-    """Owns profiling and memory snapshot lifecycle for a training run.
+    """Capture memory, then traces; call ``step()`` after each training iteration.
 
-    Example::
-
-        with Profiler(config, global_step=step, base_folder=folder) as prof:
-            for step in training_loop:
-                ...
-                prof.step()
-
-    Args:
-        config: A ``Profiler.Config`` instance.
-        global_step: The training step at which profiling begins.  When
-            resuming from a checkpoint this should be the loaded step so that
-            trace directories are named correctly (e.g. ``iteration_100``
-            instead of ``iteration_0``) and memory-snapshot frequency alignment
-            is preserved.
-        base_folder: Root directory for profiler trace and memory snapshot output.
-        leaf_folder: Optional subdirectory appended to trace/snapshot paths
-            (e.g. per-replica folder in fault-tolerant training).
+    Windows are relative to this execution; ``global_step`` offsets filenames.
+    Output uses ``base_folder`` and optional ``leaf_folder`` (e.g. FT replica).
+    ``parallel_dims`` selects one GPU per PP stage, otherwise rank 0.
+    See docs/config.md for scheduling and all-rank capture.
     """
 
     Config: TypeAlias = ProfilerConfig
@@ -120,11 +127,14 @@ class Profiler(Configurable):
         global_step: int = 0,
         base_folder: str = "",
         leaf_folder: str = "",
+        parallel_dims: "ParallelDims | None" = None,
     ) -> None:
         self._config = config
         self._global_step = global_step
         self._base_folder = base_folder
         self._leaf_folder = leaf_folder
+        self._parallel_dims = parallel_dims
+        self._relative_step = 0
         self.torch_profiler = None
         self.memory_profiler = None
 
@@ -134,54 +144,107 @@ class Profiler(Configurable):
         global_step: int = 0,
         base_folder: str = "",
         leaf_folder: str = "",
+        parallel_dims: "ParallelDims | None" = None,
     ) -> "Profiler":
-        """Update runtime args and return self for use as a context manager.
-
-        This allows a pre-built :class:`Profiler` (e.g. built during
-        ``__init__``) to be activated later with runtime parameters::
-
-            self.profiler = config.profiler.build()
-            ...
-            with self.profiler.active(global_step=step, base_folder=folder) as p:
-                ...
-        """
+        """Set runtime args and return self as a context manager."""
         self._global_step = global_step
         self._base_folder = base_folder
         self._leaf_folder = leaf_folder
+        self._parallel_dims = parallel_dims
         return self
 
     def __enter__(self) -> "Profiler":
-        self.torch_profiler = self.build_torch_profiler(
-            global_step=self._global_step,
-            base_folder=self._base_folder,
-            leaf_folder=self._leaf_folder,
-        )
+        self._relative_step = 0
+        self._config.__post_init__()  # Configs may have been edited after decoding.
+        if not (self._config.enable_profiling or self._config.enable_memory_snapshot):
+            return self
+        self._selected = self._config.profile_all_ranks
+        if not self._selected:
+            dims = self._parallel_dims
+            self._selected = (
+                all(
+                    mesh.get_local_rank() == 0
+                    for name, mesh in dims.get_all_one_dimensional_meshes().items()
+                    if name != "pp"
+                )
+                if dims is not None and dims.pp_enabled
+                else torch.distributed.get_rank() == 0
+            )
+        if not self._selected:
+            return self
         self.memory_profiler = self.build_memory_profiler(
             global_step=self._global_step,
             base_folder=self._base_folder,
             leaf_folder=self._leaf_folder,
         )
+        if not self._config.enable_memory_snapshot:
+            self.torch_profiler = self.build_torch_profiler(
+                global_step=self._global_step,
+                base_folder=self._base_folder,
+                leaf_folder=self._leaf_folder,
+            )
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        if self.torch_profiler is not None:
-            self.torch_profiler.__exit__(exc_type, exc_val, exc_tb)
-            self.torch_profiler = None
-        if self.memory_profiler is not None:
-            if isinstance(exc_val, torch.OutOfMemoryError):
-                self.memory_profiler.step(exit_ctx=True)
+        try:
+            if self.memory_profiler is not None:
+                try:
+                    if isinstance(exc_val, torch.OutOfMemoryError):
+                        self.memory_profiler.step(exit_ctx=True)
+                finally:
+                    self.memory_profiler.close()
+        except Exception:
+            if exc_val is None:
+                raise
+            logger.exception(
+                "Memory profiler cleanup failed; preserving training error"
+            )
+        finally:
             self.memory_profiler = None
+            try:
+                if self.torch_profiler is not None:
+                    self.torch_profiler.__exit__(exc_type, exc_val, exc_tb)
+            finally:
+                self.torch_profiler = None
         return False
 
     def step(self) -> None:
         """Advance all active profilers by one training step."""
 
-        if self.torch_profiler is not None:
-            with sl.log_trace_span("kineto_profiler_step_call"):
-                self.torch_profiler.step()
+        self._relative_step += 1
+        cfg = self._config
         if self.memory_profiler is not None:
             with sl.log_trace_span("memory_profiler_step_call"):
                 self.memory_profiler.step()
+            if self._relative_step == cfg.memory_end_step:
+                self.memory_profiler = None
+        if self.torch_profiler is not None:
+            with sl.log_trace_span("kineto_profiler_step_call"):
+                self.torch_profiler.step()
+            wait = cfg.profile_freq - cfg.profiler_warmup - cfg.profiler_active
+            end = (cfg.profiler_skip_first or 0) + cfg.profile_freq * (
+                cfg.profiler_repeat or 0
+            )
+            end -= wait if cfg.profiler_skip_first_wait else 0
+            if cfg.profiler_repeat and self._relative_step >= end:
+                finished = self.torch_profiler
+                self.torch_profiler = None
+                finished.__exit__(None, None, None)
+        if (
+            cfg.enable_memory_snapshot
+            and cfg.enable_profiling
+            and self._relative_step == cfg.memory_end_step
+        ):
+            # Every rank participates; all selected PP exports must finish first.
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()
+            if self._selected:
+                self.torch_profiler = self.build_torch_profiler(
+                    global_step=self._global_step,
+                    base_folder=self._base_folder,
+                    leaf_folder=self._leaf_folder,
+                    start_step=self._relative_step,
+                )
 
     def build_torch_profiler(
         self,
@@ -189,33 +252,12 @@ class Profiler(Configurable):
         global_step: int,
         base_folder: str,
         leaf_folder: str,
+        start_step: int = 0,
     ):
-        """Create, start, and return the torch profiler, or ``None`` if disabled.
-
-        Calls ``torch.profiler.profile.__enter__()`` so the returned handle is
-        already active. :meth:`__exit__` is responsible for stopping it.
-        """
+        """Start Kineto unless disabled; ``__exit__`` closes it."""
         cfg = self._config
         if not cfg.enable_profiling:
             return None
-
-        if torch.distributed.is_initialized():
-            rank = torch.distributed.get_rank()
-            world_size = torch.distributed.get_world_size()
-        else:
-            rank, world_size = 0, 1
-
-        if cfg.profile_ranks is not None:
-            invalid_ranks = [
-                rank_id for rank_id in cfg.profile_ranks if rank_id >= world_size
-            ]
-            if invalid_ranks:
-                raise ValueError(
-                    "profiler.profile_ranks contains ranks outside the initialized "
-                    f"world size {world_size}: {invalid_ranks}"
-                )
-            if rank not in cfg.profile_ranks:
-                return None
 
         trace_dir = os.path.join(base_folder, cfg.save_traces_folder)
         profile_freq, warmup, active = (
@@ -224,17 +266,19 @@ class Profiler(Configurable):
             cfg.profiler_active,
         )
 
+        rank = torch.distributed.get_rank()
         post_processor = (
             cfg.trace_post_processor.build() if cfg.trace_post_processor else None
         )
 
         def trace_handler(prof):
-            curr_trace_dir_name = PROFILE_ITER_DIR.format(step=prof.step_num)
+            curr_step = global_step + start_step + prof.step_num
+            curr_trace_dir_name = PROFILE_ITER_DIR.format(step=curr_step)
             curr_trace_dir = os.path.join(trace_dir, curr_trace_dir_name, leaf_folder)
             if not os.path.exists(curr_trace_dir):
                 os.makedirs(curr_trace_dir, exist_ok=True)
 
-            logger.info(f"Dumping profiler traces at step {prof.step_num}")
+            logger.info(f"Dumping profiler traces at step {curr_step}")
             begin = time.monotonic()
 
             output_file = os.path.join(curr_trace_dir, PROFILE_FILE.format(rank=rank))
@@ -272,18 +316,16 @@ class Profiler(Configurable):
         elif torch.xpu.is_available():
             activities.append(torch.profiler.ProfilerActivity.XPU)
 
+        schedule = torch.profiler.schedule(
+            wait=wait, warmup=warmup, active=active, **additional_params
+        )
         torch_profiler = torch.profiler.profile(
             activities=activities,
-            schedule=torch.profiler.schedule(
-                wait=wait, warmup=warmup, active=active, **additional_params
-            ),
+            schedule=lambda step: schedule(step + start_step),
             on_trace_ready=trace_handler,
-            record_shapes=cfg.record_shapes,
-            with_stack=False,
-            profile_memory=False,
+            record_shapes=True,
         )
         torch_profiler.__enter__()
-        torch_profiler.step_num = global_step
         return torch_profiler
 
     def build_memory_profiler(
@@ -293,10 +335,7 @@ class Profiler(Configurable):
         base_folder: str,
         leaf_folder: str,
     ):
-        """Create and return a :class:`MemoryProfiler`, or ``None`` if disabled.
-
-        :class:`MemoryProfiler.__init__` starts memory history recording immediately.
-        """
+        """Build the memory recorder unless disabled."""
         cfg = self._config
         if not cfg.enable_memory_snapshot:
             return None
@@ -308,5 +347,10 @@ class Profiler(Configurable):
 
         logger.info(f"Memory profiler active. Snapshot will be saved at {snapshot_dir}")
         return MemoryProfiler(
-            global_step, cfg.profile_freq, snapshot_dir, leaf_folder, rank
+            global_step,
+            cfg.memory_start_step,
+            cfg.memory_end_step,
+            snapshot_dir,
+            leaf_folder,
+            rank,
         )

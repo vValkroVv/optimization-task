@@ -3,6 +3,9 @@ import json
 from src.models import APIModel
 from src.utils.io import JsonlWriter
 
+_SCHEMA = "gemma-mean-var-v1"
+_IDENTITY_KEYS = ("protocol_sha256", "export_manifest_sha256")
+
 
 class StructuredSbsJudge:
     def __init__(self, model: APIModel):
@@ -12,20 +15,36 @@ class StructuredSbsJudge:
             "num_retries": model.num_retries,
         })
 
+    def _request(self, uid: str, pair: dict) -> tuple[dict, dict]:
+        message = {"role": "user", "content": json.dumps(pair, ensure_ascii=False)}
+        response = self.model.generate_answer({"uid": uid, "turns": [message]})
+        return message, json.loads(response["choices"][0]["turns"][0]["content"])
+
+    def fetch_identity(self) -> dict[str, str]:
+        _, result = self._request("judge-identity", {
+            "schema": _SCHEMA,
+            "question": "What is 1 + 1?",
+            "answer_a": "2",
+            "answer_b": "3",
+            "domain": "",
+        })
+        hashes = {key: result[key] for key in _IDENTITY_KEYS}
+        if any(not isinstance(value, str) or not value for value in hashes.values()):
+            raise ValueError("Structured SBS returned invalid judge identity hashes")
+        return hashes
+
     def judgment(self, args: dict) -> None:
         question = args["question"]
         candidate, baseline = args["answer"], args["baseline"]
         pair = {
-            "schema": "gemma-mean-var-v1",
+            "schema": _SCHEMA,
             "question": question["prompt"],
             "answer_a": baseline["messages"][-1]["content"]["answer"],
             "answer_b": candidate["messages"][-1]["content"]["answer"],
             "domain": "" if question.get("domain") is None else question["domain"],
         }
-        message = {"role": "user", "content": json.dumps(pair, ensure_ascii=False)}
-        response = self.model.generate_answer({"uid": question["uid"], "turns": [message]})
-        result = json.loads(response["choices"][0]["turns"][0]["content"])
-        hashes = {key: result[key] for key in ("protocol_sha256", "export_manifest_sha256")}
+        message, result = self._request(question["uid"], pair)
+        hashes = {key: result[key] for key in _IDENTITY_KEYS}
         forward = {key: value for key, value in result.items() if key not in {*hashes, "reverse"}}
         record = {
             "uid": question["uid"], "category": question.get("category"),

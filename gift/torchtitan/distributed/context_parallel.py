@@ -21,6 +21,7 @@ from torch.distributed.tensor.experimental._context_parallel._attention import (
     flex_cp_allgather,
 )
 from torch.nn.attention.flex_attention import BlockMask
+from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from torchtitan.models.common.attention import (
     AttentionMasksType,
@@ -29,7 +30,6 @@ from torchtitan.models.common.attention import (
     ScaledDotProductAttention,
 )
 from torchtitan.tools.logging import logger
-
 
 # Kernels CP knows how to wrap. Everything else that *is* an inner kernel must
 # raise rather than be skipped, so the set of all kernels is derived from the
@@ -146,11 +146,11 @@ def apply_cp_to_forward(model: nn.Module, cp_mesh: DeviceMesh) -> None:
                 return cp_forward
 
             mod.forward = _make_cp_forward(original_forward, cp_mesh)
-            mod._context_parallel_enabled = True
 
     logger.info("Applied Context Parallel (forward wrapping) to the model")
 
 
+# TODO (veveselov): optimize this
 def prepare_context_parallel_input(
     inputs: torch.Tensor | None,
     labels: torch.Tensor,
@@ -160,17 +160,16 @@ def prepare_context_parallel_input(
     load_balancer_type: str | None = "headtail",
 ) -> tuple[torch.Tensor | None, torch.Tensor, dict[str, Any]]:
     """
-    Shard inputs, labels, positions, and attention masks for Context Parallel.
+    Shard inputs, labels, and all token-aligned batch metadata for Context Parallel.
 
-    The caller must provide ``extra_kwargs["positions"]`` before calling this
-    function.  Position resolution (per-document vs sequential) is handled
+    The caller provides positions and optional physical validity through required
+    batch metadata. Position resolution (per-document vs sequential) is handled
     upstream in ``post_dataloading_process``.
 
     Args:
         inputs: Input tensor of shape [batch_size, seq_len], or None on PP ranks w/o first stage.
         labels: Label tensor of shape [batch_size, seq_len]
-        extra_kwargs: Dictionary containing 'positions' (required) and
-            optionally 'attention_masks' to be sharded.
+        extra_kwargs: Required batch metadata and optional attention masks.
         cp_mesh: Device mesh for context parallel dimension
         device: Device for the tensors
         load_balancer_type: Type of load balancer to use for sharding.
@@ -180,33 +179,51 @@ def prepare_context_parallel_input(
         Tuple of (sharded_inputs, sharded_labels, updated_extra_kwargs) where:
             - sharded_inputs: Inputs sharded along sequence dimension
             - sharded_labels: Labels sharded along sequence dimension
-            - updated_extra_kwargs: Dict with sharded 'positions' and optionally
-              sharded 'attention_masks'
+            - updated_extra_kwargs: Sharded root/MTP token tensors, preserving row counts,
+              aliases and original int64 [B] source counts.
     """
     attention_masks = extra_kwargs.get("attention_masks", None)
-    positions = extra_kwargs["positions"]
-    token_mask = extra_kwargs.get("token_mask", None)
-    has_token_mask = token_mask is not None
-    if not has_token_mask:
-        token_mask = torch.ones_like(labels, dtype=torch.bool)
-    tensors = (
-        (labels, positions, token_mask)
-        if inputs is None
-        else (inputs, labels, positions, token_mask)
-    )
-    tensors, attention_masks = cp_shard(
+    metadata = extra_kwargs["batch_metadata"]
+    metadata_leaves, metadata_spec = tree_flatten(metadata)
+    buffers: list[torch.Tensor] = []
+    buffer_indices: dict[int, int] = {}
+
+    def add_buffer(tensor: torch.Tensor) -> int:
+        index = buffer_indices.get(id(tensor))
+        if index is None:
+            index = len(buffers)
+            buffer_indices[id(tensor)] = index
+            buffers.append(tensor)
+        return index
+
+    input_index = None if inputs is None else add_buffer(inputs)
+    label_index = add_buffer(labels)
+    # Metadata tensors are token-aligned [B, S, ...], per-row [B], or scalars.
+    # Flattening includes every MTP head; identity deduplication preserves aliases.
+    for value in metadata_leaves:
+        if isinstance(value, torch.Tensor) and value.ndim >= 2:
+            if value.shape[:2] != labels.shape[:2]:
+                raise ValueError(
+                    "Batch metadata sequence tensors must match labels [B, S]"
+                )
+            add_buffer(value)
+    sharded_buffers, attention_masks = cp_shard(
         cp_mesh,
-        tensors,
+        tuple(buffers),
         attention_masks,
         load_balancer_type,
     )
-    if inputs is None:
-        labels, positions, token_mask = tensors
-    else:
-        inputs, labels, positions, token_mask = tensors
-    extra_kwargs["positions"] = positions
-    if has_token_mask:
-        extra_kwargs["token_mask"] = token_mask
+    inputs = None if input_index is None else sharded_buffers[input_index]
+    labels = sharded_buffers[label_index]
+    extra_kwargs["batch_metadata"] = tree_unflatten(
+        [
+            sharded_buffers[buffer_indices[id(value)]]
+            if isinstance(value, torch.Tensor) and value.ndim >= 2
+            else value
+            for value in metadata_leaves
+        ],
+        metadata_spec,
+    )
     if attention_masks is not None:
         extra_kwargs["attention_masks"] = attention_masks
 

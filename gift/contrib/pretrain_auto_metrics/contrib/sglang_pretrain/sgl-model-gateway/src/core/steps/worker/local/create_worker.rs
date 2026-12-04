@@ -143,6 +143,9 @@ impl StepExecutor<LocalWorkerWorkflowData> for CreateLocalWorkerStep {
                 health_config,
                 config,
                 &final_labels,
+                discovered_labels
+                    .get("dp_size")
+                    .and_then(|v| v.parse().ok()),
             )
         };
 
@@ -362,10 +365,12 @@ fn create_single_worker(
     health_config: HealthConfig,
     config: &WorkerConfigRequest,
     final_labels: &HashMap<String, String>,
+    load_report_dp_size: Option<usize>,
 ) -> Vec<Arc<dyn Worker>> {
     let health_check_disabled = health_config.disable_health_check;
 
     let mut builder = BasicWorkerBuilder::new(normalized_url.to_string())
+        .load_report_dp_size(load_report_dp_size)
         .model(model_card)
         .worker_type(worker_type)
         .connection_mode(connection_mode.clone())

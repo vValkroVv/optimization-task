@@ -165,7 +165,11 @@ class FakeOpLog:
         return ops
 
     def _ok(self, action, key, unit) -> bool:
-        return (action, key, unit.ranks) not in self._fail
+        return action != "is_stopped" and (action, key, unit.ranks) not in self._fail
+
+    def stop(self, units_by_engine) -> list[PendingOp]:
+        self.run("prepare_stop", units_by_engine)
+        return self.run("down", units_by_engine)
 
     def finish(self) -> None:
         self._log.add("finish")
@@ -180,7 +184,6 @@ def task(
     pins: bool = False,
     error: Exception | None = None,
 ) -> Task:
-
     def run():
         log.add("start", name)
         time.sleep(seconds)

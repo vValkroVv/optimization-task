@@ -42,12 +42,17 @@ def _subset_entries_by_model_ids(
     """
     Filter the prompt and ground truth entries so that its order/length matches the IDs present in `model_result`. When `allow_missing` is False, all IDs must be present; otherwise, any missing IDs are silently ignored.
     """
-    if not model_result_entries:
-        return [], []
+    if any(is_failed_result(entry) for entry in model_result_entries):
+        raise ValueError("Generation contains failed samples; rerun generation first.")
 
-    if not allow_missing and (len(model_result_entries) != len(prompt_entries)):
+    if not allow_missing and (
+        len(model_result_entries) != len(prompt_entries)
+        or {entry["id"] for entry in model_result_entries}
+        != {entry["id"] for entry in prompt_entries}
+    ):
         raise ValueError(
-            f"Length of model result ({len(model_result_entries)}) does not match length of test entries ({len(prompt_entries)}). If you intended to run only on a subset (eg. entries present in the model result), please pass the `--partial-eval` flag."
+            "Model results do not match the requested test entries. Rerun generation, "
+            "or use --partial-eval for an intentional subset."
         )
 
     all_present_ids = {entry["id"]: entry for entry in model_result_entries}
@@ -771,6 +776,10 @@ def runner(
 
     # Filter out the subdirectories
     subdirs = [entry for entry in entries if entry.is_dir()]
+    if model_names is not None and not set(model_names).issubset(
+        {entry.name for entry in subdirs}
+    ):
+        raise ValueError("Missing model results; rerun generation first.")
 
     # Traverse each subdirectory
     for subdir in tqdm(subdirs, desc="Number of models evaluated"):
@@ -783,14 +792,7 @@ def runner(
 
         print(f"🦍 Model: {model_name}")
 
-        # Find and process all result JSON files recursively in the subdirectory
-        for model_result_json in subdir.rglob(RESULT_FILE_PATTERN):
-            test_category = extract_test_category(model_result_json)
-            if test_category not in test_categories:
-                continue
-
-            handler = get_handler(model_name_escaped)
-
+        for test_category in test_categories:
             # We don't evaluate the following categories in the current iteration of the benchmark
             if (
                 is_chatable(test_category)
@@ -800,6 +802,12 @@ def runner(
             ):
                 continue
 
+            handler = get_handler(model_name_escaped)
+            if is_format_sensitivity(test_category) and handler.is_fc_model:
+                continue
+            model_result_json = find_file_by_category(
+                test_category, subdir, is_result_file=True
+            )
             model_result = load_file(model_result_json, sort_by_id=True)
 
             leaderboard_table = evaluate_task(

@@ -66,7 +66,7 @@ def _build_evaluator(
 class _FakeSubprocessManager:
     instances: list["_FakeSubprocessManager"] = []
 
-    def __init__(self, cmd, log_file, cwd, run_name):
+    def __init__(self, cmd, log_file, cwd, run_name, timeout=None):
         self.cmd = cmd
         self.log_file = log_file
         self.cwd = cwd

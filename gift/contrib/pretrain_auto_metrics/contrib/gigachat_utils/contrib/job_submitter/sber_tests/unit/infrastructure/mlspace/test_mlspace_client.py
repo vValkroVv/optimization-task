@@ -173,7 +173,7 @@ def test_get_recovers_after_two_transient_failures(
             "GET",
             f"{API_URL}/jobs/job-1" + ("/logs" if logs else ""),
         )
-        assert request.kwargs["timeout"] == (120 if logs else 30)
+        assert request.kwargs["timeout"] == (300 if logs else 30)
         assert request.kwargs["params"]["region"] == "SR008"
 
 

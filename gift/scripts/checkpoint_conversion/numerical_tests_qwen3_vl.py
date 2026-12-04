@@ -292,6 +292,7 @@ def run_tt(config_file, checkpoint_path, tt_inputs, device):
             pixel_values=pixel_values.half().to(device),
             grid_thw=grid_thw.to(device),
             special_tokens=special_tokens,
+            token_mask=None,
         )
         outputs.append(logits[:, -1:, :].cpu())
         print(f"  TT  {i + 1}/{len(tt_inputs)}")
@@ -359,7 +360,7 @@ def main():
         type=str,
         default="configs/presets/models/qwen3_vl/2b.yaml",
         help="Arch preset or experiment YAML describing the TorchTitan model "
-        "(prefer the run's <dump_folder>/config/resolved_config.yaml).",
+        "(prefer the run's <dump_folder>/profiling/config/resolved_config.yaml).",
     )
     parser.add_argument("--num_samples", type=int, default=10)
     args = parser.parse_args()

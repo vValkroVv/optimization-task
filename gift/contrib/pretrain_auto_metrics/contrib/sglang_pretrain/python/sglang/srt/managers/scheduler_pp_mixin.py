@@ -341,7 +341,7 @@ class SchedulerPPMixin:
                 self.running_batch.batch_is_full = False
 
             # When the server is idle, self-check and re-init some states
-            if server_is_idle and len(self.disagg_prefill_inflight_queue) == 0:
+            if server_is_idle:
                 self.on_idle()
 
     @DynamicGradMode()
@@ -525,15 +525,7 @@ class SchedulerPPMixin:
                 self.running_batch.batch_is_full = False
 
             # When the server is idle, self-check and re-init some states
-            queue_size = (
-                len(self.waiting_queue)
-                + len(self.disagg_decode_transfer_queue.queue)
-                + len(self.disagg_decode_prealloc_queue.queue)
-            )
-            if self.server_args.disaggregation_decode_enable_offload_kvcache:
-                queue_size += len(self.decode_offload_manager.ongoing_offload)
-
-            if server_is_idle and queue_size == 0:
+            if server_is_idle:
                 self.on_idle()
 
     def init_pp_loop_state(self: Scheduler):
@@ -784,8 +776,8 @@ class SchedulerPPMixin:
             good_reqs, failed_reqs = (
                 self.disagg_prefill_bootstrap_queue.pop_bootstrapped(
                     return_failed_reqs=True,
-                    rids_to_check=good_consensus_bootstrapped_rids
-                    + bad_consensus_bootstrapped_rids,
+                    pp_good_rids=good_consensus_bootstrapped_rids,
+                    pp_bad_rids=bad_consensus_bootstrapped_rids,
                 )
             )
             self.waiting_queue.extend(good_reqs)
@@ -1310,6 +1302,10 @@ class SchedulerPPMixin:
             return list(set(prev_retract_rids) & set(curr_retract_rids))
 
     def _pp_pd_get_prealloc_ids(self: Scheduler):
+        # Consume async bootstrap failures before the PP snapshot, not when
+        # applying a decision that earlier stages may already have acted on.
+        self.disagg_decode_prealloc_queue._resolve_pending_reqs()
+        self.disagg_decode_prealloc_queue._refresh_handshake_waiters()
         # communicate pre-consensus prealloc reqs
         if self.pp_group.is_first_rank:
             # First rank, pop the preallocated reqs from the prealloc queue
@@ -1373,18 +1369,14 @@ class SchedulerPPMixin:
         return None
 
     def process_prealloc_queue(self: Scheduler, prealloc_rids: Optional[List[str]]):
-        if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
-            # if there are still retracted requests, we do not allocate new requests
-            return [[], []]
-
         if prealloc_rids is not None:
             (
                 good_consensus_prealloc_rids,
                 bad_consensus_prealloc_rids,
             ) = prealloc_rids
             good_reqs, failed_reqs = self.disagg_decode_prealloc_queue.pop_preallocated(
-                rids_to_check=good_consensus_prealloc_rids
-                + bad_consensus_prealloc_rids,
+                pp_good_rids=good_consensus_prealloc_rids,
+                pp_bad_rids=bad_consensus_prealloc_rids,
             )
             self.disagg_decode_transfer_queue.extend(good_reqs)
             return [

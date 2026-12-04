@@ -4,6 +4,7 @@ import pytest
 import requests
 from tenacity import stop_after_attempt, wait_none
 
+from node_runner.src.inference import engine as inference_engine
 from node_runner.src.inference.sglang import sglang_engine, sglang_router_manager
 from node_runner.src.inference.sglang.sglang_inference import SglangInference
 from node_runner.src.inference.sglang.sglang_router_manager import SglangRouter
@@ -199,7 +200,7 @@ def scrapers(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> list[tuple]:
         def stop(self):
             events.extend(f"scraper_stop:{source}" for source in self.sources)
 
-    monkeypatch.setattr(sglang_engine, "MetricsScraper", _Scraper)
+    monkeypatch.setattr(inference_engine, "MetricsScraper", _Scraper)
     return built
 
 
@@ -215,35 +216,43 @@ class FakeProxy:
         self.name = name
         self.events = events
         self.port = port
+        self.api_port = port
         self.base_url = f"http://127.0.0.1:{port}"
+        self.metrics_dir = f"/tmp/obm_proxy_metrics_{name}"
+        self.failing_starts = 0
+        self.subprocess_manager = None
 
     def start(self):
         self.events.append(f"{self.name}_start")
+        self.subprocess_manager = SimpleNamespace(is_alive=lambda: True)
+        if self.failing_starts:
+            self.failing_starts -= 1
+            raise RuntimeError(f"{self.name} is not ready")
 
     def stop(self):
         self.events.append(f"{self.name}_stop")
+        self.subprocess_manager = None
 
 
 @pytest.fixture
 def record_worker(monkeypatch: pytest.MonkeyPatch, events: list[str]):
-
     def record(engine) -> None:
-        for method, event in (
-            ("start_inference", "inference_start"),
-            ("wait_for_inference_to_initialize", "inference_ready"),
-            ("copy_dg_cache_to_nfs", "dg_copy"),
-            ("stop", "inference_stop"),
-        ):
-            monkeypatch.setattr(
-                engine.inference, method, lambda event=event: events.append(event)
-            )
+        for inference in engine.inferences:
+            for method, event in (
+                ("start_inference", "inference_start"),
+                ("wait_for_inference_to_initialize", "inference_ready"),
+                ("copy_dg_cache_to_nfs", "dg_copy"),
+                ("stop", "inference_stop"),
+            ):
+                monkeypatch.setattr(
+                    inference, method, lambda event=event: events.append(event)
+                )
 
     return record
 
 
 @pytest.fixture
 def proxies(events: list[str]):
-
     def install(engine) -> None:
         engine.obm_proxy_manager = FakeProxy("obm", events)
         engine.generations_manager = FakeProxy("recorder", events)

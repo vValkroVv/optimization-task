@@ -109,7 +109,9 @@ class _FakeSubprocessManager:
 
     instances: list["_FakeSubprocessManager"] = []
 
-    def __init__(self, cmd, log_file=None, cwd=None, run_name="", env=None):
+    def __init__(
+        self, cmd, log_file=None, cwd=None, run_name="", env=None, timeout=None
+    ):
         self.cmd = cmd
         self.cwd = cwd
         self.env = env
@@ -219,7 +221,7 @@ class TestForgeMetaOverride:
             "model": "m1",
             "base_url": "http://localhost:29999/v1",
             "api_key_env": "EMPTY",
-            "timeout": 21600,
+            "timeout": 7200,
         }
         # Unset in config → omitted so the bundle's own values survive the merge.
         assert "temperature" not in override["model"]
@@ -230,7 +232,7 @@ class TestForgeMetaOverride:
             "model": "judge-a",
             "base_url": "http://127.0.0.1:8000/v1",
             "api_key_env": "EMPTY",
-            "timeout": 21600,
+            "timeout": 7200,
         }
         assert "prompt_template" not in override["judge"]
 

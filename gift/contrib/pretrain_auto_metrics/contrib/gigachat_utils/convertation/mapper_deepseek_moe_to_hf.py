@@ -137,6 +137,11 @@ def convert_deepseek_to_hf(ckpt: Dict,
     kv_b_buf = {}  # {layer_base: {"uv": Tensor,  "uk": Tensor}}
 
     N_EXPERTS = cfg.n_routed_experts
+
+    # Same rule as the streaming exporter: the declared layout decides, and the 2D sonic order is
+    # only taken from an explicit use_native_sonic_layout (see transformers_utils/deepseek.py).
+    from transformers_utils.deepseek import _resolve_expert_layout
+    use_sonic_layout = _resolve_expert_layout(config) == "sonic"
     for (layer_name, weights) in model_state_d.items():
         #skip MTP layers
         if "mtp" in layer_name:
@@ -253,12 +258,11 @@ def convert_deepseek_to_hf(ckpt: Dict,
             continue
 
         if layer_name.endswith("block_sparse_moe.experts.weight2"):
-            # If sonic format, convert to g_gemm convention before splitting
-            if config.get("moe_impl") == "SonicGMMMoeBlock" or config.get("moe_kernel") == "sonic": # TODO: del "moe_kernel" == "sonic" afer refactor
-                E = N_EXPERTS
-                I = weights.shape[0] // E
-                H = weights.shape[1]
-                weights = weights.view(E, H, I).permute(0, 2, 1).contiguous().view(I * E, H)
+            if use_sonic_layout:
+                from giga_fsdp.moe_expert_layout import convert_expert_weight2
+                weights = convert_expert_weight2(
+                    weights, "sonic", "ggemm",
+                    hidden_size=weights.shape[1], intermediate_size=weights.shape[0] // N_EXPERTS)
 
             experts_ffn_dim, hidden_dim = weights.shape
             ffn_dim = experts_ffn_dim // N_EXPERTS
@@ -273,15 +277,11 @@ def convert_deepseek_to_hf(ckpt: Dict,
             continue
 
         if layer_name.endswith("block_sparse_moe.experts.weight1"):
-            # If sonic format, convert to g_gemm convention before splitting
-            if config.get("moe_impl") == "SonicGMMMoeBlock" or config.get("moe_kernel") == "sonic": # TODO: del "moe_kernel" == "sonic" afer refactor
-                E = N_EXPERTS
-                H = weights.shape[0]
-                I = weights.shape[1] // (2 * E)
-                w = weights.view(E, 2 * I, H).permute(0, 2, 1).contiguous()  # (E, H, 2*I) interleaved
-                gate = w[:, :, 0::2]
-                up   = w[:, :, 1::2]
-                weights = torch.cat([gate, up], dim=-1).contiguous().view(H, 2 * I * E)
+            if use_sonic_layout:
+                from giga_fsdp.moe_expert_layout import convert_expert_weight1
+                weights = convert_expert_weight1(
+                    weights, "sonic", "ggemm",
+                    hidden_size=weights.shape[0], intermediate_size=weights.shape[1] // (2 * N_EXPERTS))
 
             hidden_dim, total_ffn = weights.shape
             D = total_ffn // (2 * N_EXPERTS)

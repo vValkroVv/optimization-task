@@ -177,12 +177,12 @@ def test_sparse_fp8_issues_deduplicate_original_template_fields():
 
     model = _compact(
         "configs/experiments/gift_moe_debug_hybridep_fp8.yaml",
-        [("model.config.dim", "256")],
+        [("model.config.dim", "192")],
     ).materialize()
     issues = model_fits_fp8(
         model, FP8Config(sparse_use_grouped_gemm=True), ParallelismConfig()
     )
-    dims = [issue for issue in issues if "dim % 512" in issue.message]
+    dims = [issue for issue in issues if "dim % 128" in issue.message]
     assert len(dims) == 1
     assert dims[0].path == "model.config.dim"
 

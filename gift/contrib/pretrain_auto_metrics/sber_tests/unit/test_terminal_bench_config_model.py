@@ -52,7 +52,7 @@ def test_node_runner_config_accepts_terminal_bench_and_applies_api_port(tmp_path
 
     assert terminal_bench.model_api_base == "http://127.0.0.1:31234/v1"
     assert terminal_bench.task_name == "adaptive-rejection-sampler"
-    assert terminal_bench.to_dict()["agent"] == "terminus-2"
+    assert terminal_bench.to_dict()["agent"] == "mini-swe-agent"
     assert terminal_bench.to_dict()["n-concurrent"] == 2  # explicit value preserved
     assert terminal_bench.to_dict()["max-input-tokens"] == 98304
     assert "agent-import-path" not in terminal_bench.to_dict()
@@ -72,7 +72,6 @@ def test_terminal_bench_apply_defaults_scales_n_concurrent(tmp_path: Path):
         inference_instances=4, base_url="http://127.0.0.1:31234"
     )
 
-    # 4 * TERMINAL_BENCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
     assert terminal_bench.n_concurrent == 32
     assert terminal_bench.to_dict()["use-pip-proxy"] is False
     assert [name for name, _ in model.autometrics.evaluators] == ["terminal_bench"]

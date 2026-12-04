@@ -4,10 +4,12 @@ class SLURM_REGIONS:
     o2 = "o2"
 
 
-SLURM_TEAMS = ("pretrain", "data", "alignment")
+SLURM_TEAMS = ("pretrain", "data", "alignment", "safety", "evaluation")
 # Clusters where the team partition (`<team>`) plus team QoS classes
 # (`<team>_high` / `<team>` / `<team>_low` / `normal`) replace `main`/`middle`.
-SLURM_TEAM_QOS_REGIONS = frozenset({SLURM_REGIONS.o1, SLURM_REGIONS.o2})
+SLURM_TEAM_QOS_REGIONS = frozenset(
+    {SLURM_REGIONS.o1, SLURM_REGIONS.o2, SLURM_REGIONS.o5}
+)
 
 
 class CLOUD_REGIONS:
@@ -78,6 +80,7 @@ DEFAULT_REGION_ENVS = {
         "UCX_RNDV_SCHEME": "get_zcopy",
         "NCCL_IB_HCA": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1",
         "NCCL_IB_DISABLE": "0",
+        "MC_TE_FILTERS": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
         "MOONCAKE_DEVICE": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
         "MOONCAKE_PROTOCOL": "rdma",
         "GLOO_SOCKET_IFNAME": "ib0",
@@ -110,6 +113,7 @@ DEFAULT_REGION_ENVS = {
         "UCX_RNDV_SCHEME": "get_zcopy",
         "NCCL_IB_HCA": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1",
         "NCCL_IB_DISABLE": "0",
+        "MC_TE_FILTERS": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
         "MOONCAKE_DEVICE": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
         "MOONCAKE_PROTOCOL": "rdma",
         "GLOO_SOCKET_IFNAME": "ib0",
@@ -142,6 +146,7 @@ DEFAULT_REGION_ENVS = {
         "UCX_RNDV_SCHEME": "get_zcopy",
         "NCCL_IB_HCA": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,mlx5_4:1,mlx5_5:1,mlx5_6:1,mlx5_7:1",
         "NCCL_IB_DISABLE": "0",
+        "MC_TE_FILTERS": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
         "MOONCAKE_DEVICE": "mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7",
         "MOONCAKE_PROTOCOL": "rdma",
         "GLOO_SOCKET_IFNAME": "ib0",

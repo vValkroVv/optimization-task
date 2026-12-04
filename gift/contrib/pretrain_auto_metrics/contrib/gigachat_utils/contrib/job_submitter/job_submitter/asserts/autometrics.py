@@ -170,7 +170,8 @@ class AutometricsJobAssertor(BaseJobAssertor):
         assert "input_tp_size" in convertation_params, self._pretty_print_missing_key(
             "autometrics.convertation.input_tp_size"
         )
-        mappers = convertation_params["mappers"]
+        # O-host delivery anonymizes mapper names; validate their canonical names.
+        mappers = [name.replace("papaya", "giga") for name in convertation_params["mappers"]]
         allowed_single_mappers = (
             "map_gigafsdp_to_hf_safetensor",
             "map_gigafsdp_to_hf",

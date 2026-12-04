@@ -372,6 +372,51 @@ class TestAutometricsAssertorHelpers:
                 {"tp": 8, "dp": 3, "enable-dp-attention": True}, job, {}
             )
 
+    def test_explicit_dp_one_is_checked_as_no_dp(self) -> None:
+        assertor = AutometricsJobAssertor()
+        job = _FakeAutoJob()
+        job.n_workers = 2
+
+        assertor._assert_inference_parallelism({"tp": 16, "dp": 1}, job, {})
+
+    @pytest.mark.parametrize(
+        "inference_params",
+        [
+            {"tp": 4, "dp": 1},
+            {"tp": 4, "dp": 1, "enable-dp-attention": True},
+        ],
+    )
+    def test_explicit_dp_one_still_has_to_fill_the_node(
+        self, inference_params: dict
+    ) -> None:
+        assertor = AutometricsJobAssertor()
+        job = _FakeAutoJob()
+
+        with pytest.raises(AssertionError, match="tp must be equal to 8"):
+            assertor._assert_inference_parallelism(inference_params, job, {})
+
+    @pytest.mark.parametrize("dp", [None, 3])
+    def test_dp_other_than_one_is_still_validated(self, dp: object) -> None:
+        assertor = AutometricsJobAssertor()
+        job = _FakeAutoJob()
+
+        with pytest.raises(AssertionError):
+            assertor._assert_inference_parallelism({"tp": 8, "dp": dp}, job, {})
+
+    def test_explicit_dp_one_no_longer_conflicts_with_pp(self) -> None:
+        assertor = AutometricsJobAssertor()
+        job = _FakeAutoJob()
+        job.n_workers = 4
+
+        assertor._assert_inference_parallelism({"tp": 16, "dp": 1, "pp": 2}, job, {})
+
+    def test_dp_above_one_still_requires_tp_times_dp_to_fill_the_node(self) -> None:
+        assertor = AutometricsJobAssertor()
+        job = _FakeAutoJob()
+
+        with pytest.raises(AssertionError, match=r"tp\*dp should be equal to n_gpus"):
+            assertor._assert_inference_parallelism({"tp": 16, "dp": 2}, job, {})
+
     def test_instruct_requirements_reject_missing_strategy_for_obm(self) -> None:
         assertor = AutometricsJobAssertor()
         with pytest.raises(AssertionError):

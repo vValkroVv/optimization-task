@@ -35,6 +35,8 @@ from node_runner.src.metrics.evaluators.interface import (
     ParallelInferenceEvaluator,
     ScoringMetricsEvaluator,
 )
+from node_runner.src.obm_proxy.obm_proxy_manager import ObmProxyManager
+from node_runner.src.obm_proxy.proxy.config import EgressTarget
 from node_runner.src.metrics.metrics_manager import (
     EVALUATED,
     EVALUATORS,
@@ -106,7 +108,10 @@ class _FakeEngine:
         self.key = key
         self.node = node
         self.log_profile = key
-        self.obm_proxy_manager = None
+        self.obm_proxy_manager: ObmProxyManager | None = None
+        if key == EVALUATED:
+            self.obm_proxy_manager = ObmProxyManager()
+            self.obm_proxy_manager.api_port = 29999
         self._factory = factory
         self._units = [
             EngineUnit(ranks=ranks, worker_urls=(f"http://{key}{list(ranks)}",))
@@ -132,6 +137,12 @@ class _FakeEngine:
 
     def stop(self):
         self._record("down")
+
+    def prepare_stop(self):
+        self._record("prepare_stop")
+
+    def is_stopped(self):
+        return False
 
     def close(self):
         self._record("close")
@@ -182,18 +193,27 @@ class _Config:
         judges: tuple = (),
         fail_on: tuple = (),
         seconds: float = 0.0,
+        options: dict | None = None,
     ):
         self.journal = journal
         self.name = name
         self.secondary_model_names = list(judges)
         self.fail_on = set(fail_on)
         self.seconds = seconds
+        self.options = options or {}
+        self.egress_verify_ssl = self.options.get("verify-ssl", False)
         self.applied: dict | None = None
         self.setup_args: tuple | None = None
         self.applied_before_setup: bool | None = None
 
     def apply_defaults(self, **kwargs):
         self.applied = kwargs
+
+    def to_dict(self) -> dict:
+        return dict(self.options)
+
+    def egress_overrides(self) -> dict[str, str]:
+        return {}
 
 
 class _Shooter(MetricsEvaluator):
@@ -231,6 +251,12 @@ class _Shooter(MetricsEvaluator):
 class _ScoringShooter(_Shooter, ScoringMetricsEvaluator):
     def run_phase(self, phase):
         self._stage(phase)
+
+
+class _RliShooter(_Shooter):
+    def run(self):
+        self.config.rli_url = self.get_rli_url()
+        self.config.internet = self.internet
 
 
 class _ParallelShooter(_Shooter, ParallelInferenceEvaluator):
@@ -409,6 +435,11 @@ def journal() -> list:
 
 
 @pytest.fixture(autouse=True)
+def internet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(JD, "internet_is_available", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def engines(monkeypatch: pytest.MonkeyPatch, journal: list) -> _Engines:
     factory = _Engines(journal)
     monkeypatch.setattr(metrics_manager, "InferenceManager", factory)
@@ -477,15 +508,14 @@ def capture_tensorboard(monkeypatch: pytest.MonkeyPatch) -> list:
 
 class TestEngineSetup:
     @pytest.mark.parametrize(
-        "latency,has_proxy,has_workers,replay,expected_url",
+        "latency,has_workers,replay,expected_url",
         [
-            (True, True, True, False, "http://evaluated/latency"),
-            (True, True, False, True, "http://evaluated/latency"),
-            (True, True, False, False, "http://evaluated"),
-            (True, False, True, False, "http://evaluated"),
-            (False, True, True, False, "http://evaluated"),
+            (True, True, False, "http://evaluated/latency"),
+            (True, False, True, "http://evaluated/latency"),
+            (True, False, False, "http://evaluated"),
+            (False, True, False, "http://evaluated"),
         ],
-        ids=["local", "replay", "external-api", "no-proxy", "bulk"],
+        ids=["local", "replay", "external-api", "bulk"],
     )
     def test_only_local_and_replayed_latency_shooters_use_priority_endpoint(
         self,
@@ -493,7 +523,6 @@ class TestEngineSetup:
         tmp_path,
         journal,
         latency,
-        has_proxy,
         has_workers,
         replay,
         expected_url,
@@ -504,7 +533,6 @@ class TestEngineSetup:
         manager.run_config.is_replay_mode = replay
         manager.run_config.autometrics.evaluators = [(name, config)]
         evaluated = manager.engines_by_key[EVALUATED]
-        evaluated.obm_proxy_manager = object() if has_proxy else None
         if not has_workers:
             evaluated.worker_urls = []
 
@@ -513,6 +541,54 @@ class TestEngineSetup:
         assert config.applied["base_url"] == expected_url
         assert config.applied["direct_base_url"] == "http://direct-evaluated"
         assert manager.tasks[0].latency is latency
+
+    @pytest.mark.parametrize(
+        ("internet", "options", "rli"),
+        [
+            (
+                True,
+                {},
+                EgressTarget(
+                    "https://rli.sberdevices.ru", verify=False, proxy_host="127.0.0.2"
+                ),
+            ),
+            (
+                False,
+                {},
+                EgressTarget(
+                    "https://gym.static.space", verify=False, proxy_host="127.0.0.2"
+                ),
+            ),
+            (
+                True,
+                {"verify-ssl": True},
+                EgressTarget(
+                    "https://rli.sberdevices.ru", verify=True, proxy_host="127.0.0.2"
+                ),
+            ),
+        ],
+        ids=["internet", "offline", "verify_ssl"],
+    )
+    def test_shooters_reach_external_services_through_the_evaluated_obm_proxy(
+        self, monkeypatch, tmp_path, journal, internet, options, rli
+    ):
+        monkeypatch.setattr(JD, "internet_is_available", lambda: internet)
+        name, config = _shooter(
+            monkeypatch, journal, "terminal_bench", _RliShooter, options=options
+        )
+        manager = _setup_manager(tmp_path)
+        manager.run_config.autometrics.evaluators = [(name, config)]
+        proxy = manager.engines_by_key[EVALUATED].obm_proxy_manager
+
+        manager._build_tasks()
+        manager.tasks[0].stage.run()
+
+        assert (config.rli_url, config.internet) == (
+            "http://127.0.0.2:29999",
+            internet,
+        )
+        assert proxy.egress_targets == {"terminal_bench": {"rli": rli}}
+        assert proxy.egress_targets["terminal_bench"]["rli"].proxy_host == "127.0.0.2"
 
     @pytest.mark.parametrize("is_master", [True, False], ids=["master", "worker"])
     def test_every_judge_is_built_once_in_config_order_on_every_node(
@@ -686,7 +762,7 @@ class TestWorker:
             executed = [
                 (entry[0], entry[1])
                 for entry in journal
-                if entry[0] in ("up", "down") and entry[2] == rank
+                if entry[0] in ("up", "prepare_stop", "down") and entry[2] == rank
             ]
             assert executed == published
 
@@ -732,11 +808,13 @@ class TestStages:
             ("op", "up", EVALUATED, (0, 1)),
             ("ran", "dredd", "generation"),
             ("shooter", "dredd", "single", None, "ok"),
+            ("op", "prepare_stop", EVALUATED, (0, 1)),
             ("op", "down", EVALUATED, (0, 1)),
             ("op", "up", "j", (0, 1)),
             ("ran", "dredd", "evaluation"),
             ("shooter", "dredd", "scoring", "j", "ok"),
             ("save", "dredd"),
+            ("op", "prepare_stop", "j", (0, 1)),
             ("op", "down", "j", (0, 1)),
             ("op", "finish", None, ()),
         ]
@@ -1349,6 +1427,9 @@ def test_dredd_get_metrics_always_converts_to_fractions(tmp_path: Path, monkeypa
         "".join(json.dumps({"uid": i}) + "\n" for i in range(10)), encoding="utf-8"
     )
     monkeypatch.setenv("DREDD_DATA_ROOT", str(data_root))
+    (evaluator.metrics_dir / "dredd_merged_config.yaml").write_text(
+        "datasets: [{name: a1, baseline: {name: b1}}]\n", encoding="utf-8"
+    )
     d = evaluator.metrics_dir / "arenas" / "a1" / "judgments" / "b1"
     d.mkdir(parents=True, exist_ok=True)
     (d / "judgment_summary.jsonl").write_text(
@@ -1368,7 +1449,8 @@ def test_dredd_generates_first_and_then_judges(
     commands: list[list[str]] = []
 
     class _Subprocess:
-        def __init__(self, cmd, *args):
+        def __init__(self, cmd, *args, timeout):
+            assert timeout == 86400
             commands.append(cmd)
 
         def start(self):

@@ -1,3 +1,4 @@
+import logging
 import os
 import random
 import re
@@ -6,6 +7,7 @@ import time
 import warnings
 from abc import ABC, abstractmethod
 from ast import literal_eval
+from base64 import b64decode
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -42,6 +44,12 @@ ERROR_TEMPLATES = [
         "Failed to establish a new connection: [Errno -2] Name or service not known'))"
     ),
 ]
+
+MAX_REQUEST_ATTEMPTS = 10
+
+
+class SearchInfrastructureError(RuntimeError):
+    pass
 
 
 def _unescape_literal_json_unicode(s: str) -> str:
@@ -88,7 +96,7 @@ def _text_from_response(response: requests.Response) -> str:
 def _fetch_url_with_fallbacks(url: str, timeout: float = 20.0) -> requests.Response:
     """
     Fetch HTML with same-origin Referer and without misleading Sec-Fetch headers from Google.
-    Retry with a minimal curl-like User-Agent on 403/404 when the origin responds differently.
+    Retry failed requests with a minimal curl-like User-Agent.
     """
     parsed = urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
@@ -123,12 +131,29 @@ def _fetch_url_with_fallbacks(url: str, timeout: float = 20.0) -> requests.Respo
         "Accept-Language": "en-US,en;q=0.9,*;q=0.8",
     }
 
-    resp = requests.get(url, headers=primary, timeout=timeout, allow_redirects=True)
-    if resp.status_code in (403, 404) or resp.status_code >= 500:
-        resp2 = requests.get(url, headers=fallback, timeout=timeout, allow_redirects=True)
-        if resp2.status_code < 400 or resp.status_code >= 500:
-            return resp2
-    return resp
+    last_error: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                url,
+                headers=primary if attempt == 0 else fallback,
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            if response.status_code < 400:
+                return response
+            if attempt == 0 and (
+                response.status_code in (403, 404, 408, 429)
+                or response.status_code >= 500
+            ):
+                continue
+            return response
+        except requests.RequestException as error:
+            last_error = error
+            if attempt == 0:
+                time.sleep(1.0)
+    assert last_error is not None
+    raise last_error
 
 
 
@@ -310,6 +335,8 @@ class BaseWebSearchAPI(ABC):
             else:
                 raise ValueError(f"Unsupported mode: {mode}")
 
+        except SearchInfrastructureError:
+            raise
         except Exception as e:
             return {"error": f"An error occurred while fetching {url}: {str(e)}"}
 
@@ -548,11 +575,13 @@ class SberWebSearch(BaseWebSearchAPI):
             return self._search_engine_query_rli(keywords, max_results)
 
         if not self._sber_search_url:
-            return {"error": "SBER_SEARCH_URL is not set. Add it to berkeley-function-call-leaderboard/.env."}
+            raise SearchInfrastructureError(
+                "SBER_SEARCH_URL is not set. Add it to berkeley-function-call-leaderboard/.env."
+            )
         if not self._sber_api_key:
-            return {
-                "error": "Sber API key is not set. Set SBER_SEARCH_API_KEY or SBER_API_KEY in .env."
-            }
+            raise SearchInfrastructureError(
+                "Sber API key is not set. Set SBER_SEARCH_API_KEY or SBER_API_KEY in .env."
+            )
 
         headers = {
             "Content-Type": "application/json",
@@ -571,8 +600,7 @@ class SberWebSearch(BaseWebSearchAPI):
             "additional_data": {"doc_count": mr},
         }
 
-        last_err = None
-        for attempt in range(3):
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
             try:
                 with _get_sber_search_post_semaphore():
                     resp = requests.post(
@@ -583,16 +611,13 @@ class SberWebSearch(BaseWebSearchAPI):
                         verify=False,
                     )
                 if resp.status_code != 200:
-                    if attempt == 2:
-                        return {"error": f"Search API returned HTTP {resp.status_code}"}
-                    time.sleep(1.0 * (attempt + 1))
-                    continue
+                    raise RuntimeError(f"Search API returned HTTP {resp.status_code}")
 
                 data = resp.json()
                 api_payload = data.get("payload", {})
 
                 if api_payload.get("status") != "success":
-                    return {"error": f"Search API status: {api_payload.get('status')}"}
+                    raise RuntimeError(f"Search API status: {api_payload.get('status')}")
 
                 documents = api_payload.get("documents", []) or []
                 sources = data.get("sources", {}) or {}
@@ -606,12 +631,11 @@ class SberWebSearch(BaseWebSearchAPI):
                     self._append_result(results, title, url, snippet)
                 return results
             except Exception as e:
-                last_err = e
-                if attempt == 2:
-                    return {"error": f"Search failed after 3 attempts: {e}"}
+                if attempt == MAX_REQUEST_ATTEMPTS - 1:
+                    raise SearchInfrastructureError(
+                        f"Search failed after {MAX_REQUEST_ATTEMPTS} attempts: {e}"
+                    ) from e
                 time.sleep(1.0 * (attempt + 1))
-
-        return {"error": f"Search failed after 3 attempts: {last_err}"}
 
     def fetch_url_content(self, url: str, mode: str = "raw") -> str:
         """
@@ -628,10 +652,7 @@ class SberWebSearch(BaseWebSearchAPI):
 
     def _fetch_url_content_rli(self, url: str):
         if not self._rli_gateway_url:
-            return {
-                "error": f"An error occurred while fetching {url}: "
-                "SBER_RLI_GATEWAY_URL is not set."
-            }
+            raise SearchInfrastructureError("SBER_RLI_GATEWAY_URL is not set.")
 
         headers = {
             "Content-Type": "application/json",
@@ -652,7 +673,8 @@ class SberWebSearch(BaseWebSearchAPI):
             },
         }
 
-        for attempt in range(3):
+        site_failures = 0
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
             try:
                 with _get_sber_search_post_semaphore():
                     resp = requests.post(
@@ -663,41 +685,64 @@ class SberWebSearch(BaseWebSearchAPI):
                         verify=False,
                     )
                 if resp.status_code != 200:
-                    if attempt == 2:
-                        return {
-                            "error": f"An error occurred while fetching {url}: "
-                            f"gateway returned HTTP {resp.status_code}"
-                        }
-                    time.sleep(1.0 * (attempt + 1))
-                    continue
+                    raise RuntimeError(f"Fetch gateway returned HTTP {resp.status_code}")
 
-                return self._parse_rli_fetch_response(resp.json(), url)
+                data = resp.json()
+                result, permanent_site_error = self._parse_rli_fetch_outcome(data, url)
+                if "error" not in result:
+                    return result
+                if permanent_site_error or site_failures >= 1:
+                    return result
+                site_failures += 1
+                time.sleep(1.0)
             except Exception as e:
-                if attempt == 2:
-                    return {"error": f"An error occurred while fetching {url}: {e}"}
+                if attempt == MAX_REQUEST_ATTEMPTS - 1:
+                    raise SearchInfrastructureError(
+                        f"Fetching {url} failed after {MAX_REQUEST_ATTEMPTS} attempts: {e}"
+                    ) from e
                 time.sleep(1.0 * (attempt + 1))
+        return result
 
-        return {"error": f"An error occurred while fetching {url}: unknown error"}
+    def _parse_rli_fetch_outcome(
+        self, data: object, url: str
+    ) -> tuple[dict, bool]:
+        """Parse RLI get_url_content response; raise ValueError on RLI envelope failure."""
+        if not isinstance(data, dict):
+            raise ValueError("Invalid RLI fetch response")
+        if data.get("status") == "error" or data.get("error") is not None:
+            raise ValueError(f"RLI fetch execution error: {data.get('error')}")
+        if "status" in data and data.get("status") != "ok":
+            raise ValueError(f"Unexpected RLI fetch envelope status: {data.get('status')}")
 
-    def _parse_rli_fetch_response(self, data: object, url: str):
-        """
-        Extract page content from the get_url_content gateway response.
+        metadata = self._rli_find_metadata(data)
+        status = metadata.get("status")
+        if metadata.get("run_success") is False or status not in (None, "success"):
+            # Distinguish target website errors reported by get_url_content (Hop 2)
+            # from malformed or missing RLI tool output (Hop 1).
+            http_statuses = metadata.get("http_statuses")
+            if status == "failed" and isinstance(metadata.get("urls"), list) and isinstance(
+                http_statuses, list
+            ):
+                permanent = bool(http_statuses) and all(
+                    isinstance(code, int)
+                    and 400 <= code < 500
+                    and code not in (408, 429)
+                    for code in http_statuses
+                )
+                return (
+                    {
+                        "error": f"An error occurred while fetching {url}: "
+                        f"gateway status {status}, error: {metadata.get('error')}"
+                    },
+                    permanent,
+                )
+            raise ValueError(
+                f"RLI fetch did not confirm success: status={status}, error={metadata.get('error')}"
+            )
 
-        The gateway nests the payload as a stringified Python literal under ``output.text``,
-        shaped like ``{'status': 'success', 'content': [{'content': "...", 'url': "..."}]}``.
-        We literal_eval it (which also resolves the embedded \\n / \\xa0 escapes) and return the
-        same ``{"content": <text>}`` shape as the direct fetch, preferring the entry whose url
-        matches the request.
-        """
         entries = self._rli_extract_fetch_entries(data)
         if not entries:
-            metadata = self._rli_find_metadata(data)
-            status = metadata.get("status") if isinstance(metadata, dict) else None
-            if status not in (None, "success"):
-                return {
-                    "error": f"An error occurred while fetching {url}: gateway status {status}"
-                }
-            return {"error": f"An error occurred while fetching {url}: empty gateway response"}
+            raise ValueError(f"Empty RLI fetch response for {url}")
 
         chosen = None
         for entry in entries:
@@ -708,7 +753,14 @@ class SberWebSearch(BaseWebSearchAPI):
             chosen = entries[0]
 
         content = str(chosen.get("content", "") or "")
-        return {"content": _unescape_literal_json_unicode(content)}
+        return {"content": _unescape_literal_json_unicode(content)}, False
+
+    def _parse_rli_fetch_response(self, data: object, url: str):
+        try:
+            result, _ = self._parse_rli_fetch_outcome(data, url)
+            return result
+        except ValueError as exc:
+            return {"error": f"An error occurred while fetching {url}: {exc}"}
 
     @classmethod
     def _rli_extract_fetch_entries(cls, obj: object) -> list:
@@ -760,13 +812,13 @@ class SberWebSearch(BaseWebSearchAPI):
         string and normalise to the same {title, href, body} shape as the direct backend.
         """
         if not self._rli_gateway_url:
-            return {
-                "error": "SBER_RLI_GATEWAY_URL is not set; cannot reach the RLI api-gateway."
-            }
+            raise SearchInfrastructureError(
+                "SBER_RLI_GATEWAY_URL is not set; cannot reach the RLI api-gateway."
+            )
         if not self._sber_search_url:
-            return {
-                "error": "SBER_SEARCH_URL (retrieval URL) is not set; required as the RLI gateway target."
-            }
+            raise SearchInfrastructureError(
+                "SBER_SEARCH_URL (retrieval URL) is not set; required as the RLI gateway target."
+            )
 
         headers = {
             "Content-Type": "application/json",
@@ -788,8 +840,7 @@ class SberWebSearch(BaseWebSearchAPI):
             },
         }
 
-        last_err = None
-        for attempt in range(3):
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
             try:
                 with _get_sber_search_post_semaphore():
                     resp = requests.post(
@@ -800,22 +851,26 @@ class SberWebSearch(BaseWebSearchAPI):
                         verify=False,
                     )
                 if resp.status_code != 200:
-                    if attempt == 2:
-                        return {"error": f"Search API returned HTTP {resp.status_code}"}
-                    time.sleep(1.0 * (attempt + 1))
-                    continue
+                    raise RuntimeError(f"Search API returned HTTP {resp.status_code}")
 
-                return self._parse_rli_response(resp.json())
+                result = self._parse_rli_response(resp.json())
+                if isinstance(result, dict) and "error" in result:
+                    raise RuntimeError(result["error"])
+                return result
             except Exception as e:
-                last_err = e
-                if attempt == 2:
-                    return {"error": f"Search failed after 3 attempts: {e}"}
+                if attempt == MAX_REQUEST_ATTEMPTS - 1:
+                    raise SearchInfrastructureError(
+                        f"Search failed after {MAX_REQUEST_ATTEMPTS} attempts: {e}"
+                    ) from e
                 time.sleep(1.0 * (attempt + 1))
-
-        return {"error": f"Search failed after 3 attempts: {last_err}"}
 
     def _parse_rli_response(self, data: object):
         metadata = self._rli_find_metadata(data)
+        if metadata.get("run_success") is False:
+            return {"error": f"Search backend failed: {metadata.get('error')}"}
+        status = metadata.get("status")
+        if status not in (None, "success"):
+            return {"error": f"Search API status: {status}"}
         sources = (metadata.get("sources") if isinstance(metadata, dict) else None) or {}
 
         documents = self._rli_extract_documents(data)
@@ -831,25 +886,28 @@ class SberWebSearch(BaseWebSearchAPI):
                     title = str(source.get("title", "") or "")
             self._append_result(results, title, href, text)
 
-        if not results:
-            status = metadata.get("status") if isinstance(metadata, dict) else None
-            if status not in (None, "success"):
-                return {"error": f"Search API status: {status}"}
         return results
 
     @staticmethod
     def _rli_find_metadata(obj: object) -> dict:
-        """Locate the metadata dict (the one carrying ``sources``) anywhere in the response."""
+        """Locate metadata, preferring explicit errors over citation sources."""
         stack = [obj]
+        metadata = {}
         while stack:
             cur = stack.pop()
             if isinstance(cur, dict):
-                if "sources" in cur or "document_count" in cur:
+                if cur.get("run_success") is False or cur.get("status") in (
+                    "error",
+                    "fail",
+                    "failed",
+                ):
                     return cur
+                if not metadata and ("sources" in cur or "document_count" in cur):
+                    metadata = cur
                 stack.extend(cur.values())
             elif isinstance(cur, list):
                 stack.extend(cur)
-        return {}
+        return metadata
 
     @classmethod
     def _rli_extract_documents(cls, obj: object) -> list:
@@ -911,20 +969,427 @@ class SberWebSearch(BaseWebSearchAPI):
         return {}
 
 
+_GATEWAY_SEARCH_LOCK = threading.Lock()
+_GATEWAY_LAST_REQUEST = 0.0
+# Per-process share of the key quota (60 RPS for all PAM runs), override via env.
+_GATEWAY_DEFAULT_RPS = 2.0
+_GATEWAY_MAX_RETRY_DELAY = 60.0
+_GATEWAY_SEARCH_TYPES = ("auto", "en", "ru")
+_RLI_XANDEX_TOOL_NAME = b64decode("dW5pZmllZF93ZWJzZWFyY2hfeWFuZGV4").decode("utf-8")
+_RLI_XANDEX_TOOL_VERSION = "1.0.4"
+_RLI_XANDEX_DOC_COUNT_MAX = 10
+_RLI_EMPTY_RESULT_ERRORS = frozenset(
+    ("provider returned no results", "provider reported search failure")
+)
+_RLI_PERMANENT_ERROR_CODES = frozenset(("INVALID_ARGUMENT", "CONFIG_MISSING"))
+_EGRESS_ERROR_TYPE = re.compile(
+    r"[a-z_]+ request failed: "
+    r"(ConnectError|ProxyError|ReadError|WriteError|CloseError|"
+    r"RemoteProtocolError|LocalProtocolError|UnsupportedProtocol)\("
+)
+_EGRESS_ERROR_REASON = re.compile(
+    r"temporary failure in name resolution|name or service not known|"
+    r"nodename nor servname provided, or not known|no address associated with hostname|"
+    r"connection refused|network is unreachable|no route to host|"
+    r"connection reset by peer|all connection attempts failed|"
+    r"server disconnected without sending a response|certificate verify failed|"
+    r"tls handshake|407 proxy authentication required|403 forbidden|502 bad gateway"
+)
+
+
+def _gateway_502_detail(response: requests.Response) -> str:
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return "unavailable"
+    detail = body.get("detail") if isinstance(body, dict) else None
+    error = _EGRESS_ERROR_TYPE.match(detail) if isinstance(detail, str) else None
+    if error is None:
+        return "unavailable"
+
+    # Log only recognized diagnostics. Exception text can contain credentials or URLs.
+    message = detail[error.end() :].lower()
+    errno = re.match(r"['\"]\[errno (-?[0-9]{1,3})\]", message)
+    reason = _EGRESS_ERROR_REASON.search(message)
+    parts = [error.group(1)]
+    if errno:
+        parts.append(f"[Errno {errno.group(1)}]")
+    if reason:
+        parts.append(reason.group())
+    return " ".join(parts)
+
+
+def _gateway_rps() -> float:
+    raw = os.environ.get("BFCL_GATEWAY_RPS", "").strip()
+    try:
+        rps = float(raw or _GATEWAY_DEFAULT_RPS)
+    except ValueError:
+        rps = 0.0
+    if not 0 < rps < float("inf"):
+        raise SearchInfrastructureError(f"Invalid BFCL_GATEWAY_RPS: {raw!r}")
+    return rps
+
+
+def _gateway_search_type(explicit: Optional[str] = None) -> str:
+    raw = (
+        explicit if explicit is not None else os.environ.get("BFCL_SEARCH_TYPE", "")
+    ).strip()
+    mode = (raw or "en").lower()
+    if mode not in _GATEWAY_SEARCH_TYPES:
+        allowed = ", ".join(_GATEWAY_SEARCH_TYPES)
+        raise SearchInfrastructureError(
+            f"Invalid BFCL_SEARCH_TYPE: {raw!r}. Choose one of: {allowed}"
+        )
+    return mode
+
+
+def _resolve_xandex_search_type(query: str, mode: str) -> str:
+    if mode in ("en", "ru"):
+        return mode
+    # Pure ASCII code-point check for Cyrillic blocks (U+0400..U+052F) survives deployment anonymization.
+    return "ru" if any(0x0400 <= ord(ch) <= 0x052F for ch in query) else "en"
+
+
+def _reserve_gateway_slot(interval: float) -> float:
+    """Reserve the next request start shared by all threads; return the wait."""
+    global _GATEWAY_LAST_REQUEST
+    with _GATEWAY_SEARCH_LOCK:
+        now = time.monotonic()
+        start = max(now, _GATEWAY_LAST_REQUEST + interval)
+        _GATEWAY_LAST_REQUEST = start
+    return start - now
+
+
+def _gateway_retry_delay(attempt: int, retry_after: Optional[str]) -> float:
+    try:
+        delay = float(retry_after) if retry_after else None
+    except ValueError:
+        delay = None
+    if delay is None or not 0 <= delay < float("inf"):
+        delay = 2.0**attempt + random.uniform(0.0, 1.0)
+    return min(delay, _GATEWAY_MAX_RETRY_DELAY)
+
+
+class GigaGatewayWebSearch(SberWebSearch):
+    """xandex search via GigaGateway unified API or RLI tool, with Sber/RLI page fetch."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        search_url: Optional[str] = None,
+        search_type: Optional[str] = None,
+    ):
+        super().__init__()
+        self._gateway_api_key = (
+            api_key or os.environ.get("WEBSEARCH_API_KEY", "")
+        ).strip()
+        explicit_gateway_url = (
+            search_url or os.environ.get("BFCL_GATEWAY_URL", "")
+        ).strip()
+        self._explicit_gateway_url = bool(explicit_gateway_url)
+        self._explicit_rli_gateway_url = bool(
+            os.environ.get("SBER_RLI_GATEWAY_URL", "").strip()
+        )
+        # Keep wire values intact when PAM anonymizes provider names for deployment.
+        self._gateway_url = (
+            explicit_gateway_url
+            or b64decode(
+                "aHR0cHM6Ly9naWdhZ2F0ZXdheS5leWUuc2FsdXRlLnJ1L3VuaWZpZWQvdjEvc2VhcmNo"
+            ).decode()
+        )
+        self._gateway_engine = b64decode("eWFuZGV4").decode("utf-8")
+        self._gateway_search_type = _gateway_search_type(search_type)
+        self._gateway_interval = 1.0 / _gateway_rps()
+
+    @property
+    def _use_rli(self) -> bool:
+        return not self._explicit_gateway_url and self._explicit_rli_gateway_url
+
+    def search_engine_query(
+        self,
+        keywords: str,
+        max_results: Optional[int] = 10,
+        region: Optional[str] = "wt-wt",
+    ):
+        _ = region
+        if not self._gateway_api_key:
+            raise SearchInfrastructureError("WEBSEARCH_API_KEY is not set")
+        if not isinstance(keywords, str) or not keywords.strip() or len(keywords) > 400:
+            return {
+                "error": "Search query must contain non-whitespace text and be at most 400 characters long."
+            }
+
+        mr = max(1, int(max_results or 10))
+        resolved_type = _resolve_xandex_search_type(keywords, self._gateway_search_type)
+        if self._use_rli:
+            return self._search_engine_query_rli(keywords, mr, resolved_type)
+        return self._search_engine_query_direct(keywords, mr, resolved_type)
+
+    def _search_engine_query_direct(
+        self,
+        keywords: str,
+        max_results: int,
+        resolved_type: str,
+    ) -> list:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Api-Key": self._gateway_api_key,
+            "X-Use-Cache": "false",
+        }
+        payload = {
+            "query": keywords,
+            "engines": [self._gateway_engine],
+            "max_results": max_results,
+            "timeout_ms": 30000,
+        }
+        if resolved_type == "en":
+            payload["country"] = "US"
+        logged_502 = False
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
+            retry_after = None
+            try:
+                # Starts are paced across instances/threads, including retries;
+                # requests themselves may overlap.
+                time.sleep(_reserve_gateway_slot(self._gateway_interval))
+                resp = requests.post(
+                    self._gateway_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=35.0,
+                    allow_redirects=False,
+                )
+                retry_after = resp.headers.get("Retry-After")
+                if resp.status_code == 502 and not logged_502:
+                    logged_502 = True
+                    logging.getLogger(__name__).warning(
+                        "Gateway HTTP 502 (attempt %d): detail=%s",
+                        attempt + 1,
+                        _gateway_502_detail(resp),
+                    )
+                if 400 <= resp.status_code < 500 and resp.status_code not in (408, 429):
+                    raise SearchInfrastructureError(f"Gateway HTTP {resp.status_code}")
+                if resp.status_code != 200:
+                    raise ValueError(f"Gateway HTTP {resp.status_code}")
+                return self._parse_gateway_response(resp.json())
+            except (
+                requests.RequestException,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as error:
+                if attempt == MAX_REQUEST_ATTEMPTS - 1:
+                    raise SearchInfrastructureError(
+                        f"Gateway search failed after {MAX_REQUEST_ATTEMPTS} attempts: {error}"
+                    ) from error
+                time.sleep(_gateway_retry_delay(attempt, retry_after))
+
+    def _search_engine_query_rli(
+        self,
+        keywords: str,
+        max_results: int,
+        resolved_type: str,
+    ) -> list:
+        if not self._rli_gateway_url:
+            raise SearchInfrastructureError("SBER_RLI_GATEWAY_URL is not set")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        payload = {
+            "tool": {
+                "name": _RLI_XANDEX_TOOL_NAME,
+                "version": _RLI_XANDEX_TOOL_VERSION,
+            },
+            "input": {
+                "query": keywords,
+                "doc_count": min(max_results, _RLI_XANDEX_DOC_COUNT_MAX),
+                "search_type": resolved_type,
+                "timeout": 30,
+                "api_key": self._gateway_api_key,
+            },
+        }
+        verify_tls = os.environ.get("REQUESTS_CA_BUNDLE") or False
+        logged_502 = False
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
+            retry_after = None
+            try:
+                time.sleep(_reserve_gateway_slot(self._gateway_interval))
+                resp = requests.post(
+                    self._rli_gateway_url,
+                    headers=headers,
+                    json=payload,
+                    timeout=45.0,
+                    verify=verify_tls,
+                    allow_redirects=False,
+                )
+                retry_after = resp.headers.get("Retry-After")
+                if resp.status_code == 502 and not logged_502:
+                    logged_502 = True
+                    logging.getLogger(__name__).warning(
+                        "RLI search HTTP 502 (attempt %d): detail=%s",
+                        attempt + 1,
+                        _gateway_502_detail(resp),
+                    )
+                if resp.status_code != 200:
+                    code = self._rli_error_code(resp)
+                    if code in _RLI_PERMANENT_ERROR_CODES:
+                        raise SearchInfrastructureError(
+                            f"RLI {code} (HTTP {resp.status_code})"
+                        )
+                    if 400 <= resp.status_code < 500 and resp.status_code not in (
+                        408,
+                        429,
+                    ):
+                        raise SearchInfrastructureError(f"RLI HTTP {resp.status_code}")
+                    raise ValueError(f"RLI HTTP {resp.status_code}")
+                return self._parse_rli_xandex_response(resp.json(), max_results)
+            except (
+                requests.RequestException,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as error:
+                if attempt == MAX_REQUEST_ATTEMPTS - 1:
+                    raise SearchInfrastructureError(
+                        f"RLI xandex search failed after {MAX_REQUEST_ATTEMPTS} attempts: {error}"
+                    ) from error
+                time.sleep(_gateway_retry_delay(attempt, retry_after))
+
+    @staticmethod
+    def _rli_error_code(response: requests.Response) -> Optional[str]:
+        try:
+            body = response.json()
+        except (ValueError, RecursionError):
+            return None
+        error = body.get("error") if isinstance(body, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        return code if isinstance(code, str) else None
+
+    def _parse_rli_xandex_response(self, data: object, max_results: int) -> list:
+        if not isinstance(data, dict):
+            raise ValueError("Invalid RLI response")
+        if data.get("status") == "error" or data.get("error") is not None:
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, str) and code in _RLI_PERMANENT_ERROR_CODES:
+                raise SearchInfrastructureError(f"RLI {code}")
+            raise ValueError(f"RLI tool execution error: {code or 'unknown'}")
+        if data.get("status") != "ok":
+            raise ValueError("RLI response did not confirm ok status")
+
+        result = data.get("result")
+        output = result.get("output") if isinstance(result, dict) else None
+        if not isinstance(output, dict):
+            raise ValueError("RLI response has no output object")
+        metadata = output.get("metadata")
+        raw_text = output.get("text")
+        if not isinstance(metadata, dict) or not isinstance(raw_text, str) or not raw_text:
+            raise ValueError("RLI output missing metadata or text")
+
+        try:
+            parsed = literal_eval(raw_text)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as exc:
+            raise ValueError("RLI output text is not a valid literal") from exc
+        if not isinstance(parsed, dict) or not isinstance(
+            parsed.get("search_results"), list
+        ):
+            raise ValueError("RLI output text has no search_results list")
+
+        # XML search reports 0 hits as <error code="15">, which the RLI tool
+        # maps to HTTP 200, run_success=False, error_type="none", search_results=[].
+        if metadata.get("run_success") is False:
+            if (
+                metadata.get("http_status") == 200
+                and metadata.get("error_type") == "none"
+                and metadata.get("error") in _RLI_EMPTY_RESULT_ERRORS
+                and parsed["search_results"] == []
+            ):
+                return []
+            raise ValueError(f"RLI search failed: {metadata.get('status')}")
+
+        if (
+            metadata.get("run_success") is not True
+            or metadata.get("status") != "success"
+            or parsed.get("status") != "success"
+        ):
+            raise ValueError("RLI search did not confirm success")
+
+        results = []
+        for doc in parsed["search_results"]:
+            if not isinstance(doc, dict):
+                raise ValueError("RLI returned a non-object document")
+            title, url, snippet = (
+                doc.get("title", ""),
+                doc.get("url"),
+                doc.get("text", ""),
+            )
+            if (
+                not isinstance(title, str)
+                or not isinstance(snippet, str)
+                or (url is not None and not isinstance(url, str))
+            ):
+                raise ValueError("RLI returned malformed document fields")
+            self._append_result(results, title, url or "", snippet)
+        # The RLI tool returns the full search page (~20 docs) regardless of doc_count.
+        return results[:max_results]
+
+    def _parse_gateway_response(self, data: object) -> list:
+        if not isinstance(data, dict):
+            raise ValueError("Invalid gateway response")
+        diagnostics = data.get("diagnostics")
+        if not isinstance(diagnostics, dict) or diagnostics.get("status") != "success":
+            raise ValueError("Gateway search did not confirm success")
+        sources = diagnostics.get("sources", [])
+        if not isinstance(sources, list) or any(
+            not isinstance(source, dict)
+            or source.get("status") not in ("success", "empty")
+            for source in sources
+        ):
+            raise ValueError("Gateway source failed or has unknown status")
+        documents = data.get("results")
+        if not isinstance(documents, list):
+            raise ValueError("Gateway response has no result collection")
+        results = []
+        for doc in documents:
+            if not isinstance(doc, dict) or doc.get("engine") != self._gateway_engine:
+                raise ValueError(
+                    "Gateway returned an invalid document or unexpected engine"
+                )
+            title, url, snippet = (
+                doc.get("title", ""),
+                doc.get("url"),
+                doc.get("snippet", ""),
+            )
+            if (
+                not isinstance(title, str)
+                or not isinstance(snippet, str)
+                or (url is not None and not isinstance(url, str))
+            ):
+                raise ValueError("Gateway returned malformed document fields")
+            self._append_result(results, title, url or "", snippet)
+        return results
+
+
 _WEB_SEARCH_BACKENDS = {
     "serpapi": SerpAPIWebSearch,
     "duckduckgo": DuckDuckGoFreeWebSearch,
     "sber": SberWebSearch,
+    "xandex": GigaGatewayWebSearch,
 }
 
 
-def configure_web_search_backend(backend: str) -> None:
+def configure_web_search_backend(
+    backend: str, search_type: Optional[str] = None
+) -> None:
     """Set module-level WebSearchAPI to the chosen backend class."""
     global WebSearchAPI
     key = (backend or "serpapi").strip().lower()
     if key not in _WEB_SEARCH_BACKENDS:
         allowed = ", ".join(sorted(_WEB_SEARCH_BACKENDS))
         raise ValueError(f"Unknown web search backend {backend!r}. Choose one of: {allowed}")
+    if search_type is not None:
+        os.environ["BFCL_SEARCH_TYPE"] = _gateway_search_type(search_type)
     WebSearchAPI = _WEB_SEARCH_BACKENDS[key]
 
 

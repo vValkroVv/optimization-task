@@ -36,6 +36,7 @@ autometrics:
     username: ${user}
 
   obm_proxy:
+    use-default-sampling-params: true
     # sampling-params:
     #   temperature: 0.7
     chat-template-kwargs:
@@ -49,6 +50,12 @@ autometrics:
     jobbench:
       judge_model_name: Qwen3.5-397B-A17B-FP8
       max_input_tokens: 98304
+    healthadminbench:
+      judge-model-name: Qwen3.5-397B-A17B-FP8
+
+    widesearch:
+      judge:
+        model_name: Qwen3-30B-A3B-Instruct-2507-FP8
 
     gigametric:
       benchmarks:
@@ -79,28 +86,49 @@ autometrics:
       model: gigachat-FC
       test_category: all
 
-    harbor_rli:
-      runs:
-        - benchmark: harness-bench-lite
-          n-concurrent: 64
-          pass-at-k: 8
-          agent-timeout: 25200
-          benchmark-kwargs:
-            forward-reasoning-history: true
-            recursion-limit: 80
-        - benchmark: harness-bench-medium
-          n-concurrent: 64
-          pass-at-k: 8
-          agent-timeout: 25200
-          benchmark-kwargs:
-            forward-reasoning-history: true
-            recursion-limit: 80
-        - benchmark: cowork-bench
-          agent: strands
-          max-tokens: 32768
-          n-concurrent: 64
-          pass-at-k: 1
-          agent-timeout: 25200
+    harness_bench_lite:
+      job-name: harness-bench-lite
+      # agent: deepagents  # 0.6.12; default for this config
+      # agent: hermes  # 0.21.7
+      # agent: pi  # 1.1.0
+      # agent: codex  # 0.162.1
+      # agent: mini-swe-agent  # 2.3.0
+      agent: deepagents
+      n-concurrent: 64
+      pass-at-k: 8
+      agent-timeout: 25200
+      benchmark-kwargs:
+        forward-reasoning-history: true
+        recursion-limit: 80
+
+    harness_bench_medium:
+      job-name: harness-bench-medium
+      # agent: deepagents  # 0.6.12; default for this config
+      # agent: hermes  # 0.21.7
+      # agent: pi  # 1.1.0
+      # agent: codex  # 0.162.1
+      # agent: mini-swe-agent  # 2.3.0
+      agent: deepagents
+      n-concurrent: 64
+      pass-at-k: 8
+      agent-timeout: 25200
+      benchmark-kwargs:
+        forward-reasoning-history: true
+        recursion-limit: 80
+
+    cowork_bench:
+      job-name: cowork-bench
+      # agent: strands  # 1.42.0; default for this config
+      # agent: deepagents  # 0.6.12
+      # agent: hermes  # 0.21.7
+      # agent: pi  # 1.1.0
+      # agent: codex  # 0.162.1
+      # agent: mini-swe-agent  # 2.3.0
+      agent: strands
+      max-tokens: 32768
+      n-concurrent: 64
+      pass-at-k: 1
+      agent-timeout: 25200
 
     tau2:
       domains:

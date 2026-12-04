@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,9 @@ from typing import Dict
 
 import pytest
 from node_runner.src.job_dispatcher import JD
-from node_runner.src.job_dispatcher.cache_scores import iter_compressed_jsonl_bytes
+from node_runner.src.job_dispatcher.cache_scores import (
+    iter_compressed_jsonl_bytes,
+)
 from node_runner.src.job_dispatcher.measurement import (
     MeasurementFiles,
     MeasurementUpload,
@@ -113,6 +116,8 @@ DEFAULT_APPROX_TOLERANCE = 0.0001
 # MultiPL-E executor environment
 EXPLICIT_TASKPROXY_URL = "http://explicit-executor:8888"
 ONLINE_TASKPROXY_URL = "http://yt.eye.salute.ru:8888"
+CONTRIB_LM_EVAL_PATH = "/pam/contrib/lm_evaluation_harness"
+OTHER_PYTHONPATH = "/pam"
 CACHE_ONLY_ENABLED = "1"
 PLAINTEXT_SECRET = "s3cr3t"
 
@@ -497,6 +502,21 @@ class TestLmEvalEvaluator:
         converted = evaluator.get_metrics()
         assert converted[METRIC_BBH_KEY] == METRIC_BBH_VALUE
 
+    @pytest.mark.parametrize("prefix", ["obm_enc_", "lm_eval_enc_"])
+    def test_get_metrics_reads_encoded_results_like_plain_ones(
+        self, tmp_path: Path, prefix: str
+    ) -> None:
+        for plain in MOCK_METRICS_DIR.iterdir():
+            name = base64.urlsafe_b64encode(plain.name.encode()).decode()
+            with gzip.open(tmp_path / f"{prefix}{name}", "wt") as f:
+                f.write(plain.read_text())
+        plain_evaluator = LmEvalEvaluator()
+        plain_evaluator.metrics_dir = MOCK_METRICS_DIR
+        encoded_evaluator = LmEvalEvaluator()
+        encoded_evaluator.metrics_dir = tmp_path
+
+        assert encoded_evaluator.get_metrics() == plain_evaluator.get_metrics()
+
     def test_get_metrics_parses_bouquet_group_metric(self) -> None:
         evaluator = LmEvalEvaluator()
         evaluator.metrics_dir = MOCK_METRICS_DIR
@@ -551,6 +571,22 @@ class TestLmEvalEvaluator:
         self, tmp_path: Path, filename: str, expected: bool
     ) -> None:
         (tmp_path / filename).write_text(EMPTY_JSON_CONTENT)
+
+        assert LmEvalEvaluator._is_already_calculated("agieval", tmp_path) is expected
+
+    @pytest.mark.parametrize(
+        ("filename", "expected"),
+        [
+            ("agieval_2026-06-04T13-48-57.987979.json", True),
+            ("samples_agieval_aqua_rat_2026-06-04T13-48-57.987979.jsonl", False),
+        ],
+    )
+    @pytest.mark.parametrize("prefix", ["obm_enc_", "lm_eval_enc_"])
+    def test_already_calculated_decodes_encoded_names(
+        self, tmp_path: Path, filename: str, expected: bool, prefix: str
+    ) -> None:
+        name = base64.urlsafe_b64encode(filename.encode()).decode()
+        (tmp_path / f"{prefix}{name}").write_bytes(b"")
 
         assert LmEvalEvaluator._is_already_calculated("agieval", tmp_path) is expected
 
@@ -680,9 +716,16 @@ class TestLmEvalEvaluator:
 
         class _Pool:
             def __init__(
-                self, cmds_to_run, max_parallel, autometrics_log_file, cwd, env
+                self,
+                cmds_to_run,
+                max_parallel,
+                autometrics_log_file,
+                cwd,
+                env,
+                timeout=None,
             ):
                 assert cmds_to_run == {"a": ["cmd"]}
+                assert timeout == 86400
 
             def run_all(self):
                 called["run_all"] += 1
@@ -702,9 +745,16 @@ class TestLmEvalEvaluator:
 
         class _Pool:
             def __init__(
-                self, cmds_to_run, max_parallel, autometrics_log_file, cwd, env
+                self,
+                cmds_to_run,
+                max_parallel,
+                autometrics_log_file,
+                cwd,
+                env,
+                timeout=None,
             ):
                 assert cmds_to_run == {"a": ["cmd"]}
+                assert timeout == 86400
                 assert max_parallel == 5
                 assert cwd is None
                 assert env is not None
@@ -1104,6 +1154,112 @@ class TestLmEvalEvaluator:
         env = LmEvalEvaluator()._build_lm_eval_env()
 
         assert "YT_TASKPROXY_BASE_URL" not in env
+
+    @pytest.fixture
+    def unpack_env(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        archive_part = tmp_path / "lm_eval_data.tar.zst.00"
+        marker = tmp_path / "lm_eval_data.unpacked"
+        commands: list[list[str]] = []
+        fail = {"exit_code": False}
+
+        class FakeSubprocessManager:
+            def __init__(self, cmd, log_file, cwd, run_name):
+                commands.append(cmd)
+
+            def start(self):
+                pass
+
+            def wait_for_completion(self):
+                pass
+
+            def raise_for_exit_code(self):
+                if fail["exit_code"]:
+                    raise RuntimeError("tar failed")
+
+        monkeypatch.setattr(lm_eval_module, "SubprocessManager", FakeSubprocessManager)
+        monkeypatch.setattr(
+            LmEvalEvaluator,
+            "DATA_ARCHIVE_GLOB",
+            str(tmp_path / "lm_eval_data.tar.zst.*"),
+        )
+        monkeypatch.setattr(LmEvalEvaluator, "DATA_UNPACKED_MARKER", marker)
+        return archive_part, marker, commands, fail
+
+    @pytest.mark.parametrize(
+        ("has_archive", "already_unpacked", "expected_unpacks", "expected_marker"),
+        [
+            (True, False, 1, True),
+            (True, True, 0, True),
+            (False, False, 0, False),
+        ],
+    )
+    def test_unpack_data_runs_once_per_container_and_only_with_an_archive(
+        self,
+        unpack_env,
+        has_archive: bool,
+        already_unpacked: bool,
+        expected_unpacks: int,
+        expected_marker: bool,
+    ):
+        archive_part, marker, commands, _ = unpack_env
+        if has_archive:
+            archive_part.write_bytes(b"")
+        if already_unpacked:
+            marker.touch()
+
+        LmEvalEvaluator._unpack_data()
+
+        assert len(commands) == expected_unpacks
+        assert marker.exists() is expected_marker
+
+    def test_unpack_data_pipes_all_archive_parts_into_tar(self, unpack_env):
+        archive_part, _, commands, _ = unpack_env
+        archive_part.write_bytes(b"")
+
+        LmEvalEvaluator._unpack_data()
+
+        assert commands == [
+            [
+                "bash",
+                "-c",
+                f"set -o pipefail; cat {LmEvalEvaluator.DATA_ARCHIVE_GLOB} "
+                "| tar --zstd -xf - -C /home/user",
+            ]
+        ]
+
+    def test_unpack_data_failure_leaves_no_marker(self, unpack_env):
+        archive_part, marker, _, fail = unpack_env
+        archive_part.write_bytes(b"")
+        fail["exit_code"] = True
+
+        with pytest.raises(RuntimeError):
+            LmEvalEvaluator._unpack_data()
+
+        assert not marker.exists()
+
+    @pytest.mark.parametrize(
+        ("internet", "expected_pythonpath", "expected_encrypt"),
+        [
+            (True, f"{CONTRIB_LM_EVAL_PATH}:{OTHER_PYTHONPATH}", None),
+            (False, OTHER_PYTHONPATH, "1"),
+        ],
+    )
+    def test_build_lm_eval_env_offline_uses_image_tasks_and_encodes_outputs(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        internet: bool,
+        expected_pythonpath: str,
+        expected_encrypt: str | None,
+    ):
+        monkeypatch.setenv("PYTHONPATH", f"{CONTRIB_LM_EVAL_PATH}:{OTHER_PYTHONPATH}")
+        monkeypatch.setenv("MULTIPL_E_CACHE_ONLY", CACHE_ONLY_ENABLED)
+        monkeypatch.delenv("LM_EVAL_ENCRYPT", raising=False)
+        monkeypatch.setattr(JD, "internet_is_available", lambda: internet)
+
+        env = LmEvalEvaluator()._build_lm_eval_env()
+
+        assert env["PYTHONPATH"] == expected_pythonpath
+        assert env.get("LM_EVAL_ENCRYPT") == expected_encrypt
 
 
 @pytest.mark.parametrize(

@@ -29,6 +29,19 @@ from torchtitan.config.schema.components.tokenizer import (
     HuggingFaceTokenizerConfig,
 )
 from torchtitan.config.schema.components.validate import ValidatorConfig
+from torchtitan.config.schema.datasets.hf.multimodal.mm_datasets import (
+    MMDataLoaderConfig,
+)
+from torchtitan.config.schema.datasets.hf.text_datasets import (
+    ChatDataLoaderConfig,
+    HuggingFaceTextDataLoaderConfig,
+    InterleavedChatDataLoaderConfig,
+    InterleavedHuggingFaceTextDataLoaderConfig,
+)
+from torchtitan.config.schema.datasets.streaming.text.dataloader import (
+    StreamingTextDataLoaderConfig,
+    validate_sft_pipeline_producer,
+)
 from torchtitan.config.schema.distributed.parallelism import (
     resolve_data_parallel_shard_degree,
 )
@@ -38,6 +51,8 @@ from torchtitan.config.schema.distributed.sharding_backend import (
 )
 from torchtitan.config.schema.models.common.cross_section import (
     model_fits_parallelism,
+    packed_sft_matches_model,
+    sft_embedding_padding_matches_model,
     model_fits_fp8,
     mtp_matches_loss,
     seq_len_fits_model,
@@ -100,6 +115,23 @@ class TrainerConfig(Configurable.Config):
     """Required: the family has no default ``type``."""
 
     def __post_init__(self):
+        self.validate_parallelism()
+        producers = [self.dataloader]
+        if self.validator.enable:
+            producers.append(self.validator.dataloader)
+        for producer in producers:
+            if (
+                isinstance(producer, StreamingTextDataLoaderConfig)
+                and producer.sft_mode
+            ):
+                if self.parallelism.pipeline_parallel_degree > 1:
+                    validate_sft_pipeline_producer(
+                        producer,
+                        seq_len=self.training.seq_len,
+                        role="training"
+                        if producer is self.dataloader
+                        else "validation",
+                    )
         if self.debug.batch_invariant:
             raise ValueError("Batch-invariant mode is not supported in pre-training.")
         if isinstance(self.optimizer, OptimizersInBackwardContainerConfig):
@@ -120,9 +152,33 @@ class TrainerConfig(Configurable.Config):
                 "comm.mode='torchcomms': torchcomms cannot create the data mesh process group."
             )
 
+    def validate_parallelism(self) -> None:
+        if self.parallelism.full_dtensor:
+            raise ValueError(
+                "Training requires full_dtensor=False; "
+                "full_dtensor=True is unsupported."
+            )
+
+        producers = [self.dataloader]
+        if self.validator.enable:
+            producers.append(self.validator.dataloader)
+        for producer in producers:
+            if (
+                isinstance(producer, StreamingTextDataLoaderConfig)
+                and producer.sft_mode
+            ):
+                for axis in ("tensor", "context"):
+                    if getattr(self.parallelism, f"{axis}_parallel_degree") != 1:
+                        raise ValueError(f"SFT data requires {axis}_parallel_degree=1")
+
     def validate(self, ctx):
         ema_count = sum(isinstance(c, EMAConfig) for c in self.callbacks.values())
-        issues = sharding_backend_issues(
+        issues = self._dataloader_issues()
+        try:
+            self.validate_parallelism()
+        except ValueError as error:
+            issues.append(Issue(path="", message=str(error)))
+        issues += sharding_backend_issues(
             self.parallelism,
             checkpoint=self.checkpoint,
             cpu_offload=self.training.enable_cpu_offload,
@@ -166,9 +222,52 @@ class TrainerConfig(Configurable.Config):
         )
         return issues
 
+    def _dataloader_issues(self) -> list[Issue]:
+        producers = [("dataloader", self.dataloader)]
+        if self.validator.enable:
+            producers.append(("validator.dataloader", self.validator.dataloader))
+        sft_training = (
+            isinstance(self.dataloader, StreamingTextDataLoaderConfig)
+            and self.dataloader.sft_mode
+        )
+        issues = []
+        for path, producer in producers:
+            # TODO: Remove legacy HF chat types after MR !92 and its follow-ups.
+            # Keep this rejection until their schemas and loaders are removed.
+            if isinstance(
+                producer, (ChatDataLoaderConfig, InterleavedChatDataLoaderConfig)
+            ):
+                issues.append(
+                    Issue(
+                        path=f"{path}.type",
+                        message="HF chat SFT is unsupported; use streaming_text with "
+                        "sft_mode=True and stored tokens/labels",
+                    )
+                )
+            elif sft_training and isinstance(
+                producer,
+                (
+                    HuggingFaceTextDataLoaderConfig,
+                    InterleavedHuggingFaceTextDataLoaderConfig,
+                    MMDataLoaderConfig,
+                ),
+            ):
+                issues.append(
+                    Issue(
+                        path=f"{path}.type",
+                        message="HF dataloaders are supported only for pretraining; "
+                        "SFT validation requires streaming_text",
+                    )
+                )
+        return issues
+
     def validate_model(self, model_config) -> list[Issue]:
         """Check the expanded model tree against the sibling sections."""
         return [
+            *packed_sft_matches_model(model_config, self.dataloader, self.validator),
+            *sft_embedding_padding_matches_model(
+                model_config, self.dataloader, self.validator
+            ),
             *model_sharding_backend_issues(self.parallelism.fsdp_backend, model_config),
             *model_fits_parallelism(model_config, self.parallelism),
             *model_fits_fp8(model_config, self.fp8, self.parallelism),

@@ -14,7 +14,7 @@ from tests.integration_tests.h100 import build_h100_tests_list
 from tests.integration_tests.models import build_model_tests_list
 from tests.integration_tests.run_tests import _split_config_file, DEFAULT_CONFIG_FILE
 from tests.unit_tests.config_golden import load_golden
-from torchtitan.config import run_pre_submit
+from torchtitan.config import build, load_document, run_pre_submit
 from torchtitan.config.overrides import parse_argv
 from torchtitan.experiments.graph_trainer.tests.integration_tests import (
     build_graph_trainer_autoparallel_h100_test_list,
@@ -100,6 +100,42 @@ def test_launched_commands_pass_pre_submit(monkeypatch, default, test):
         config_file, overrides = parse_argv([env["CONFIG_FILE"], *command[index + 1 :]])
         result = run_pre_submit(config_file, overrides, world_size=int(env["NGPU"]))
         assert result.ok, (test.test_name, command, result.report.to_dict())
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [build_features_test_list, build_model_tests_list, build_h100_tests_list],
+)
+def test_ci_variant_names_are_unique(builder):
+    names = [test.test_name for test in builder() if not test.disabled]
+    assert len(names) == len(set(names)), names
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        test
+        for builder in (
+            build_features_test_list,
+            build_model_tests_list,
+            build_h100_tests_list,
+        )
+        for test in builder()
+        if not test.disabled and test.test_module is None
+    ],
+    ids=lambda test: test.test_name,
+)
+def test_ci_variants_use_supported_parallelism(test):
+    for variant in test.override_args:
+        config_file, rest = _split_config_file(variant)
+        config_file, overrides = parse_argv(
+            [config_file or DEFAULT_CONFIG_FILE, *shlex.split(" ".join(rest))]
+        )
+        document, _ = load_document(config_file, overrides)
+        config = build.build_trainer_config(document, with_model_spec=False)
+        assert config.parallelism.full_dtensor is False
+        assert config.parallelism.tensor_parallel_degree == 1
+        assert config.parallelism.enable_async_tensor_parallel is False
 
 
 @pytest.mark.parametrize(

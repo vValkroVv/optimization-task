@@ -104,15 +104,25 @@ def select_capacity_routes(
     policy: TokenDropConfig,
     ep_group: dist.ProcessGroup | None = None,
     max_num_tokens: int | None = None,
+    token_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Keep highest-scoring routes within source-local expert quotas.
 
     Zero scores and negative IDs are inactive. Conditional selection checks
     overload on the host; branchless selection stays on device. Group gating
-    requires both local expert and destination group overload.
+    requires both local expert and destination group overload. Physical validity
+    excludes routes before counting; the quota still uses the original dense T.
     """
     if scores.ndim != 2 or expert_ids.shape != scores.shape:
         raise ValueError("Capacity routing expects matching [tokens, top_k] tensors")
+    if token_mask is not None and (
+        token_mask.shape != scores.shape[:1]
+        or token_mask.dtype != torch.bool
+        or token_mask.device != scores.device
+    ):
+        raise ValueError(
+            "Capacity token_mask must be boolean [tokens] on the scores device"
+        )
     ep_size = ep_group.size() if ep_group is not None else 1
     capacity = policy.source_capacity(
         num_tokens=scores.shape[0],
@@ -124,6 +134,8 @@ def select_capacity_routes(
     ids = expert_ids.reshape(-1).long()
     weights = scores.detach().reshape(-1)
     valid = (ids >= 0) & (weights != 0)
+    if token_mask is not None:
+        valid = (valid.view_as(scores) & token_mask.unsqueeze(-1)).reshape(-1)
     buckets = torch.where(valid, ids, num_experts)
     counts = torch.zeros(num_experts + 1, dtype=torch.int64, device=ids.device)
     counts.scatter_add_(0, buckets, torch.ones_like(buckets))
@@ -132,13 +144,14 @@ def select_capacity_routes(
     if policy.drop_by_group_capacity:
         # Match Foundry: reduce loads, but keep this source's capacity. Empty
         # sources also enter the collective before either path can return.
-        group_loads = counts[:num_experts].view(ep_size, num_experts // ep_size).sum(1)
+        totals = counts[:num_experts]
         if ep_group is not None:
             # Functional collectives are saved by SAC and remain visible to
             # compile even on an empty source whose mask does not use the gate.
-            group_loads = funcol.all_reduce(group_loads, "sum", ep_group)
+            totals = funcol.all_reduce(totals, "sum", ep_group)
+        loads = totals.view(ep_size, num_experts // ep_size).sum(1)
         budget = capacity * num_experts
-        needs_drop = needs_drop & (group_loads > budget).any()
+        needs_drop = needs_drop & (loads > budget).any()
 
     if policy.branchless_capacity_drop:
         # Keep this after the group collective: peers may still need to drop.

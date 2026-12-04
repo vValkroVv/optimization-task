@@ -22,7 +22,9 @@ from bfcl_eval.eval_checker.eval_runner_helper import load_file
 from bfcl_eval.model_handler.base_handler import BaseHandler
 from bfcl_eval.model_handler.local_inference.base_oss_handler import OSSHandler
 from bfcl_eval.utils import *
-from bfcl_eval.eval_checker.multi_turn_eval.func_source_code.web_search import configure_web_search_backend
+from bfcl_eval.eval_checker.multi_turn_eval.func_source_code.web_search import (
+    configure_web_search_backend,
+)
 from tqdm import tqdm
 
 
@@ -89,8 +91,15 @@ def get_args():
         "--web-search",
         type=str,
         default="serpapi",
-        choices=["serpapi", "duckduckgo", "sber"],
-        help="Backend implementation for WebSearchAPI (serpapi, duckduckgo free, or sber).",
+        choices=["serpapi", "duckduckgo", "sber", "xandex"],
+        help="Backend implementation for WebSearchAPI (serpapi, duckduckgo free, sber, or xandex via GigaGateway / RLI).",
+    )
+    parser.add_argument(
+        "--web-search-type",
+        type=str,
+        default=None,
+        choices=["auto", "en", "ru"],
+        help="Search index for --web-search xandex (en, auto, or ru).",
     )
 
     parser.add_argument(
@@ -134,50 +143,174 @@ def get_involved_test_entries(test_category_args, run_ids):
     )
 
 
+def _load_valid_entries(file_path: Path) -> tuple[list[dict], bool]:
+    if not file_path.exists():
+        return [], False
+    entries = load_file(file_path)
+    valid_entries = [entry for entry in entries if not is_failed_result(entry)]
+    return valid_entries, len(valid_entries) != len(entries)
+
+
+def _reconcile_memory_category_state(
+    test_category: str,
+    all_test_entries_involved: list[dict],
+    valid_result_entries: list[dict],
+    valid_prereq_entries: list[dict],
+    snapshot_folder: Path,
+) -> tuple[list[dict], list[dict], bool, bool]:
+    """Ensure memory prereq results, dependent question results, and snapshots are consistent."""
+    scenario_prereqs: dict[str, list[dict]] = defaultdict(list)
+    scenario_questions: dict[str, list[dict]] = defaultdict(list)
+    for entry in all_test_entries_involved:
+        if (
+            extract_test_category_from_id(entry["id"], remove_prereq=True)
+            != test_category
+        ):
+            continue
+        scenario = entry["scenario"]
+        if is_memory_prereq(entry["id"]):
+            scenario_prereqs[scenario].append(entry)
+        else:
+            scenario_questions[scenario].append(entry)
+
+    valid_prereq_ids = {entry["id"] for entry in valid_prereq_entries}
+    invalidated_prereq_ids: set[str] = set()
+    invalidated_result_ids: set[str] = set()
+    checkpoints_dir = snapshot_folder / "prereq_checkpoints"
+
+    for scenario, prereqs in scenario_prereqs.items():
+        ordered_prereqs = sorted(prereqs, key=sort_key)
+        prereq_ids = [entry["id"] for entry in ordered_prereqs]
+        first_missing_idx = next(
+            (
+                idx
+                for idx, prereq_id in enumerate(prereq_ids)
+                if prereq_id not in valid_prereq_ids
+            ),
+            None,
+        )
+        if first_missing_idx is None:
+            continue
+
+        restart_idx = first_missing_idx
+        while (
+            restart_idx > 0
+            and not (checkpoints_dir / f"{prereq_ids[restart_idx - 1]}.json").is_file()
+        ):
+            restart_idx -= 1
+
+        invalidated_prereq_ids.update(prereq_ids[restart_idx:])
+        invalidated_result_ids.update(
+            entry["id"] for entry in scenario_questions.get(scenario, [])
+        )
+
+        latest_snapshot = snapshot_folder / f"{scenario}_final.json"
+        if restart_idx == 0:
+            if latest_snapshot.exists():
+                latest_snapshot.unlink()
+        else:
+            snapshot_folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(
+                checkpoints_dir / f"{prereq_ids[restart_idx - 1]}.json",
+                latest_snapshot,
+            )
+
+        for stale_prereq_id in prereq_ids[restart_idx:]:
+            stale_checkpoint = checkpoints_dir / f"{stale_prereq_id}.json"
+            if stale_checkpoint.exists():
+                stale_checkpoint.unlink()
+
+    if not invalidated_prereq_ids and not invalidated_result_ids:
+        return valid_result_entries, valid_prereq_entries, False, False
+
+    filtered_results = [
+        entry
+        for entry in valid_result_entries
+        if entry["id"] not in invalidated_result_ids
+    ]
+    filtered_prereqs = [
+        entry
+        for entry in valid_prereq_entries
+        if entry["id"] not in invalidated_prereq_ids
+    ]
+    return (
+        filtered_results,
+        filtered_prereqs,
+        len(filtered_results) != len(valid_result_entries),
+        len(filtered_prereqs) != len(valid_prereq_entries),
+    )
+
+
 def collect_test_cases(args, model_name, all_test_categories, all_test_entries_involved):
     model_name_dir = model_name.replace("/", "_")
     model_result_dir = args.result_dir / model_name_dir
 
     existing_result = []
     for test_category in all_test_categories:
-        # TODO: Simplify the handling of memory prerequisite entries/categories
-        result_file_paths = [
-            model_result_dir
-            / get_directory_structure_by_category(test_category)
-            / get_file_name_by_category(test_category, is_result_file=True)
-        ]
-        if is_memory(test_category):
-            # Memory test cases have the pre-requisite entries in a separate file
-            result_file_paths.append(
-                model_result_dir
-                / get_directory_structure_by_category(test_category)
-                / get_file_name_by_category(f"{test_category}_prereq", is_result_file=True)
-            )
-
-        for file_path in result_file_paths:
-            if file_path.exists():
+        category_dir = model_result_dir / get_directory_structure_by_category(
+            test_category
+        )
+        result_file_path = category_dir / get_file_name_by_category(
+            test_category, is_result_file=True
+        )
+        if not is_memory(test_category):
+            if result_file_path.exists():
                 # Not allowing overwrite, we will load the existing results
                 if not args.allow_overwrite:
-                    existing_result.extend(load_file(file_path))
+                    valid_entries, dirty = _load_valid_entries(result_file_path)
+                    if dirty:
+                        write_list_of_dicts_to_file(result_file_path, valid_entries)
+                    existing_result.extend(valid_entries)
                 # Allow overwrite and not running specific test ids, we will delete the existing result file before generating new results
                 elif not args.run_ids:
-                    file_path.unlink()
+                    result_file_path.unlink()
                 # Allow overwrite and running specific test ids, we will do nothing here
                 else:
                     pass
+            continue
 
-        if is_memory(test_category):
-            # We also need to special handle the pre-requisite entries and the snapshot result for memory test cases
-            snapshot_folder = model_result_dir / "memory_snapshot" / test_category
-            if snapshot_folder.exists():
-                if not args.allow_overwrite:
-                    pass
-                elif not args.run_ids:
+        # Memory test cases have prerequisite entries in a separate file and snapshots in category_dir/memory_snapshot
+        prereq_file_path = category_dir / get_file_name_by_category(
+            f"{test_category}_prereq", is_result_file=True
+        )
+        snapshot_folder = category_dir / "memory_snapshot"
+
+        if args.allow_overwrite:
+            if not args.run_ids:
+                for file_path in (result_file_path, prereq_file_path):
+                    if file_path.exists():
+                        file_path.unlink()
+                if snapshot_folder.exists():
                     shutil.rmtree(snapshot_folder)
-                else:
-                    # TODO: If run_ids and id involes prereq entries, we should just delete those snapshot files
-                    # It's not implemented yet, but it won't affect the accuracy, as those files will be overwritten anyway (assume generation success)
-                    pass
+            else:
+                # TODO: If run_ids and id involves prereq entries, we should just delete those snapshot files
+                # It's not implemented yet, but it won't affect the accuracy, as those files will be overwritten anyway (assume generation success)
+                pass
+            continue
+
+        valid_result_entries, result_dirty = _load_valid_entries(result_file_path)
+        valid_prereq_entries, prereq_dirty = _load_valid_entries(prereq_file_path)
+
+        (
+            valid_result_entries,
+            valid_prereq_entries,
+            invalidated_results,
+            invalidated_prereqs,
+        ) = _reconcile_memory_category_state(
+            test_category=test_category,
+            all_test_entries_involved=all_test_entries_involved,
+            valid_result_entries=valid_result_entries,
+            valid_prereq_entries=valid_prereq_entries,
+            snapshot_folder=snapshot_folder,
+        )
+
+        if result_dirty or invalidated_results:
+            write_list_of_dicts_to_file(result_file_path, valid_result_entries)
+        if prereq_dirty or invalidated_prereqs:
+            write_list_of_dicts_to_file(prereq_file_path, valid_prereq_entries)
+
+        existing_result.extend(valid_result_entries)
+        existing_result.extend(valid_prereq_entries)
 
     existing_ids = [entry["id"] for entry in existing_result]
 
@@ -219,14 +352,10 @@ def multi_threaded_inference(handler, test_case, include_input_log, exclude_stat
             test_case, include_input_log, exclude_state_log
         )
     except Exception as e:
-        # This is usually the case when the model getting stuck on one particular test case.
-        # For example, timeout error or FC model returning invalid JSON response.
-        # Since temperature is already set to 0.001, retrying the same test case will not help.
-        # So we continue the generation process and record the error message as the model response
         error_block = (
             "-" * 100
             + "\n❗️❗️ Error occurred during inference. Continuing to next test case.\n"
-            + f"❗️❗️ Test case ID: {test_case['id']}, Error: {str(e)}\n"
+            + f"❗️❗️ Test case ID: {test_case['id']}, Error: {type(e).__name__}: {e}\n"
             + traceback.format_exc(limit=10)
             + "-" * 100
         )
@@ -349,6 +478,9 @@ def generate_results(args, model_name, test_cases_total):
                     pbar.update()
                     completed.add(test_case_id)
 
+                    if is_failed_result(result_dict):
+                        continue
+
                     # unlock children
                     for child_id in children_of[test_case_id]:
                         dependencies[child_id].discard(test_case_id)
@@ -381,8 +513,10 @@ def generate_results(args, model_name, test_cases_total):
 
 
 def main(args):
-
-    configure_web_search_backend(getattr(args, "web_search", "serpapi"))
+    configure_web_search_backend(
+        getattr(args, "web_search", "serpapi"),
+        search_type=getattr(args, "web_search_type", None),
+    )
 
     # Note: The following environment variables are needed for the memory vector store implementation
     # Otherwise you get segfault or huggingface tokenizer warnings
@@ -480,6 +614,20 @@ def main(args):
                 )
 
             args.allow_overwrite = user_allow_overwrite
+
+        args.allow_overwrite = False
+        incomplete = collect_test_cases(
+            args,
+            model_name,
+            all_test_categories,
+            deepcopy(all_test_entries_involved),
+        )
+        args.allow_overwrite = user_allow_overwrite
+        if incomplete:
+            raise RuntimeError(
+                f"Generation incomplete for {model_name}: {len(incomplete)} samples remain. "
+                "Rerun generation to resume from successful results."
+            )
 
     for model_result_json in args.result_dir.rglob(RESULT_FILE_PATTERN):
         sort_file_content_by_id(model_result_json)

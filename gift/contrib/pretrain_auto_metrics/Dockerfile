@@ -60,6 +60,7 @@ WORKDIR /home/user
 
 ENV PIP_NO_CACHE_DIR=1
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
+ENV TIKTOKEN_CACHE_DIR=/home/user/.cache/tiktoken
 
 
 FROM os_base AS lm_eval_bundle
@@ -175,6 +176,13 @@ RUN --mount=type=secret,id=sage_hf_token,uid=1000,gid=1000,mode=0400 \
             --python-bin /home/user/lm_eval/bin/python \
             --tasks slava,spellcheck_punctuation_ru,jsonschema_bench,drop'
 
+RUN --mount=type=secret,id=sage_hf_token,uid=1000,gid=1000,mode=0400 \
+    bash -lc ' \
+        export HF_TOKEN="$(cat /run/secrets/sage_hf_token)" && \
+        /home/user/lm_eval/bin/python /home/user/build_utils/lm_eval_prefetch.py \
+            --python-bin /home/user/lm_eval/bin/python \
+            --tasks sber_zeroshot --download-only'
+
 RUN --mount=type=secret,id=gpqa_hf_token,uid=1000,gid=1000,mode=0400 \
     bash -lc ' \
         export HF_TOKEN="$(cat /run/secrets/gpqa_hf_token)" && \
@@ -193,14 +201,12 @@ RUN rm -rf /home/user/lm-evaluation-harness
 
 RUN bash -lc '\
     set -euo pipefail; \
-    src=/home/user/.cache/huggingface/hub; \
-    mkdir -p /home/user/hf_hub_chunk_{0,1,2,3,4,5}; \
-    i=0; \
-    while IFS= read -r -d "" d; do \
-        b=$((i % 6)); \
-        mv "$d" "/home/user/hf_hub_chunk_${b}/"; \
-        i=$((i+1)); \
-    done < <(find "$src" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)'
+    cd /home/user; \
+    package=$(lm_eval/bin/python -c "import os, lm_eval; print(os.path.relpath(os.path.dirname(lm_eval.__file__), \"/home/user\"))"); \
+    tar --zstd -cf lm_eval_data.tar.zst "$package" .cache/huggingface; \
+    rm -rf "$package" .cache/huggingface; \
+    split -n 6 -d lm_eval_data.tar.zst lm_eval_data.tar.zst.; \
+    rm lm_eval_data.tar.zst'
 
 
 FROM os_base AS mera_bundle
@@ -324,6 +330,20 @@ COPY --chown=user:user ./contrib/dredd/dredd_version.txt /home/user/dredd_versio
 RUN cat /home/user/dredd_version.txt
 
 
+FROM os_base AS widesearch_bundle
+
+COPY --chown=user:user ./widesearch-bench /home/user/widesearch
+
+RUN python3.12 /home/user/widesearch/runner/normalize_dataset.py /home/user/widesearch/dataset
+
+RUN mkdir -p /home/user/widesearch/tiktoken_cache && \
+    curl -fsSL https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken -o /home/user/widesearch/tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 && \
+    echo "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7  /home/user/widesearch/tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4" | sha256sum -c -
+
+RUN python3.12 -m venv /home/user/widesearch_env \
+    && /home/user/widesearch_env/bin/pip install -r /home/user/widesearch/vendor/requirements.txt
+
+
 FROM os_base AS safety_unified_bundle
 
 COPY --chown=user:user ./safety-unified/data.tar.zst /tmp/safety_unified_data.tar.zst
@@ -346,7 +366,7 @@ RUN cat /home/user/aa_lcr/aa_lcr_version.txt
 
 FROM os_base AS lmms_eval_bundle
 
-ARG GIGAVISION_RELEASE_TAG=v0.7.1+gv.0.3.8
+ARG GIGAVISION_RELEASE_TAG=v0.7.1+gv.0.3.13
 
 RUN python3 -m venv /home/user/lmms_eval \
     && /home/user/lmms_eval/bin/pip install --upgrade pip setuptools wheel
@@ -534,6 +554,15 @@ COPY --chown=user:user ./terminal-env-gigarli/src/gigarli \
 COPY --chown=user:user ./harbor-rli-terminal-data /home/user/terminal-bench-2
 
 
+# Shared immutable SDK inputs for both environment adapters.
+FROM os_base AS harbor_transport_wheels
+
+COPY ./harbor-rli-sdk /tmp/harbor-rli-sdk
+COPY ./harbor-rli/vendor/ytgym /tmp/harbor-yt-sdk
+RUN (cd /tmp/harbor-yt-sdk && sha256sum -c SHA256SUMS) && \
+    python3 -m pip wheel --no-deps --wheel-dir /tmp/harbor-wheels /tmp/harbor-rli-sdk && \
+    cp /tmp/harbor-yt-sdk/*.whl /tmp/harbor-wheels/
+
 FROM os_base AS pier_bundle
 
 ENV PIER_RLI_VENV=/home/user/pier_rli_env
@@ -547,11 +576,17 @@ RUN ${PIER_RLI_VENV}/bin/pip install --upgrade \
 
 RUN ${PIER_RLI_VENV}/bin/pip install \
     datacurve-pier==0.3.1 \
+    harbor==0.8.0 \
     litellm==1.100.1 \
     orjson==3.11.6 \
     httpx==0.28.1 \
     pydantic==2.13.5
 
+COPY --from=harbor_transport_wheels --chown=user:user /tmp/harbor-wheels /tmp/harbor-transport-wheels
+RUN ${PIER_RLI_VENV}/bin/pip install --no-cache-dir \
+    'ytsaurus-client==0.13.54' /tmp/harbor-transport-wheels/*.whl && \
+    rm -rf /tmp/harbor-transport-wheels
+COPY --chown=user:user ./harbor-rli ${PIER_RLI_VENV}/harbor_rli
 COPY --chown=user:user ./pier-gigarli/src/gigarli \
     ${PIER_RLI_VENV}/gigarli
 COPY --chown=user:user ./deep-swe/tasks \
@@ -634,10 +669,18 @@ RUN ${HARBOR_RLI_VENV}/bin/pip install \
     litellm==1.83.14 \
     orjson==3.11.6 \
     requests==2.34.2 \
-    httpx==0.28.1
+    httpx==0.28.1 \
+    playwright==1.48.0 \
+    pillow==10.2.0 \
+    numpy==2.2.6 \
+    loguru==0.7.2 \
+    pydantic-settings==2.7.1 \
+    jmespath==1.0.1
 
-COPY --chown=user:user ./harbor-gigarli/src/gigarli \
-    ${HARBOR_RLI_VENV}/gigarli
+COPY --from=harbor_transport_wheels --chown=user:user /tmp/harbor-wheels /tmp/harbor-transport-wheels
+RUN ${HARBOR_RLI_VENV}/bin/pip install --no-cache-dir \
+    'ytsaurus-client==0.13.54' /tmp/harbor-transport-wheels/*.whl && \
+    rm -rf /tmp/harbor-transport-wheels
 COPY --chown=user:user ./harbor-rli-swe-data/datasets/swebench-verified \
     ${HARBOR_RLI_VENV}/datasets/swe-bench-verified
 COPY --chown=user:user ./harbor-rli-swe-data/datasets/swebench_multilingual \
@@ -876,6 +919,7 @@ ENV NLTK_DATA=/home/user/nltk_data
 # lm_eval artifacts
 COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval /home/user/lm_eval
 COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_version.txt /home/user/lm_eval_version.txt
+COPY --from=lm_eval_bundle --chown=user:user /home/user/.cache/tiktoken /home/user/.cache/tiktoken
 
 # mera artifacts
 COPY --from=mera_bundle --chown=user:user /home/user/mera_eval /home/user/mera_eval
@@ -888,14 +932,13 @@ COPY --from=mera_bundle --chown=user:user /home/user/mera_system_instruction.txt
 COPY --from=lmms_eval_bundle --chown=user:user /home/user/lmms_eval /home/user/lmms_eval
 COPY --from=lmms_eval_bundle --chown=user:user /home/user/lmms_eval_version.txt /home/user/lmms_eval_version.txt
 
-# warmup datasets cache (huggingface) for lm_eval + mera
-COPY --from=lm_eval_bundle --chown=user:user /home/user/hf_hub_chunk_0/ /home/user/.cache/huggingface/hub/
-COPY --from=lm_eval_bundle --chown=user:user /home/user/hf_hub_chunk_1/ /home/user/.cache/huggingface/hub/
-COPY --from=lm_eval_bundle --chown=user:user /home/user/hf_hub_chunk_2/ /home/user/.cache/huggingface/hub/
-COPY --from=lm_eval_bundle --chown=user:user /home/user/hf_hub_chunk_3/ /home/user/.cache/huggingface/hub/
-COPY --from=lm_eval_bundle --chown=user:user /home/user/hf_hub_chunk_4/ /home/user/.cache/huggingface/hub/
-COPY --from=lm_eval_bundle --chown=user:user /home/user/hf_hub_chunk_5/ /home/user/.cache/huggingface/hub/
-COPY --from=lm_eval_bundle --chown=user:user /home/user/.cache/huggingface /home/user/.cache/huggingface
+# lm_eval package + datasets cache, unpacked at runtime by LmEvalEvaluator; mera datasets cache
+COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_data.tar.zst.00 /home/user/lm_eval_data.tar.zst.00
+COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_data.tar.zst.01 /home/user/lm_eval_data.tar.zst.01
+COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_data.tar.zst.02 /home/user/lm_eval_data.tar.zst.02
+COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_data.tar.zst.03 /home/user/lm_eval_data.tar.zst.03
+COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_data.tar.zst.04 /home/user/lm_eval_data.tar.zst.04
+COPY --from=lm_eval_bundle --chown=user:user /home/user/lm_eval_data.tar.zst.05 /home/user/lm_eval_data.tar.zst.05
 COPY --from=mera_bundle --chown=user:user /home/user/.cache/huggingface /home/user/.cache/huggingface
 
 
@@ -915,6 +958,9 @@ COPY --from=dredd_bundle --chown=user:user /home/user/dredd_version.txt /home/us
 ENV DREDD_DATA_ROOT="/home/user/data"
 
 COPY --from=safety_unified_bundle --chown=user:user /home/user/safety_unified /home/user/safety_unified
+
+COPY --from=widesearch_bundle --chown=user:user /home/user/widesearch /home/user/widesearch
+COPY --from=widesearch_bundle --chown=user:user /home/user/widesearch_env /home/user/widesearch_env
 
 # tau2 artifacts
 COPY --from=tau2_bundle --chown=user:user /home/user/tau2_eval /home/user/tau2_eval

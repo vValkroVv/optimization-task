@@ -97,6 +97,8 @@ class TrainingBatch:
     token_ids: torch.Tensor  # [B, L]
     labels: torch.Tensor  # [B, L]
     positions: torch.Tensor  # [B, L]
+    token_mask: torch.Tensor  # [B, L], physical input positions
+    token_labels_mask: torch.Tensor  # [B, L], unshifted response supervision
     generator_logprobs: torch.Tensor  # [B, L]
     loss_mask: torch.Tensor  # [B, L]
     advantages: torch.Tensor  # [B, L]

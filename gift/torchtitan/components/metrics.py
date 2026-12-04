@@ -7,6 +7,7 @@
 import os
 import functools
 import time
+import uuid
 from pathlib import Path
 from datetime import datetime
 from typing import Any, TypeAlias
@@ -23,6 +24,7 @@ from torchtitan.tools.utils import (
 from torchtitan.components.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optimizer import OptimizersContainer
 from torchtitan.config import Configurable
+from torchtitan.config.save import dump_yaml
 from torchtitan.distributed import ParallelDims
 from torchtitan.tools import utils
 from torchtitan.tools.logging import logger
@@ -43,6 +45,10 @@ class BaseLogger:
         pass
 
     def close(self) -> None:
+        pass
+
+    def log_config(self, config: dict[str, Any]) -> None:
+        """Record a launch's compact resolved config on supporting backends."""
         pass
 
 
@@ -112,6 +118,17 @@ class TensorBoardLogger(BaseLogger):
     def close(self) -> None:
         self.writer.close()
 
+    def log_config(self, config: dict[str, Any]) -> None:
+        text = dump_yaml(config)
+        # Separate launches remain inspectable when resuming into one scalar run.
+        launch_id = (
+            datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:12]
+        )
+        tag = f"run_config/{launch_id}/resolved"
+        tag = tag if self.tag is None else f"{self.tag}/{tag}"
+        self.writer.add_text(tag, f"```yaml\n{text}\n```", 0)
+        self.writer.flush()
+
 
 class WandBLogger(BaseLogger):
     """Logger implementation for Weights & Biases."""
@@ -175,6 +192,10 @@ class LoggerContainer(BaseLogger):
     def log_text(self, tag: str, text: str, step: int) -> None:
         for logger_instance in self._loggers:
             logger_instance.log_text(tag, text, step)
+
+    def log_config(self, config: dict[str, Any]) -> None:
+        for logger_instance in self._loggers:
+            logger_instance.log_config(config)
 
     @property
     def number_of_loggers(self) -> int:
@@ -387,6 +408,9 @@ class MetricsProcessor(Configurable):
 
     def log_text(self, tag: str, text: str, step: int) -> None:
         self.logger.log_text(tag, text, step)
+
+    def log_config(self, config: dict[str, Any]) -> None:
+        self.logger.log_config(config)
 
     def _build_metric_logger(
         self,

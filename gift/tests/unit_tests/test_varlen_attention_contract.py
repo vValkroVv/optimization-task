@@ -87,6 +87,7 @@ class TestVarlenCore(unittest.TestCase):
         self.assertEqual(meta.cu_seq_q.tolist(), [0, 3, 5, 7, 10])
         # q and k share the same cumulative lengths for self-attention.
         self.assertEqual(meta.cu_seq_k.tolist(), [0, 3, 5, 7, 10])
+        self.assertNotEqual(meta.cu_seq_q.data_ptr(), meta.cu_seq_k.data_ptr())
         self.assertEqual(meta.max_q, 3)
         self.assertEqual(meta.max_k, 3)
 

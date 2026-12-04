@@ -294,7 +294,7 @@ signal_cleanup_targets() {
         # The training-group leader already received this level via the group
         # signal. A second, individual one restarts the teardown of a supervisor
         # that handles TERM itself: torchrun re-enters its shutdown from the
-        # beginning, and the Ray launcher aborts `ray stop` partway.
+        # beginning, and the Ray launcher aborts ray stop partway.
         if [ "\$_owner" = "\${TRAIN_PID:-}" ] && [ "\$CLEANUP_GROUP_SENT" = "\$_signal" ]; then
             continue
         fi

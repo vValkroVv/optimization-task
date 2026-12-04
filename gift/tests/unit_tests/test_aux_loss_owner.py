@@ -19,6 +19,7 @@ import torchtitan.components.aux_loss as aux_loss_module
 
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.components.loss import CrossEntropyLoss, MTPLoss
+from tests.utils import make_loss_metadata
 
 
 class _SingleRankDims:
@@ -137,10 +138,14 @@ def test_mtp_metrics_batch_reduction_and_reset(monkeypatch):
         tracker.begin_step()
         for _ in range(2):
             shape = (3, 2, 6, 4) if with_mtp else (2, 6, 4)
+            labels = torch.randint(0, 8, (2, 6))
+            targets = loss_fn.pack_targets(
+                labels, pre_shift_target_counts=(labels != -100).sum(-1)
+            )
             loss_fn(
                 torch.randn(shape),
-                torch.randint(0, 8, (2, 6)),
-                torch.tensor(24.0),
+                targets,
+                batch_metadata=make_loss_metadata(targets),
             )
         names = (
             ("loss_ce", "loss_mtp", "loss_mtp1", "loss_mtp2")

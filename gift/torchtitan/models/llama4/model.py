@@ -8,6 +8,8 @@
 from typing import TypeAlias, cast
 
 import torch
+
+from torchtitan.protocols.batch import BatchMetadata
 import torch.nn as nn
 from torch.nn.attention.flex_attention import and_masks
 
@@ -52,7 +54,13 @@ class Llama4TransformerBlock(ResidualTransformerBlock):
         self.use_rope = attention.use_rope
 
     def forward(
-        self, x, rope_cache, attention_masks=None, positions=None, token_mask=None
+        self,
+        x,
+        rope_cache,
+        attention_masks=None,
+        *,
+        batch_metadata: BatchMetadata,
+        expert_indices: torch.Tensor | None = None,
     ):
         if isinstance(attention_masks, dict):
             key = f"rope_{self.fixed_attn_block_size}" if self.use_rope else "nope"
@@ -61,7 +69,13 @@ class Llama4TransformerBlock(ResidualTransformerBlock):
                 if self.use_rope
                 else attention_masks[key]
             )
-        return super().forward(x, rope_cache, attention_masks, positions, token_mask)
+        return super().forward(
+            x,
+            rope_cache,
+            attention_masks,
+            batch_metadata=batch_metadata,
+            expert_indices=expert_indices,
+        )
 
 
 class Llama4Model(Decoder):

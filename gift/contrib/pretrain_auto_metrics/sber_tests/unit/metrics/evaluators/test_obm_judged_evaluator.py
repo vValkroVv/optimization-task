@@ -128,7 +128,7 @@ class TestObmJudgedRunOnModelName:
         }
 
         class _SP:
-            def __init__(self, cmd, log_file, cwd, run_name="", env=None):
+            def __init__(self, cmd, log_file, cwd, run_name="", env=None, timeout=None):
                 captured["cmd"] = cmd
                 captured["env"] = env
 
@@ -167,7 +167,7 @@ class TestObmJudgedRunOnModelName:
         cmds: list[list[str]] = []
 
         class _SP:
-            def __init__(self, cmd, log_file, cwd, run_name="", env=None):
+            def __init__(self, cmd, log_file, cwd, run_name="", env=None, timeout=None):
                 cmds.append(cmd)
 
             def start(self):
@@ -303,7 +303,7 @@ class TestObmJudgedWriteRunnerYaml:
         # The judge shooter targets the secondary (judge) engine URL.
         judge_api = data["benchmark"]["runner"]["llm_judge_shooter"]["openai"]["api"]
         assert judge_api["base_url"] == "http://10.0.0.1:8000/v1"
-        assert judge_api["timeout"] == 21600
+        assert judge_api["timeout"] == 7200
 
 
 class TestObmJudgedAfterRun:

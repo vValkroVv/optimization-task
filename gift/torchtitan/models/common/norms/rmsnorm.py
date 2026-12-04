@@ -1,15 +1,30 @@
-import torch.nn as nn
-
 from typing import TypeAlias
+
+import torch.nn as nn
 
 from torchtitan.config.schema.models.common.norms.rmsnorm import RMSNormConfig
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = ["RMSNorm"]
 
 
-class RMSNorm(nn.RMSNorm, Module):
+class RMSNorm(nn.RMSNorm, Module, IOptimSpecProvider):
     """Configurable nn.RMSNorm."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        return ModuleOptimSpec(
+            policies=tuple(
+                OptimParamSpec(name, "adam")
+                for name, _ in self.named_parameters(recurse=False)
+            ),
+            generic=True,
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = RMSNormConfig

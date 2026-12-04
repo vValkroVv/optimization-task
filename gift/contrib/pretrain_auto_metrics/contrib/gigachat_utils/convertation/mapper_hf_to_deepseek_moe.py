@@ -314,16 +314,12 @@ def merge_experts_to_weight1(
         chunks.append(torch.cat([gate_t, up_t], dim=-1))
     w1_g = torch.stack(chunks, dim=0)  # (E, H, 2*I)
 
+    w1 = w1_g.reshape(H, 2 * I * E).contiguous()
     if layout == "ggemm":
-        return w1_g.reshape(H, 2 * I * E).contiguous()
-
+        return w1
     if layout == "sonicmoe":
-        gate = w1_g[:, :, :I]
-        up = w1_g[:, :, I:]
-        interleaved = torch.stack([gate, up], dim=3).reshape(E, H, 2 * I)
-        sonic = interleaved.permute(0, 2, 1).contiguous()
-        return sonic.reshape(H, 2 * I * E).contiguous()
-
+        from giga_fsdp.moe_expert_layout import convert_expert_weight1
+        return convert_expert_weight1(w1, "ggemm", "sonic", hidden_size=H, intermediate_size=I)
     raise ValueError(f"Unknown layout: {layout!r}. Supported: 'ggemm', 'sonicmoe'")
 
 
@@ -334,15 +330,12 @@ def merge_experts_to_weight2(
     E = len(experts_down)
     H, I = experts_down[0].shape
 
+    w2 = torch.cat([experts_down[i].t().contiguous() for i in range(E)], dim=0).contiguous()
     if layout == "ggemm":
-        chunks = [experts_down[i].t().contiguous() for i in range(E)]
-        return torch.cat(chunks, dim=0).contiguous()
-
+        return w2
     if layout == "sonicmoe":
-        chunks = [experts_down[i].t().contiguous() for i in range(E)]
-        w2_g = torch.stack(chunks, dim=0)
-        return w2_g.permute(0, 2, 1).contiguous().reshape(I * E, H)
-
+        from giga_fsdp.moe_expert_layout import convert_expert_weight2
+        return convert_expert_weight2(w2, "ggemm", "sonic", hidden_size=H, intermediate_size=I)
     raise ValueError(f"Unknown layout: {layout!r}. Supported: 'ggemm', 'sonicmoe'")
 
 
@@ -877,6 +870,12 @@ class HFToLocalPerLayerMapper:
                 ("self_attn._attn.uv_proj.weight", uv),
             ]
 
+        if suffix == "self_attn.indexer.wq_b.weight":
+            return [("self_attn._attn.indexer.wq.weight", tensor)]
+        if suffix in ("self_attn.indexer.wk.weight", "self_attn.indexer.k_norm.weight",
+                      "self_attn.indexer.weights_proj.weight"):
+            return [("self_attn._attn." + suffix[len("self_attn."):], tensor)]
+
         return None
 
 
@@ -961,6 +960,12 @@ def convert_hf_config_to_local(
         local["moe_router_group_topk"] = local["topk_group"]
     if "aux_loss_alpha" in local:
         local["router_aux_loss_coef"] = local["aux_loss_alpha"]
+    if "index_n_heads" in local:
+        local["indexer_n_heads"] = local["index_n_heads"]
+    if "index_head_dim" in local:
+        local["indexer_head_dim"] = local["index_head_dim"]
+    if "index_topk" in local:
+        local["indexer_topk"] = local["index_topk"]
 
     if local.get("q_lora_rank", None) is None:
         local["q_lora_rank"] = 0
@@ -996,11 +1001,17 @@ def convert_hf_config_to_local(
         local["moe_kernel"] = "sonic"
         local["moe_impl"] = "SonicGMMMoeBlock"
         local["use_new_expert_weight_layout"] = False
+        # Say so instead of leaving it to be inferred: the sonic and ggemm 2D layouts have the
+        # same shapes, so a reader that guesses wrong permutes every routed expert in silence.
+        local["use_native_sonic_layout"] = True
+        local["expert_weight_layout"] = "sonic"
     else:
         local["moe_kernel"] = "g_gemm"
         local["use_new_expert_weight_layout"] = False
+        local["expert_weight_layout"] = "ggemm"
         # Clear sonic-only markers that may have been inherited from the HF config
         local.pop("moe_impl", None)
+        local.pop("use_native_sonic_layout", None)
 
     return local
 

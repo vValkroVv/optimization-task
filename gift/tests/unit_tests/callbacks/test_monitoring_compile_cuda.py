@@ -25,9 +25,11 @@ from torchtitan.distributed.compile import apply_compile
 from torchtitan.distributed.pipeline_parallel import metadata_probe
 from torchtitan.models.common.moe import GroupedExperts, MoE, TokenChoiceTopKRouter
 from torchtitan.models.common.nn_modules import Linear
+from torchtitan.protocols.batch import BatchMetadata
 from torchtitan.protocols.blocks import Block
 from torchtitan.protocols.module import Module, ModuleDict
 from tests.unit_tests.callbacks.trainer_stub import snapshot
+from tests.utils import make_batch_metadata
 
 DIM, HIDDEN, EXPERTS, TOP_K, TOKENS = 32, 64, 4, 2, 16
 STEPS, LOG_INTERVAL = 4, 2
@@ -57,8 +59,8 @@ class _Block(Block):
             ),
         ).build()
 
-    def forward(self, x):
-        return x + self.moe(self.attention(x).relu())
+    def forward(self, x, *, batch_metadata: BatchMetadata):
+        return x + self.moe(self.attention(x).relu(), batch_metadata=batch_metadata)
 
 
 class _Model(Module):
@@ -67,9 +69,9 @@ class _Model(Module):
         self.layers = ModuleDict({str(i): _Block() for i in range(2)})
         self.head = Linear.Config(in_features=DIM, out_features=DIM, bias=False).build()
 
-    def forward(self, x):
+    def forward(self, x, *, batch_metadata: BatchMetadata):
         for layer in self.layers.values():
-            x = layer(x)
+            x = layer(x, batch_metadata=batch_metadata)
         return self.head(x)
 
 
@@ -115,6 +117,7 @@ def _train(model, callback, *, device: str, seed: int):
         if callback is not None:
             callback.batch_start(state)
         x = torch.randn(1, TOKENS, DIM, device=device, generator=generator)
+        batch_metadata = make_batch_metadata(x)
         # Step 1 compiles; afterwards a compiled step must hit the cache,
         # including the one right after the eager logged step.
         eager_step = callback is not None and step % LOG_INTERVAL == 0
@@ -124,7 +127,7 @@ def _train(model, callback, *, device: str, seed: int):
             else contextlib.nullcontext()
         )
         with stance:
-            loss = model(x).float().pow(2).mean()
+            loss = model(x, batch_metadata=batch_metadata).float().pow(2).mean()
             loss.backward()
         if callback is not None:
             callback.before_optimizer_step(state)
@@ -227,9 +230,10 @@ def test_metadata_probe_does_not_record_metrics():
     modelling = callback.find_source(ModellingSource)
     trainer = callback.find_source(TrainerSource)
     x = torch.randn(1, TOKENS, DIM, device="cuda")
+    batch_metadata = make_batch_metadata(x)
     try:
         with metadata_probe(model):
-            loss = model(x).float().square().mean()
+            loss = model(x, batch_metadata=batch_metadata).float().square().mean()
         assert not modelling._capture_accum
         assert not modelling._router_accum
         assert not trainer._topk_chunks
@@ -240,7 +244,7 @@ def test_metadata_probe_does_not_record_metrics():
         assert not trainer._topk_chunks
 
         model.zero_grad(set_to_none=True)
-        model(x).float().square().mean().backward()
+        model(x, batch_metadata=batch_metadata).float().square().mean().backward()
         assert modelling._capture_accum
         assert modelling._router_accum
         assert len(trainer._topk_chunks) == 1

@@ -9,6 +9,7 @@ from pathlib import Path
 from tqdm import tqdm
 from typing import Any
 from src.judges.judge import Judge
+from src.judges.structured_sbs import StructuredSbsJudge
 from src.utils.io import load_jsonl, JsonlWriter
 
 logger = logging.getLogger(__name__)
@@ -95,10 +96,10 @@ class JudgeRunner:
         self.failed_output_file = self.output_file.parent / "failed_judgments.jsonl"
         self.overwrite = overwrite
 
-        if self.judge.config.get("input_format", "prompt_template") == "structured_sbs_json":
-            from src.judges.structured_sbs import StructuredSbsJudge
-
-            self.judgment_func = StructuredSbsJudge(self.judge.model).judgment
+        self.structured_judge = None
+        if self.judge.config.get("input_format") == "structured_sbs_json":
+            self.structured_judge = StructuredSbsJudge(self.judge.model)
+            self.judgment_func = self.structured_judge.judgment
             self.strict_retry_category = self._ns_key("__strict_retry__")
             self.judge_settings = {}
             return
@@ -274,7 +275,6 @@ class JudgeRunner:
             logger.warning(
                 f"!!! Identical answers detected for UID {qid} (category: {category}). "
                 f"Candidate and baseline both produced the same text (hash: {self._text_hash(cand_text)}). "
-                "Recording automated TIE to save time and tokens. !!!"
             )
             return True
         return False
@@ -505,13 +505,14 @@ class JudgeRunner:
         )
         return judgment_record
 
-    def prepare(self) -> list[dict[str, Any]]:
+    def prepare(self, shared_mean_var_hashes: dict[str, str]) -> list[dict[str, Any]]:
         """Validate the judgment cache and build remaining battle tasks.
 
         Returns a list of {"kwargs": ..., "meta": ...} dicts for
         _judge_with_retries. Must be called from the orchestrating thread
         BEFORE the judging pool starts: this is the only place that writes to
-        the shared JUDGE_SETTINGS registry.
+        the shared JUDGE_SETTINGS registry. The first runner with Mean-Var
+        battles fills shared_mean_var_hashes for the entire pool.
         """
         logger.info("Starting JudgeRunner (Direct Import Mode)...")
 
@@ -522,7 +523,7 @@ class JudgeRunner:
         self.writer: JsonlWriter | None = None
         self.failed_writer: JsonlWriter | None = None
 
-        # 1. Non-destructive phase: parse config and load data first, so a
+        # Non-destructive phase: parse config and load data first, so a
         # failure here (bad regex, malformed inputs) never deletes existing
         # artifacts — of this runner or of siblings prepared earlier in a group.
 
@@ -535,18 +536,10 @@ class JudgeRunner:
         baseline_answers = self._index_answers(self.baseline_path)
         self._ensure_categories_in_judge_settings(questions)
 
-        # 2. Check Output
-        if self.output_file.exists() and self.overwrite:
-            logger.info(f"Overwrite enabled. Removing existing output file: {self.output_file}")
-            self.output_file.unlink()
-        if self.failed_output_file.exists() and self.overwrite:
-            logger.info(f"Overwrite enabled. Removing existing failed-judgments file: {self.failed_output_file}")
-            self.failed_output_file.unlink()
-
         # Ensure output directory exists
         self.output_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # 3. Prepare Configs for the external function
+        # Prepare Configs for the external function
         # The 'judgment' function expects a 'configs' dict and 'endpoint_dict'
 
         # Construct 'configs' dict mimicking what make_config returns
@@ -575,11 +568,13 @@ class JudgeRunner:
             }],
         }
 
-        # 4. Processing Loop
+        # Processing Loop
         identity = {**configs, "input_format": self.judge.config.get("input_format", "prompt_template")}
         identity.pop("number_of_judgment_attempts")
         identity["regex_patterns"] = [regex_pattern]
         identity["api_type"] = endpoint_dict["api_type"]
+        max_answer_chars = self.judge.config.get("max_answer_chars", 40000)
+        identity["max_answer_chars"] = max_answer_chars
         identity["category_prompts"] = {
             str(q["category"]): self.judge_settings[self._ns_key(q["category"])]["system_prompt"]
             for q in questions if q.get("category")
@@ -601,18 +596,6 @@ class JudgeRunner:
                 "base": baseline_answers[qid]
             })
 
-        if not tasks:
-            logger.info("Nothing to judge.")
-            self._skipped = True
-            return []
-
-        logger.info(f"Judging {len(tasks)} battles...")
-        self.writer = JsonlWriter(str(self.output_file), overwrite=False)
-        # Diagnostic sink for battles whose verdict never parsed (see __init__).
-        # JsonlWriter creates the file lazily, so it stays absent unless a
-        # battle actually fails.
-        self.failed_writer = JsonlWriter(str(self.failed_output_file), overwrite=False)
-
         completed = []
         exec_tasks: list[dict[str, Any]] = []
         for task in tasks:
@@ -625,12 +608,22 @@ class JudgeRunner:
             base_norm["model"] = self.baseline_model_name
 
             try:
-                if self._is_identical_answer(q_norm, cand_norm, base_norm):
-                    # Automated Tie
+                identical = self._is_identical_answer(q_norm, cand_norm, base_norm)
+                answer_chars = len(self._extract_answer_text(cand_norm))
+                too_long = answer_chars > max_answer_chars
+                if too_long or identical:
+                    reason = (
+                        f"Automated loss: candidate answer length {answer_chars} exceeds max_answer_chars={max_answer_chars}."
+                        if too_long
+                        else "Automated Tie due to identical response texts."
+                    )
                     automated_verdict = {
                         "uid": str(q_norm.get("uid") or q_norm.get("question_id")),
                         "category": q_norm.get("category"),
-                        "games": [{"score": "[[A=B]]", "judgment": "Automated Tie due to identical response texts."}]
+                        "games": [
+                            {"score": score, "judgment": reason}
+                            for score in (["A>B", "B>A"] if too_long else ["[[A=B]]"])
+                        ],
                     }
                     self._annotate_game_roles_and_hashes(automated_verdict, cand_norm, base_norm)
                     completed.append(automated_verdict)
@@ -665,21 +658,38 @@ class JudgeRunner:
                     "baseline_model": base_norm.get("model"),
                 },
             })
-        probe_uid = None
         self.mean_var_hashes = None
         if identity["input_format"] == "structured_sbs_json" and exec_tasks:
-            task = exec_tasks.pop(0)
-            try:
-                record = self._judge_with_retries(**task["kwargs"])
-            except Exception as error:
-                self._record_failure(task["meta"], error)
-                raise RuntimeError("Judging completed with 1 failed task(s); cannot verify current judge identity") from error
-            hashes = record["games"][0]["mean_var"]
-            self.mean_var_hashes = {key: hashes[key] for key in ("protocol_sha256", "export_manifest_sha256")}
+            if not shared_mean_var_hashes:
+                assert self.structured_judge is not None
+                try:
+                    shared_mean_var_hashes.update(self.structured_judge.fetch_identity())
+                except (RuntimeError, ValueError, KeyError, TypeError) as error:
+                    raise RuntimeError("Cannot verify current judge identity") from error
+            self.mean_var_hashes = shared_mean_var_hashes
             identity["mean_var"] = self.mean_var_hashes
-            probe_uid = str(record["uid"])
-            completed.append(record)
         self.judge_identity = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+        # Preserve existing judgments if the judge identity cannot be verified.
+        if self.output_file.exists() and self.overwrite:
+            logger.info(f"Overwrite enabled. Removing existing output file: {self.output_file}")
+            self.output_file.unlink()
+        if self.failed_output_file.exists() and self.overwrite:
+            logger.info(f"Overwrite enabled. Removing existing failed-judgments file: {self.failed_output_file}")
+            self.failed_output_file.unlink()
+
+        if not tasks:
+            logger.info("Nothing to judge.")
+            self._skipped = True
+            return []
+
+        logger.info(f"Judging {len(tasks)} battles...")
+        self.writer = JsonlWriter(str(self.output_file), overwrite=False)
+        # Diagnostic sink for battles whose verdict never parsed (see __init__).
+        # JsonlWriter creates the file lazily, so it stays absent unless a
+        # battle actually fails.
+        self.failed_writer = JsonlWriter(str(self.failed_output_file), overwrite=False)
+
         if self.output_file.exists():
             with self.output_file.open("rb+") as stream:
                 data = stream.read()
@@ -707,7 +717,7 @@ class JudgeRunner:
         existing_ids = {str(row.get("question_id") or row.get("uid")) for row in cached}
         for record in completed:
             uid = str(record["uid"])
-            if uid not in existing_ids or uid == probe_uid:
+            if uid not in existing_ids:
                 record["judge_identity"] = self.judge_identity
                 self.writer.write(record)
                 self._ok_count += 1
@@ -791,9 +801,10 @@ def run_judge_runners(runners: list["JudgeRunner"]) -> list[dict[str, int | bool
                 "would collide on JUDGE_SETTINGS keys."
             )
 
+    shared_mean_var_hashes: dict[str, str] = {}
     prepared: list[tuple["JudgeRunner", dict[str, Any]]] = []
     for runner in runners:
-        for task in runner.prepare():
+        for task in runner.prepare(shared_mean_var_hashes):
             prepared.append((runner, task))
 
     if prepared:

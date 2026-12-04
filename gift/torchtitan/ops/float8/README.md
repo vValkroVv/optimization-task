@@ -76,7 +76,7 @@ NGPU=8 ./run_train.sh configs/experiments/my_gift_3_5_3b_fp8.yaml
 
 All of the following is validated by [enable_fp8_grouped_experts()](../../components/quantization/utils.py). Invalid configurations fail at startup with a clear `ValueError`, before model allocation:
 
-- `deepep` **or** `hybridep`. Regular all-to-all and EP=1 are unsupported: DeepGEMM requires expert-aligned token groups. `hybridep` additionally requires `dim % 512 == 0`, a `pad_multiple` divisible by 128, `fuse_permute=True`, and an unset `non_blocking_capacity_factor`.
+- `deepep` **or** `hybridep`. Regular all-to-all and EP=1 are unsupported: DeepGEMM requires expert-aligned token groups. `hybridep` requires `dim % 128 == 0`, a `pad_multiple` divisible by 128, `fuse_permute=True`, and an unset `non_blocking_capacity_factor`. Its FP8 transport zero-pads the hidden width to a multiple of 512 internally (for example, 1920 to 2048), then trims payloads, scales, and gradients back to the model width. Expert weights and checkpoint shapes keep their original width.
 - `score_before_experts=False`. Routing weights are applied to the experts' bf16 output during the combine stage, rather than before the FP8 experts.
 - A `param_init` containing `w13_E2FD`. Both bf16 and FP8 experts store the gate and up projections in a single `w13_E2FD` parameter of shape `(E, 2, F, D)` (slot 0 is gate and slot 1 is up). The initializer for each half is the spec `FusedW13Init(gate=, up=)`; it is no longer inferred from the `w1_EFD` / `w3_EFD` pair.
 

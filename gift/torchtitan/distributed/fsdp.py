@@ -26,6 +26,36 @@ from torchtitan.distributed.fsdp_capabilities import fsdp_symmetric_memory_suppo
 from torchtitan.tools.logging import logger
 
 
+def get_fsdp_param_groups(module: FSDPModule, *, initialize: bool = True) -> tuple:
+    """Support FSDP states with one group or the newer multiple groups."""
+    state = module._get_fsdp_state()
+    if initialize:
+        state._lazy_init()
+    groups = getattr(state, "_fsdp_param_groups", None)
+    if groups is not None:
+        return tuple(groups)
+    group = state._fsdp_param_group
+    return () if group is None else (group,)
+
+
+def shares_fsdp_group_outside_head(group: Any, head: nn.Module) -> bool:
+    """Membership also detects tied embeddings sharing the head parameter."""
+    head_modules = set(head.modules())
+    return any(module not in head_modules for module in group.modules)
+
+
+def deferred_head_groups(head: nn.Module) -> tuple:
+    if not isinstance(head, FSDPModule):
+        return ()
+    return tuple(
+        group
+        for group in get_fsdp_param_groups(head)
+        if group.reshard_after_backward
+        and group.post_forward_mesh_info is None
+        and shares_fsdp_group_outside_head(group, head)
+    )
+
+
 def disable_fsdp_gradient_division(model: nn.Module) -> None:
     """
     Disable FSDP's automatic gradient division for all FSDP modules.

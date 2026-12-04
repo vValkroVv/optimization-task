@@ -43,6 +43,7 @@ autometrics:
     username: ${user}
 
   obm_proxy:
+    use-default-sampling-params: true
     # sampling-params:
     #   temperature: 0.7
     chat-template-kwargs:
@@ -53,6 +54,12 @@ autometrics:
     chat-template: <path to jinja template>
 
   evaluators:
+    widesearch:
+      judge:
+        model_name: Qwen3-30B-A3B-Instruct-2507-FP8
+    healthadminbench:
+      judge-model-name: Qwen3.5-397B-A17B-FP8
+
     gigametric:
       benchmarks:
         toolathlon:
@@ -72,7 +79,6 @@ autometrics:
         bank_legal_hypothetical_norm:
         bank_multilabel:
         bank_multichoice:
-        rubq:
         b2c_fin_literacy_combined:
         bbac:
 
@@ -86,6 +92,7 @@ autometrics:
         ragqa:
         finance_qa:
         finam_finbench:
+        rubq:
       judges:
         Qwen3-235B-A22B-Instruct-2507-FP8:
           - bank_agents
@@ -96,6 +103,7 @@ autometrics:
           - ragqa
           - finance_qa
           - finam_finbench
+          - rubq
 
     safety_unified:
       judges:
@@ -157,7 +165,14 @@ autometrics:
 
     dredd:
       judge:
-        model_name: "minimax-m2.7"
+        model_name: "gemma4-meanvar"
+        input_format: "structured_sbs_json"
+        parallel_api_calls: 16
+        request_timeout: 500
+        num_retries: 3
+        missing_verdict_retries: 0
+        pam_mode: false
+        fail_on_error: true
       datasets:
         - name: "arena-hard-logs-v3"
           baseline:
@@ -199,6 +214,8 @@ autometrics:
       max_input_tokens: 98304
 
     terminal_bench:
+      backend: yt
+      job-name: terminal-bench-2.0
       agent: mini-swe-agent
       pass-at-k: 1
       max-tokens: 16384
@@ -206,40 +223,53 @@ autometrics:
       agent-timeout: 25200
       n-concurrent: 89
 
-    harbor_rli:
-      runs:
-        - benchmark: harness-bench-lite
-          pass-at-k: 8
-          agent-timeout: 25200
-          benchmark-kwargs:
-            forward-reasoning-history: true
-            recursion-limit: 80
-        - benchmark: harness-bench-medium
-          pass-at-k: 8
-          agent-timeout: 25200
-          benchmark-kwargs:
-            forward-reasoning-history: true
-            recursion-limit: 80
-        - benchmark: terminal-bench-2.1
-          agent: mini-swe-agent
-          max-tokens: 16384
-          n-concurrent: 89
-          pass-at-k: 1
-          agent-timeout: 25200
-        - benchmark: cowork-bench
-          agent: strands
-          max-tokens: 32768
-          n-concurrent: 64
-          pass-at-k: 1
-          agent-timeout: 25200
-        - benchmark: swe-bench-multilingual
-          agent: mini-swe-agent
-          max-tokens: 16384
-          n-concurrent: 64
-          pass-at-k: 1
-          agent-timeout: 25200
+    harness_bench_lite:
+      job-name: harness-bench-lite
+      agent: deepagents
+      pass-at-k: 8
+      agent-timeout: 25200
+      benchmark-kwargs:
+        forward-reasoning-history: true
+        recursion-limit: 80
+
+    harness_bench_medium:
+      job-name: harness-bench-medium
+      agent: deepagents
+      pass-at-k: 8
+      agent-timeout: 25200
+      benchmark-kwargs:
+        forward-reasoning-history: true
+        recursion-limit: 80
+
+    terminal_bench_2_1:
+      backend: yt
+      job-name: terminal-bench-2.1
+      agent: mini-swe-agent
+      max-tokens: 16384
+      n-concurrent: 89
+      pass-at-k: 1
+      agent-timeout: 25200
+
+    cowork_bench:
+      job-name: cowork-bench
+      agent: strands
+      max-tokens: 32768
+      n-concurrent: 64
+      pass-at-k: 1
+      agent-timeout: 25200
+
+    swe_bench_multilingual:
+      backend: yt
+      job-name: swe-bench-multilingual
+      agent: mini-swe-agent
+      max-tokens: 16384
+      n-concurrent: 64
+      pass-at-k: 1
+      agent-timeout: 25200
 
     pier_rli:
+      backend: yt
+      job-name: deepswe
       benchmark: deepswe
       pass-at-k: 1
       command-timeout: 30
@@ -249,6 +279,8 @@ autometrics:
       n-concurrent: 64
 
     swe_bench:
+      backend: yt
+      job-name: swe-bench-verified
       agent: mini-swe-agent
       pass-at-k: 1
       max-tokens: 16384

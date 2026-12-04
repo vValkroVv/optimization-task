@@ -5,12 +5,145 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from node_runner.src.config_model import HarborRliEvaluatorConfig, ModelInfoConfig
+from node_runner.src.config_model import (
+    EvaluatorsConfig,
+    HarborRliEvaluatorConfig,
+    ModelInfoConfig,
+)
 from node_runner.src.job_dispatcher import sync
 from node_runner.src.metrics.evaluators import harbor_rli as harbor_module
 from node_runner.src.metrics.evaluators.harbor_rli import HarborRliEvaluator
+from node_runner.src.metrics.metrics_manager import EVALUATORS
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("backend", [None, "rli", "yt", "auto"])
+@pytest.mark.parametrize("version_key", [None, "env-version", "env_version"])
+def test_verified_yt_defaults_preserve_version_overrides(
+    monkeypatch, backend, version_key
+):
+    monkeypatch.delenv("HARBOR_YT_CONFIG", raising=False)
+    payload = {"backend": backend} if backend is not None else {}
+    if backend == "auto":
+        payload["backend-concurrency"] = {"rli": 1, "yt": 2}
+    if version_key:
+        payload["benchmark-kwargs"] = {version_key: "custom-version"}
+
+    config = EvaluatorsConfig.model_validate({"swe_bench": payload}).swe_bench
+
+    assert config.backend == (backend or "yt")
+    assert config.allow_internet_access is False
+    assert config.yt_config == (
+        None
+        if backend == "rli"
+        else "/home/user/harbor_rli_env/harbor_rli/configs/yt/"
+        "pretrain-ai-agent/verified.yaml"
+    )
+    expected = {version_key: "custom-version"} if version_key else {}
+    assert config.benchmark_kwargs == expected
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    "benchmark,profile",
+    [
+        ("swe-bench-verified", "verified.yaml"),
+        ("swe-bench-multilingual", "multilingual.yaml"),
+        ("terminal-bench-2.0", "terminal-bench-2.0.yaml"),
+        ("terminal-bench-2.1", "terminal-bench-2.1.yaml"),
+    ],
+)
+@pytest.mark.parametrize(
+    "venv_python,runtime_root",
+    [
+        ("/home/user/harbor_rli_env/bin/python", "/home/user/harbor_rli_env"),
+        ("/relocated/bin/python", "/relocated"),
+        ("python", "/home/user/harbor_rli_env"),
+    ],
+)
+def test_yt_profile_matches_benchmark_and_runtime(
+    monkeypatch, explicit, benchmark, profile, venv_python, runtime_root
+):
+    monkeypatch.setenv("HARBOR_YT_CONFIG", "/environment/profile.yaml")
+    payload = {
+        "backend": "yt",
+        "benchmark": benchmark,
+        "venv_python": venv_python,
+    }
+    if explicit:
+        payload["yt-config"] = "/explicit/profile.yaml"
+
+    config = HarborRliEvaluatorConfig.model_validate(payload)
+
+    assert config.yt_config == (
+        "/explicit/profile.yaml"
+        if explicit
+        else f"{runtime_root}/harbor_rli/configs/yt/pretrain-ai-agent/{profile}"
+    )
+
+
+def test_auto_backend_limits_survive_config_and_cli(evaluator_factory, monkeypatch):
+    evaluator = evaluator_factory(
+        {
+            "backend": "auto",
+            "backend-concurrency": {"rli": 2, "yt": 5},
+            "yt-config": "/profiles/yt.yaml",
+        }
+    )
+    monkeypatch.setattr(evaluator, "get_rli_url", lambda: "https://rli.invalid")
+    payload = json.loads(evaluator._build_cmd()[-1])
+    assert payload["backend"] == "auto"
+    assert payload["backend-concurrency"] == {"rli": 2, "yt": 5}
+    assert payload["env-api-base"] == "http://127.0.0.2:29999"
+    assert evaluator.offered_load == 7
+    assert evaluator._build_env()["RLI_API_BASE"] == "https://rli.invalid"
+    assert "127.0.0.2" in evaluator._build_env()["NO_PROXY"].split(",")
+    identity = evaluator.autometric_runs_config.cache_config()
+    assert identity["backend-concurrency"] == {"rli": 2, "yt": 5}
+    assert identity["n-concurrent"] == 7
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"backend": "auto"},
+        {"backend": "rli", "backend-concurrency": {"rli": 2, "yt": 5}},
+        {"backend": "auto", "backend-concurrency": {"rli": 0, "yt": 5}},
+        {"backend": "auto", "backend-concurrency": {"rli": True, "yt": 5}},
+        {
+            "backend": "auto",
+            "backend-concurrency": {"rli": 2, "yt": 5},
+            "n-concurrent": 7,
+        },
+    ],
+)
+def test_auto_backend_rejects_missing_or_ambiguous_capacity(options):
+    with pytest.raises(ValidationError):
+        HarborRliEvaluatorConfig.model_validate(
+            {"benchmark": "swe-bench-verified", **options}
+        )
+
+
+@pytest.mark.parametrize("backend", ["rli", "yt", "mixed"])
+def test_auto_reports_observed_backend(
+    evaluator_factory, monkeypatch, tmp_path, backend
+):
+    evaluator = evaluator_factory(
+        {
+            "backend": "auto",
+            "backend-concurrency": {"rli": 1, "yt": 1},
+            "yt-config": "/profiles/yt.yaml",
+        }
+    )
+    job_result = tmp_path / "job-result.json"
+    job_result.write_text(json.dumps({"execution": {"backend": backend}}))
+    evaluator.metrics_path.write_text(json.dumps({"job_result_path": str(job_result)}))
+    monkeypatch.setattr(harbor_module.JD, "can_send_metrics", lambda **kwargs: True)
+    publish = Mock()
+    monkeypatch.setattr(harbor_module.JD, "send_evaluator_metrics_with_scores", publish)
+    evaluator._send_metrics_to_jd({"score": 0.5})
+    assert publish.call_args.kwargs["extra_body"] == {"backend": backend}
 
 
 @pytest.mark.parametrize(
@@ -38,7 +171,7 @@ def test_network_defaults_and_explicit_overrides(
     benchmark, default, network_config, explicit
 ):
     config = HarborRliEvaluatorConfig.model_validate(
-        {"benchmark": benchmark, **network_config}
+        {"benchmark": benchmark, "backend": "rli", **network_config}
     )
 
     assert config.to_dict()["allow-internet-access"] is (
@@ -58,9 +191,10 @@ def runtime(tmp_path, monkeypatch):
 def evaluator_factory(tmp_path, runtime):
     def build(payload=None):
         payload = dict(payload or {})
-        if "runs" not in payload:
-            payload.setdefault("benchmark", "terminal-bench-2.0")
+        payload.setdefault("benchmark", "terminal-bench-2.0")
+        payload.setdefault("backend", "rli")
         config = HarborRliEvaluatorConfig.model_validate(payload)
+        config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
         config.apply_defaults(inference_instances=1, base_url="http://localhost:30000")
         evaluator = HarborRliEvaluator()
         evaluator.setup(
@@ -164,29 +298,60 @@ def test_runtime_environment(evaluator_factory, monkeypatch, pythonpath):
     assert env["RLI_API_BASE"] == "https://rli.test"
 
 
-def test_recursive_defaults_preserve_explicit_values():
-    config = HarborRliEvaluatorConfig.model_validate(
+def test_relocated_venv_uses_matching_code_and_cache_version(
+    evaluator_factory, monkeypatch, tmp_path
+):
+    bundle = tmp_path / "runtime"
+    (bundle / "harbor_rli").mkdir(parents=True)
+    (bundle / "harbor_rli/harbor_rli_version.txt").write_text("revision-b\n")
+    original = evaluator_factory()
+    evaluator = evaluator_factory({"venv_python": str(bundle / "bin/python")})
+    monkeypatch.setattr(evaluator, "get_rli_url", lambda: "https://rli.test")
+
+    assert evaluator._build_cmd()[0] == str(bundle / "bin/python")
+    assert evaluator._build_env()["PYTHONPATH"].split(":")[0] == str(bundle)
+    assert evaluator.shooter_version == "revision-b"
+    assert evaluator._fingerprint() != original._fingerprint()
+
+
+def test_relocated_venv_missing_identity_stops_generation(
+    evaluator_factory, monkeypatch, tmp_path
+):
+    evaluator = evaluator_factory(
+        {"venv_python": str(tmp_path / "missing-runtime/bin/python")}
+    )
+    manager = Mock()
+    monkeypatch.setattr(harbor_module, "SubprocessManager", manager)
+
+    evaluator.run()
+
+    assert evaluator._version_error
+    manager.assert_not_called()
+
+
+def test_separate_evaluator_defaults_preserve_explicit_values():
+    configs = EvaluatorsConfig.model_validate(
         {
-            "runs": [
-                {"benchmark": "terminal-bench-2.0"},
-                {
-                    "benchmark": "terminal-bench-2.1",
-                    "n-concurrent": 3,
-                    "model-api-base": "https://external/v1",
-                    "request-retries": 3,
-                    "session-ready-poll-interval": 2,
-                    "create-session-jitter-max-sec": 30,
-                },
-            ]
+            "terminal_bench": {},
+            "terminal_bench_2_1": {
+                "n-concurrent": 3,
+                "model-api-base": "https://external/v1",
+                "request-retries": 3,
+                "session-ready-poll-interval": 2,
+                "create-session-jitter-max-sec": 30,
+            },
         }
     )
-    config.apply_defaults(inference_instances=4, base_url="http://localhost:30000")
-    assert [run.n_concurrent for run in config.runs] == [32, 3]
-    assert [run.model_api_base for run in config.runs] == [
+    payloads = []
+    for _, config in configs:
+        config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+        config.apply_defaults(inference_instances=4, base_url="http://localhost:30000")
+        payloads.append(config.to_shooter_config())
+    assert [payload["n-concurrent"] for payload in payloads] == [32, 3]
+    assert [payload["model-api-base"] for payload in payloads] == [
         "http://localhost:30000/v1",
         "https://external/v1",
     ]
-    payloads = config.to_dict()["runs"]
     assert [payload["request-retries"] for payload in payloads] == [1, 3]
     assert [payload["session-ready-poll-interval"] for payload in payloads] == [1, 2]
     assert [payload["create-session-jitter-max-sec"] for payload in payloads] == [0, 30]
@@ -195,28 +360,72 @@ def test_recursive_defaults_preserve_explicit_values():
 @pytest.mark.parametrize(
     "payload, message",
     [
-        ({}, "benchmark is required"),
+        ({}, "Field required"),
         ({"benchmark": "../escape"}, "String should match pattern"),
-        ({"runs": []}, "at least 1 item"),
-        (
-            {"runs": [{"benchmark": "terminal-bench-2.0"}], "agent": "mini-swe-agent"},
-            "runs cannot be combined",
-        ),
+        ({"benchmark": "terminal-bench-2.0", "runs": []}, "runs is not supported"),
         (
             {
-                "runs": [
-                    {"benchmark": "terminal-bench-2.0"},
-                    {"benchmark": "terminal-bench-2.0"},
-                ]
+                "benchmark": "terminal-bench-2.0",
+                "runs": [{"benchmark": "terminal-bench-2.1"}],
             },
-            "different benchmark",
+            "runs is not supported",
         ),
-        ({"runs": [{"runs": [{"benchmark": "terminal-bench-2.0"}]}]}, "nested runs"),
     ],
 )
 def test_invalid_configs(payload, message):
     with pytest.raises(ValidationError, match=message):
         HarborRliEvaluatorConfig.model_validate(payload)
+
+
+def test_grouped_harbor_evaluator_is_rejected():
+    with pytest.raises(ValidationError, match="as separate evaluators"):
+        EvaluatorsConfig.model_validate(
+            {"harbor_rli": {"runs": [{"benchmark": "terminal-bench-2.0"}]}}
+        )
+
+
+@pytest.mark.parametrize(
+    "name, benchmark",
+    [
+        ("terminal_bench", "terminal-bench-2.0"),
+        ("terminal_bench_2_1", "terminal-bench-2.1"),
+        ("swe_bench", "swe-bench-verified"),
+        ("swe_bench_multilingual", "swe-bench-multilingual"),
+        ("harness_bench_lite", "harness-bench-lite"),
+        ("harness_bench_medium", "harness-bench-medium"),
+        ("cowork_bench", "cowork-bench"),
+    ],
+)
+def test_registered_evaluator_routes_to_harbor_cli(tmp_path, runtime, name, benchmark):
+    configs = EvaluatorsConfig.model_validate({name: {"max-tokens": 32768}})
+    [(registered_name, config)] = list(configs)
+    assert registered_name == name
+    config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+    config.apply_defaults(inference_instances=4, base_url="http://localhost:30000")
+    evaluator = EVALUATORS[name]()
+    evaluator.setup(
+        config,
+        artifacts_path=tmp_path / "artifacts",
+        hf_checkpoint_path=tmp_path / "global_step_7",
+        model_info=ModelInfoConfig(model_class="sft", size="lite", username="u"),
+    )
+    cmd = evaluator._build_cmd()
+    assert cmd[:6] == [
+        "/home/user/harbor_rli_env/bin/python",
+        "-m",
+        "harbor_rli.cli",
+        "run",
+        "--benchmark",
+        benchmark,
+    ]
+    assert (
+        evaluator.metrics_dir == tmp_path / "artifacts" / "metrics" / name / benchmark
+    )
+    payload = json.loads(cmd[-1])
+    assert payload["n-concurrent"] == 32
+    assert payload["max-tokens"] == 32768
+    assert "benchmark" not in payload
+    assert "benchmark-kwargs" not in payload
 
 
 @pytest.mark.parametrize(
@@ -225,7 +434,8 @@ def test_invalid_configs(payload, message):
         "agent",
         "n-concurrent",
         "n_concurrent",
-        "runs",
+        "max-steps",
+        "max_steps",
     ],
 )
 def test_adapter_kwargs_cannot_override_common_fields(key):
@@ -239,6 +449,7 @@ def test_future_benchmark_and_agent_are_adapter_contracts():
     config = HarborRliEvaluatorConfig.model_validate(
         {
             "benchmark": "custom-bench",
+            "backend": "rli",
             "agent": "custom-agent",
             "env-version": "v1",
             "benchmark_kwargs": {"custom-mode": True},
@@ -270,6 +481,7 @@ def test_benchmark_versions_isolate_cache(
     runtime.write_text(json.dumps(versions))
     evaluator = evaluator_factory({"benchmark": benchmark})
     assert evaluator.shooter_version == f"harbor-a+sdk-a+{component}.data-a"
+    assert evaluator._capture_fingerprint()
     write_metrics(evaluator)
     evaluator._save_fingerprint()
 
@@ -295,6 +507,7 @@ def test_invalid_version_skips_run_and_cached_metrics(
     evaluator_factory, runtime, process_calls, monkeypatch, contents
 ):
     cached = evaluator_factory()
+    assert cached._capture_fingerprint()
     write_metrics(cached)
     cached._save_fingerprint()
     fingerprint = cached.fingerprint_path.read_text()
@@ -323,8 +536,8 @@ def test_invalid_version_skips_run_and_cached_metrics(
 
 
 @pytest.mark.parametrize("has_valid_run", [False, True])
-def test_invalid_version_does_not_block_sibling_runs(
-    evaluator_factory, runtime, monkeypatch, has_valid_run
+def test_invalid_version_does_not_block_other_evaluators(
+    evaluator_factory, runtime, process_calls, has_valid_run
 ):
     runtime.write_text(
         json.dumps(
@@ -336,28 +549,18 @@ def test_invalid_version_does_not_block_sibling_runs(
             }
         )
     )
-    evaluator = evaluator_factory(
-        {"runs": [{"benchmark": "terminal-bench-2.0"}, {"benchmark": "cowork-bench"}]}
-    )
-    for run in evaluator._runs:
-        write_metrics(run, metrics={run.metrics_dir.name: 0.5})
-    pool = Mock()
-    monkeypatch.setattr(harbor_module, "SubprocessPoolRunner", pool)
-    monkeypatch.setattr(evaluator, "_build_env", dict)
-    pool.return_value.run_all.side_effect = lambda: write_metrics(evaluator._runs[0])
-    evaluator.run()
-
-    if has_valid_run:
-        pool.assert_called_once()
-        assert set(pool.call_args.kwargs["cmds_to_run"]) == {"terminal-bench-2.0"}
-        assert evaluator.get_metrics() == {"terminal-bench-2.0": 0.5}
-    else:
-        pool.assert_not_called()
-        assert evaluator.get_metrics() == {}
+    terminal = evaluator_factory({"benchmark": "terminal-bench-2.0"})
+    cowork = evaluator_factory({"benchmark": "cowork-bench"})
+    terminal.run()
+    cowork.run()
+    assert len(process_calls) == int(has_valid_run)
+    assert terminal.get_metrics() == ({"score": 0.5} if has_valid_run else {})
+    assert cowork.get_metrics() == {}
 
 
 def test_image_version_changes_invalidate_cached_results(evaluator_factory, runtime):
     evaluator = evaluator_factory()
+    assert evaluator._capture_fingerprint()
     write_metrics(evaluator)
     evaluator._save_fingerprint()
     assert evaluator._is_already_calculated()
@@ -375,18 +578,21 @@ def test_image_version_changes_invalidate_cached_results(evaluator_factory, runt
         {"max-tokens": 123},
         {"benchmark-kwargs": {"env-version": "v2"}},
         {"pass-at-k": 2},
+        {"n-concurrent": 64},
         {"force-recalc": True},
     ],
 )
 def test_config_changes_invalidate_cache(evaluator_factory, change):
     evaluator = evaluator_factory()
+    assert evaluator._capture_fingerprint()
     write_metrics(evaluator)
     evaluator._save_fingerprint()
     assert not evaluator_factory(change)._is_already_calculated()
 
 
-def test_job_name_and_endpoint_do_not_invalidate_cache(evaluator_factory):
+def test_runtime_settings_do_not_invalidate_cache(evaluator_factory):
     evaluator = evaluator_factory()
+    assert evaluator._capture_fingerprint()
     write_metrics(evaluator)
     evaluator._save_fingerprint()
     updated = evaluator_factory(
@@ -479,26 +685,13 @@ def test_selector_does_not_override_adapter_completeness(
     assert evaluator.get_metrics() == expected
 
 
-def test_duplicate_metrics_are_logged_and_keep_last_value(
-    evaluator_factory, monkeypatch
-):
-    evaluator = evaluator_factory(
-        {
-            "runs": [
-                {"benchmark": "terminal-bench-2.0"},
-                {"benchmark": "terminal-bench-2.1"},
-            ]
-        }
-    )
-    errors = []
-    monkeypatch.setattr(harbor_module.Logger, "error", errors.append)
-    write_metrics(evaluator._runs[0], metrics={"same": 0.25, "tb20": 1})
-    write_metrics(evaluator._runs[1], metrics={"same": 0.75, "tb21": 1})
-    assert evaluator.get_metrics() == {"same": 0.75, "tb20": 1, "tb21": 1}
-    assert len(errors) == 1
-    assert "harbor_rli" in errors[0]
-    assert "same" in errors[0]
-    assert "terminal-bench-2.1" in errors[0]
+def test_separate_evaluators_keep_their_own_metrics(evaluator_factory):
+    terminal20 = evaluator_factory({"benchmark": "terminal-bench-2.0"})
+    terminal21 = evaluator_factory({"benchmark": "terminal-bench-2.1"})
+    write_metrics(terminal20, metrics={"same": 0.25, "tb20": 1})
+    write_metrics(terminal21, metrics={"same": 0.75, "tb21": 1})
+    assert terminal20.get_metrics() == {"same": 0.25, "tb20": 1}
+    assert terminal21.get_metrics() == {"same": 0.75, "tb21": 1}
 
 
 @pytest.fixture
@@ -543,56 +736,132 @@ def test_single_run_saves_cache_and_skips_completed_run(
 
 def test_force_recalc_clears_old_results(evaluator_factory, process_calls):
     evaluator = evaluator_factory({"force-recalc": True})
+    assert evaluator._capture_fingerprint()
     write_metrics(evaluator)
     evaluator._save_fingerprint()
     evaluator.run()
     assert len(process_calls) == 1
 
 
-def test_pool_runs_only_pending_benchmarks_and_keeps_successful_siblings(
+@pytest.mark.parametrize(
+    "change",
+    ["backend", "profile", "manifest", "deployment", "shooter", "sdk", "limits"],
+)
+def test_changed_identity_starts_new_job_and_preserves_previous_attempts(
+    evaluator_factory, process_calls, tmp_path, change
+):
+    manifest = tmp_path / "images.jsonl"
+    manifest.write_text('{"image":"first"}')
+    deployment = tmp_path / "deployment.yaml"
+    deployment.write_text("worker: {child_disk_limit_bytes: 1024}")
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("deployment_config: deployment.yaml\nmanifest: images.jsonl\n")
+    config = {"backend": "yt", "yt-config": str(profile), "job-name": "fixed-job"}
+    first = evaluator_factory(config)
+    first.run()
+    first_job = json.loads(process_calls[-1][0][-1])["job-name"]
+    previous = []
+    for directory in ("harbor_jobs", "yt_attempts", "backend_attempts"):
+        path = first.metrics_dir / directory / first_job / "result.json"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"original":true}')
+        previous.append(path)
+
+    # An interrupted calculation still resumes its own paid attempts.
+    write_metrics(first, complete=False)
+    evaluator_factory(config).run()
+    assert json.loads(process_calls[-1][0][-1])["job-name"] == first_job
+
+    if change == "backend":
+        config["backend"] = "rli"
+        config.pop("yt-config")
+    elif change == "profile":
+        other = tmp_path / "other.yaml"
+        other.write_text(profile.read_text())
+        config["yt-config"] = str(other)
+    elif change == "manifest":
+        manifest.write_text('{"image":"second"}')
+    elif change == "deployment":
+        deployment.write_text("worker: {child_disk_limit_bytes: 2048}")
+    elif change == "limits":
+        config["n-concurrent"] = 16
+    updated = evaluator_factory(config)
+    if change == "shooter":
+        updated.shooter_version = "revision-b"
+    elif change == "sdk":
+        updated._yt_sdk_version = "revision-b"
+    updated.run()
+
+    assert len(process_calls) == 3
+    assert json.loads(process_calls[-1][0][-1])["job-name"] != first_job
+    assert all(path.read_text() == '{"original":true}' for path in previous)
+    assert updated._is_already_calculated()
+
+
+def test_force_recalc_never_resumes_completed_harbor_job(
+    evaluator_factory, process_calls
+):
+    evaluator = evaluator_factory({"job-name": "fixed-job", "force-recalc": True})
+    evaluator.run()
+    evaluator.run()
+    assert len(process_calls) == 2
+    assert (
+        json.loads(process_calls[0][0][-1])["job-name"]
+        != json.loads(process_calls[1][0][-1])["job-name"]
+    )
+
+
+def test_separate_evaluators_run_pending_and_preserve_cached_results(
     evaluator_factory, monkeypatch
 ):
-    evaluator = evaluator_factory(
-        {
-            "runs": [
-                {"benchmark": "terminal-bench-2.0", "n-concurrent": 3},
-                {"benchmark": "terminal-bench-2.1", "n-concurrent": 2},
-                {"benchmark": "custom-bench", "n-concurrent": 1},
-            ]
-        }
-    )
-    cached, pending, incomplete = evaluator._runs
+    cached = evaluator_factory({"benchmark": "terminal-bench-2.0", "n-concurrent": 3})
+    pending = evaluator_factory({"benchmark": "terminal-bench-2.1", "n-concurrent": 2})
+    incomplete = evaluator_factory({"benchmark": "custom-bench", "n-concurrent": 1})
+    runs = [cached, pending, incomplete]
+    assert cached._capture_fingerprint()
     write_metrics(cached)
     cached._save_fingerprint()
     write_metrics(pending, complete=False)
     calls = []
 
-    class FakePool:
-        def __init__(self, cmds_to_run, max_parallel, **kwargs):
-            calls.append((cmds_to_run, max_parallel, kwargs))
+    class FakeManager:
+        def __init__(self, cmd, log, **kwargs):
+            calls.append(cmd)
+            self.path = Path(cmd[cmd.index("--metrics-dir") + 1]) / "metrics.json"
 
-        def run_all(self):
-            assert not pending.metrics_path.exists()
-            write_metrics(pending)
-            write_metrics(incomplete, complete=False)
+        def start(self):
+            assert not self.path.exists()
+            self.path.write_text(
+                json.dumps(
+                    {
+                        "complete": self.path == pending.metrics_path,
+                        "metrics": {"score": 0.5},
+                    }
+                )
+            )
 
-    monkeypatch.setattr(harbor_module, "SubprocessPoolRunner", FakePool)
-    assert evaluator.offered_load == 6
-    evaluator.run()
-    assert set(calls[0][0]) == {"terminal-bench-2.1", "custom-bench"}
-    assert calls[0][1] == 2
-    assert calls[0][2]["autometrics_log_file"] == evaluator.log_file
-    assert evaluator.get_metrics() == {
-        "terminal-bench-2.0": 0.5,
-        "terminal-bench-2.1": 0.5,
-    }
+        def wait_for_completion(self):
+            pass
+
+        def log_error(self):
+            pass
+
+    monkeypatch.setattr(harbor_module, "SubprocessManager", FakeManager)
+    assert [run.offered_load for run in runs] == [3, 2, 1]
+    for run in runs:
+        run.run()
+    assert [cmd[5] for cmd in calls] == ["terminal-bench-2.1", "custom-bench"]
+    assert cached.get_metrics() == {"terminal-bench-2.0": 0.5}
+    assert pending.get_metrics() == {"score": 0.5}
+    assert incomplete.get_metrics() == {}
     assert cached._is_already_calculated()
     assert pending._is_already_calculated()
     assert not incomplete._is_already_calculated()
     write_metrics(incomplete)
     incomplete._save_fingerprint()
-    evaluator.run()
-    assert len(calls) == 1
+    for run in runs:
+        run.run()
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("multiple", [False, True])
@@ -602,17 +871,10 @@ def test_pool_runs_only_pending_benchmarks_and_keeps_successful_siblings(
 def test_unfinished_runs_defer_archiving_to_metrics_pipeline(
     evaluator_factory, monkeypatch, tmp_path, multiple, sync_enabled, online
 ):
-    evaluator = evaluator_factory(
-        {
-            "runs": [
-                {"benchmark": "terminal-bench-2.0"},
-                {"benchmark": "terminal-bench-2.1"},
-            ]
-        }
-        if multiple
-        else {}
-    )
-    runs = evaluator._runs if multiple else [evaluator]
+    evaluator = evaluator_factory({"benchmark": "terminal-bench-2.0"})
+    runs = [evaluator]
+    if multiple:
+        runs.append(evaluator_factory({"benchmark": "terminal-bench-2.1"}))
 
     class FakeManager:
         def __init__(self, *args, **kwargs):
@@ -628,12 +890,7 @@ def test_unfinished_runs_defer_archiving_to_metrics_pipeline(
         def log_error(self):
             pass
 
-    class FakePool(FakeManager):
-        def run_all(self):
-            self.start()
-
     monkeypatch.setattr(harbor_module, "SubprocessManager", FakeManager)
-    monkeypatch.setattr(harbor_module, "SubprocessPoolRunner", FakePool)
     monkeypatch.setattr(
         harbor_module.JD, "get_jd_sync_dir", lambda: tmp_path if sync_enabled else None
     )
@@ -644,7 +901,8 @@ def test_unfinished_runs_defer_archiving_to_metrics_pipeline(
     transfer = Mock()
     monkeypatch.setattr(harbor_module.JD, "tar_metrics_dir", archive)
     monkeypatch.setattr(harbor_module.JD, "symlink_metrics_for_transfer", transfer)
-    evaluator.run()
+    for run in runs:
+        run.run()
     archive.assert_not_called()
     transfer.assert_not_called()
     assert evaluator.get_metrics() == {}
@@ -691,15 +949,8 @@ def test_after_run_publishes_only_adapter_complete_results(
 def test_partial_runs_archive_failed_results_only_offline(
     evaluator_factory, monkeypatch, tmp_path, state, online
 ):
-    evaluator = evaluator_factory(
-        {
-            "runs": [
-                {"benchmark": "terminal-bench-2.0"},
-                {"benchmark": "terminal-bench-2.1"},
-            ]
-        }
-    )
-    complete, failed = evaluator._runs
+    complete = evaluator_factory({"benchmark": "terminal-bench-2.0"})
+    failed = evaluator_factory({"benchmark": "terminal-bench-2.1"})
     write_metrics(complete)
     if state == "invalid":
         failed.metrics_path.write_text("{")
@@ -714,8 +965,9 @@ def test_partial_runs_archive_failed_results_only_offline(
     monkeypatch.setattr(sync, "SubprocessManager", compressor)
     monkeypatch.setattr(harbor_module.JD, "symlink_metrics_for_transfer", transfer)
 
-    metrics = evaluator.get_metrics()
-    evaluator.after_run(metrics)
+    metrics = complete.get_metrics()
+    complete.after_run(metrics)
+    failed.after_run(failed.get_metrics())
 
     assert metrics == {"terminal-bench-2.0": 0.5}
     successful_publish.assert_called_once_with(metrics)
@@ -725,8 +977,8 @@ def test_partial_runs_archive_failed_results_only_offline(
         [None, None]
         if online
         else [
-            evaluator.artifacts_path / "terminal-bench-2.0_artifacts.tar.zst",
-            evaluator.artifacts_path / "terminal-bench-2.1_artifacts.tar.zst",
+            complete.artifacts_path / "terminal-bench-2.0_artifacts.tar.zst",
+            failed.artifacts_path / "terminal-bench-2.1_artifacts.tar.zst",
         ]
     )
     assert [call.args[0] for call in transfer.call_args_list] == expected_archives
@@ -808,7 +1060,7 @@ def test_benchmark_kwargs_preserve_harness_options(benchmark):
         "forward-reasoning-history": False,
     }
     config = HarborRliEvaluatorConfig.model_validate(
-        {"benchmark": benchmark, "benchmark_kwargs": options}
+        {"benchmark": benchmark, "backend": "rli", "benchmark_kwargs": options}
     )
     assert config.to_dict()["benchmark-kwargs"] == options
 
@@ -836,17 +1088,10 @@ def test_filtered_results_are_available(evaluator_factory, selector):
 def test_run_leaves_archiving_to_after_run(
     evaluator_factory, monkeypatch, tmp_path, multiple, sync_enabled, online
 ):
-    evaluator = evaluator_factory(
-        {
-            "runs": [
-                {"benchmark": "swe-bench-verified"},
-                {"benchmark": "swe-bench-multilingual"},
-            ]
-        }
-        if multiple
-        else {"benchmark": "swe-bench-verified"}
-    )
-    runs = evaluator._runs if multiple else [evaluator]
+    evaluator = evaluator_factory({"benchmark": "swe-bench-verified"})
+    runs = [evaluator]
+    if multiple:
+        runs.append(evaluator_factory({"benchmark": "swe-bench-multilingual"}))
 
     class FakeManager:
         def __init__(self, *args, **kwargs):
@@ -862,12 +1107,7 @@ def test_run_leaves_archiving_to_after_run(
         def log_error(self):
             pass
 
-    class FakePool(FakeManager):
-        def run_all(self):
-            self.start()
-
     monkeypatch.setattr(harbor_module, "SubprocessManager", FakeManager)
-    monkeypatch.setattr(harbor_module, "SubprocessPoolRunner", FakePool)
     monkeypatch.setattr(
         harbor_module.JD, "get_jd_sync_dir", lambda: tmp_path if sync_enabled else None
     )
@@ -878,7 +1118,8 @@ def test_run_leaves_archiving_to_after_run(
     transfer = Mock()
     monkeypatch.setattr(harbor_module.JD, "tar_metrics_dir", archive)
     monkeypatch.setattr(harbor_module.JD, "symlink_metrics_for_transfer", transfer)
-    evaluator.run()
+    for run in runs:
+        run.run()
     archive.assert_not_called()
     transfer.assert_not_called()
     assert evaluator.get_metrics() == {}
@@ -900,3 +1141,298 @@ def test_after_run_publishes_complete_results(evaluator_factory, monkeypatch, st
     evaluator.after_run(evaluator.get_metrics())
     assert publish.call_count == int(state in ("filtered", "complete"))
     assert archive.call_count == transfer.call_count == 1
+
+
+@pytest.mark.parametrize("backend", ["rli", "yt"])
+def test_backend_config_validation(backend, monkeypatch):
+    monkeypatch.setenv("HARBOR_YT_CONFIG", "/profiles/yt.yaml")
+    config = HarborRliEvaluatorConfig(benchmark="swe-bench-verified", backend=backend)
+    assert config.backend == backend
+    with pytest.raises(ValidationError):
+        HarborRliEvaluatorConfig(benchmark="swe-bench-verified", backend="docker")
+
+
+def test_yt_cache_identity_includes_manifest_content(
+    evaluator_factory, tmp_path, monkeypatch
+):
+    manifest = tmp_path / "images.jsonl"
+    manifest.write_text('{"image":"first-digest"}')
+    (tmp_path / "deployment.yaml").write_text("deployment: {alias_prefix: isolated}")
+    profile = tmp_path / "yt.yaml"
+    profile.write_text("deployment_config: deployment.yaml\nmanifest: images.jsonl\n")
+    evaluator = evaluator_factory({"backend": "yt", "yt-config": str(profile)})
+    rli = evaluator_factory()
+    assert evaluator._fingerprint() != rli._fingerprint()
+    first = evaluator._fingerprint()
+    manifest.write_text('{"image":"second-digest"}')
+    assert evaluator._fingerprint() != first
+    monkeypatch.setattr(
+        evaluator,
+        "get_rli_url",
+        Mock(side_effect=AssertionError("YT requested RLI URL")),
+    )
+    evaluator.autometric_runs_config.egress_root_urls = {}
+    evaluator._build_env()
+    payload = json.loads(evaluator._build_cmd()[-1])
+    assert payload["backend"] == "yt"
+    assert payload["yt-config"] == str(profile)
+    assert "env-api-base" not in payload
+
+
+def test_yt_prefers_robot_credential(evaluator_factory, monkeypatch):
+    monkeypatch.setenv("SWE_YT_TOKEN", "launcher-token")
+    monkeypatch.setenv("YT_ROBOT_SWE_TOKEN", "robot-token")
+    evaluator = evaluator_factory({"backend": "yt"})
+
+    assert evaluator._build_env()["SWE_YT_TOKEN"] == "robot-token"
+
+
+@pytest.mark.parametrize("credential", ["private", "missing", "empty", "public"])
+def test_yt_token_file_is_only_passed_to_child_environment(
+    evaluator_factory, tmp_path, monkeypatch, process_calls, credential
+):
+    (tmp_path / "images.jsonl").write_text("{}")
+    (tmp_path / "deployment.yaml").write_text("deployment: {alias_prefix: isolated}")
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("deployment_config: deployment.yaml\nmanifest: images.jsonl\n")
+    token_file = tmp_path / "robot-token"
+    if credential != "missing":
+        token_file.write_text("" if credential == "empty" else "synthetic-yt-secret\n")
+        token_file.chmod(0o644 if credential == "public" else 0o600)
+    monkeypatch.setenv("SWE_YT_TOKEN", "previous-token")
+    monkeypatch.setenv("YT_ROBOT_SWE_TOKEN", "robot-token")
+    evaluator = evaluator_factory(
+        {
+            "backend": "yt",
+            "yt-config": str(profile),
+            "yt-token-file": str(token_file),
+        }
+    )
+    config = evaluator.autometric_runs_config
+    assert "yt-token-file" not in config.cache_config()
+    assert "yt-token-file" not in config.to_shooter_config()
+    evaluator.run()
+    assert harbor_module.os.environ["SWE_YT_TOKEN"] == "previous-token"
+    if credential == "private":
+        assert len(process_calls) == 1
+        command, _, kwargs = process_calls[0]
+        assert kwargs["env"]["SWE_YT_TOKEN"] == "synthetic-yt-secret"
+        assert "synthetic-yt-secret" not in str(command) + str(evaluator._fingerprint())
+        assert token_file.exists()
+    else:
+        assert process_calls == []
+        assert not evaluator.metrics_path.exists()
+
+
+def test_rli_rejects_yt_token_file():
+    with pytest.raises(ValidationError, match="yt-token-file requires backend=yt/auto"):
+        HarborRliEvaluatorConfig(
+            benchmark="swe-bench-verified",
+            backend="rli",
+            yt_token_file="/private/token",
+        )
+
+
+def test_yt_cache_identity_tracks_inherited_deployment_config(
+    evaluator_factory, tmp_path, monkeypatch
+):
+    (tmp_path / "images.jsonl").write_text("{}")
+    (tmp_path / "deployment.yaml").write_text(
+        "extends: base\ndeployment: {alias_prefix: isolated}"
+    )
+    base = tmp_path / "base.yaml"
+    base.write_text("worker: {child_disk_limit_bytes: 1024}")
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("deployment_config: deployment.yaml\nmanifest: images.jsonl\n")
+    evaluator = evaluator_factory()
+    evaluator.autometric_runs_config.backend = "yt"
+    evaluator.autometric_runs_config.yt_config = str(profile)
+    before = evaluator._fingerprint()
+    base.write_text("worker: {child_disk_limit_bytes: 2048}")
+    assert evaluator._fingerprint() != before
+
+
+def test_unsupported_yt_benchmark_fails_in_config():
+    with pytest.raises(ValidationError, match="YT backend is not configured"):
+        HarborRliEvaluatorConfig(benchmark="cowork-bench", backend="yt")
+
+
+@pytest.mark.parametrize("invalid", ["missing", "yaml", "key", "cycle", "empty"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_invalid_yt_identity_prevents_generation(
+    evaluator_factory, tmp_path, monkeypatch, invalid, cached
+):
+    profile = tmp_path / "profile.yaml"
+    (tmp_path / "deployment.yaml").write_text("extends: deployment.yaml\n")
+    (tmp_path / "images.jsonl").write_text("{}")
+    if invalid == "yaml":
+        profile.write_text("manifest: [\n")
+    elif invalid == "key":
+        profile.write_text("manifest: images.jsonl\n")
+    elif invalid in {"cycle", "empty"}:
+        profile.write_text(
+            "deployment_config: deployment.yaml\nmanifest: images.jsonl\n"
+        )
+        if invalid == "empty":
+            (tmp_path / "deployment.yaml").write_text("")
+    evaluator = evaluator_factory({"backend": "yt", "yt-config": str(profile)})
+    if cached:
+        write_metrics(evaluator)
+        evaluator.fingerprint_path.write_text("{}")
+    launch = Mock()
+    monkeypatch.setattr(harbor_module, "SubprocessManager", launch)
+    evaluator.run()
+    launch.assert_not_called()
+    assert evaluator.fingerprint_path.exists() is cached
+    assert evaluator.metrics_path.exists() is cached
+    assert evaluator.get_metrics() == {}
+    publish = Mock()
+    monkeypatch.setattr(evaluator, "_send_metrics_to_jd", publish)
+    monkeypatch.setattr(harbor_module.JD, "tar_metrics_dir", Mock())
+    monkeypatch.setattr(harbor_module.JD, "symlink_metrics_for_transfer", Mock())
+    evaluator.after_run({"stale/reward": 1})
+    publish.assert_not_called()
+
+
+def test_yt_profile_accepts_absolute_paths(evaluator_factory, tmp_path):
+    manifest = tmp_path / "images.jsonl"
+    manifest.write_text("{}")
+    deployment = tmp_path / "deployment.yaml"
+    deployment.write_text("deployment: {alias_prefix: isolated}\n")
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(f"deployment_config: {deployment}\nmanifest: {manifest}\n")
+    explicit = evaluator_factory({"backend": "yt", "yt-config": str(profile)})
+    assert explicit._capture_fingerprint()
+    assert set(explicit._fingerprint()["yt"]) == {
+        "manifest",
+        "deployment_config",
+        "sdk_version",
+    }
+
+
+def test_yt_result_keeps_identity_from_before_generation(
+    evaluator_factory, tmp_path, monkeypatch, process_calls
+):
+    manifest = tmp_path / "images.jsonl"
+    manifest.write_text("{}")
+    (tmp_path / "deployment.yaml").write_text("worker: {child_disk_limit_bytes: 1024}")
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("deployment_config: deployment.yaml\nmanifest: images.jsonl\n")
+    evaluator = evaluator_factory({"backend": "yt", "yt-config": str(profile)})
+    before = evaluator._fingerprint()
+    original = harbor_module.SubprocessManager
+
+    class UpdatingManager(original):
+        def wait_for_completion(self):
+            manifest.write_text('{"changed":true}')
+
+    monkeypatch.setattr(harbor_module, "SubprocessManager", UpdatingManager)
+    evaluator.run()
+    assert json.loads(evaluator.fingerprint_path.read_text()) == before
+    assert evaluator._is_already_calculated() is False
+
+
+def test_yt_jd_cache_uses_recorded_manifest_identity(
+    evaluator_factory, harbor_job, monkeypatch
+):
+    evaluator = evaluator_factory({"backend": "yt", "yt-config": "/profiles/yt.yaml"})
+    path = harbor_job({"a": [1], "b": [0]})
+    evaluator.metrics_path.write_text(
+        json.dumps({"job_result_path": str(path), "total": 2})
+    )
+    publish = Mock()
+    monkeypatch.setattr(harbor_module.JD, "can_send_metrics", lambda **kwargs: True)
+    monkeypatch.setattr(harbor_module.JD, "send_evaluator_metrics_with_scores", publish)
+    ids = []
+    for manifest in ("first", "second"):
+        evaluator.fingerprint_path.write_text(
+            json.dumps({"yt": {"manifest": manifest, "sdk_version": "pinned"}})
+        )
+        evaluator._send_metrics_to_jd({"quality/mean": 0.5})
+        ids.append(
+            [
+                row["uid"]
+                for row in publish.call_args.kwargs["scores"].records["QUALITY_MEAN"]
+            ]
+        )
+    assert ids[0] != ids[1]
+
+
+@pytest.mark.parametrize("limits", [{"rli": 2, "yt": 2}, {"rli": 2, "yt": 1}])
+def test_auto_cache_identity_tracks_limits_and_yt_manifest(
+    evaluator_factory, tmp_path, limits
+):
+    manifest = tmp_path / "images.jsonl"
+    manifest.write_text('{"image":"first"}')
+    (tmp_path / "deployment.yaml").write_text("worker: {}")
+    profile = tmp_path / "yt.yaml"
+    profile.write_text("deployment_config: deployment.yaml\nmanifest: images.jsonl\n")
+    config = {
+        "backend": "auto",
+        "backend-concurrency": {"rli": 1, "yt": 2},
+        "yt-config": str(profile),
+    }
+    evaluator = evaluator_factory(config)
+    before = evaluator._fingerprint()
+    manifest.write_text('{"image":"second"}')
+    assert evaluator._fingerprint() != before
+    manifest.write_text('{"image":"first"}')
+    assert evaluator._capture_fingerprint()
+    write_metrics(evaluator)
+    evaluator._save_fingerprint()
+    assert evaluator_factory(config)._is_already_calculated()
+    other = evaluator_factory({**config, "backend-concurrency": limits})
+    assert other._fingerprint() != before
+    assert not other._is_already_calculated()
+
+
+def test_missing_pre_run_identity_does_not_create_cache(evaluator_factory, monkeypatch):
+    evaluator = evaluator_factory()
+    write_metrics(evaluator)
+    fingerprint = Mock(
+        side_effect=AssertionError("Identity recomputed after generation")
+    )
+    monkeypatch.setattr(evaluator, "_fingerprint", fingerprint)
+
+    evaluator._save_fingerprint()
+
+    fingerprint.assert_not_called()
+    assert not evaluator.fingerprint_path.exists()
+    assert evaluator.get_metrics() == {"terminal-bench-2.0": 0.5}
+
+
+@pytest.mark.parametrize(
+    "benchmark",
+    [
+        "swe-bench-verified",
+        "swe-bench-multilingual",
+        "terminal-bench-2.0",
+        "terminal-bench-2.1",
+        "harness-bench-lite",
+        "harness-bench-medium",
+        "cowork-bench",
+    ],
+)
+@pytest.mark.parametrize("alias", ["max-steps", "max_steps"])
+def test_max_steps_reaches_shooter_config(benchmark, alias):
+    config = HarborRliEvaluatorConfig.model_validate(
+        {"benchmark": benchmark, "backend": "rli", alias: 250}
+    )
+    config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+    payload = config.to_shooter_config()
+    assert payload["max-steps"] == 250
+    assert "max_steps" not in payload
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "invalid"])
+def test_max_steps_rejects_invalid_values(value):
+    with pytest.raises(ValidationError):
+        HarborRliEvaluatorConfig.model_validate(
+            {"benchmark": "terminal-bench-2.1", "max-steps": value}
+        )
+
+
+def test_omitted_max_steps_preserves_agent_default():
+    config = HarborRliEvaluatorConfig(benchmark="terminal-bench-2.1")
+    config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+    assert "max-steps" not in config.to_shooter_config()

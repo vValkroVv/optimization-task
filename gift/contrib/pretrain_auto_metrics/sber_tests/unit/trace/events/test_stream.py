@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -7,6 +8,46 @@ from node_runner.src.trace.events.stream import EventsStream
 from node_runner.src.trace.events.writer import EventWriter
 
 pytestmark = pytest.mark.unit
+
+
+def _config_manager(tmp_path: Path, trace_args: dict[str, str]) -> SimpleNamespace:
+    return SimpleNamespace(
+        artifacts_path=tmp_path,
+        job_id="job-a",
+        node_name="mpimaster-0",
+        is_master=True,
+        config=SimpleNamespace(
+            run_name="sft-7b",
+            autometrics=SimpleNamespace(
+                model_info=SimpleNamespace(model_class="sft", size="7b", username="u"),
+                inference=SimpleNamespace(trace_args=lambda: trace_args),
+            ),
+        ),
+        checkpoint_path=tmp_path / "ckpt",
+        global_nnodes=2,
+    )
+
+
+class TestJobEventCarriesTheEngineSetup:
+    @pytest.fixture(autouse=True)
+    def _reset(self):
+        yield
+        EventsStream._writer = None
+
+    def test_job_start_carries_the_engine_args(self, tmp_path: Path):
+        args = {"engine": "sglang", "tp-size": "8"}
+
+        EventsStream.setup(_config_manager(tmp_path, args))
+        EventsStream.close()
+
+        rows = [
+            json.loads(line)
+            for line in (tmp_path / "traces" / "mpimaster-0" / "events-job-a.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+
+        assert rows[0]["inference_args"] == args
 
 
 class TestEventsStreamEmit:

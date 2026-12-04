@@ -85,6 +85,9 @@ class MTPConfig(ModuleConfig):
     layers: list[LayerGroupConfig | MTPBlockConfig]
     """MTP heads in order: named decoder ``blocks`` or explicit heads."""
 
+    draft_input_postnorm: bool = False
+    """Feed the main final-norm output to the first prediction head."""
+
     def placed_layers(self) -> tuple[MTPBlockConfig, ...]:
         return placed_configs(self.layers, MTPBlockConfig, path="mtp.layers")
 

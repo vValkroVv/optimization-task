@@ -8,12 +8,13 @@ pytestmark = pytest.mark.unit
 
 
 class _FakeSM:
-    def __init__(self, cmd, log, cwd, run_name, env=None):
+    def __init__(self, cmd, log, cwd, run_name, env=None, timeout=None):
         self.cmd = cmd
         self.log = log
         self.cwd = cwd
         self.run_name = run_name
         self.env = env
+        self.timeout = timeout
         self.started = False
         self.logged = False
         self.waited = False
@@ -48,8 +49,8 @@ class TestSubprocessPoolQueueLifecycle:
     ):
         created = []
 
-        def _factory(cmd, log, cwd, run_name, env=None):
-            sm = _FakeSM(cmd, log, cwd, run_name, env=env)
+        def _factory(cmd, log, cwd, run_name, env=None, timeout=None):
+            sm = _FakeSM(cmd, log, cwd, run_name, env=env, timeout=timeout)
             created.append(sm)
             return sm
 
@@ -129,14 +130,35 @@ class TestSubprocessPoolQueueLifecycle:
 
 
 class TestSubprocessPoolEnv:
+    @pytest.mark.parametrize(
+        ("timeout_kwargs", "expected"),
+        [({}, None), ({"timeout": None}, None), ({"timeout": 86400}, 86400)],
+    )
+    def test_timeout_is_forwarded_to_each_process(
+        self, timeout_kwargs, expected, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_pool_runner.SubprocessManager", _FakeSM
+        )
+        runner = SubprocessPoolRunner(
+            {"a": ["cmd1"], "b": ["cmd2"]},
+            max_parallel=2,
+            autometrics_log_file=tmp_path / "log.txt",
+            **timeout_kwargs,
+        )
+
+        runner._start_next_if_possible()
+
+        assert [sm.timeout for sm in runner._active.values()] == [expected, expected]
+
     def test_env_is_passed_to_subprocess_manager(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path
     ):
         created = []
         custom_env = {"PYTHONPATH": "/a:/b", "MY_VAR": "val"}
 
-        def _factory(cmd, log, cwd, run_name, env=None):
-            sm = _FakeSM(cmd, log, cwd, run_name, env=env)
+        def _factory(cmd, log, cwd, run_name, env=None, timeout=None):
+            sm = _FakeSM(cmd, log, cwd, run_name, env=env, timeout=timeout)
             created.append(sm)
             return sm
 
@@ -165,8 +187,8 @@ class TestSubprocessPoolEnv:
     ):
         created = []
 
-        def _factory(cmd, log, cwd, run_name, env=None):
-            sm = _FakeSM(cmd, log, cwd, run_name, env=env)
+        def _factory(cmd, log, cwd, run_name, env=None, timeout=None):
+            sm = _FakeSM(cmd, log, cwd, run_name, env=env, timeout=timeout)
             created.append(sm)
             return sm
 
@@ -207,8 +229,8 @@ class TestSubprocessPoolRunAll:
         )
         monkeypatch.setattr(
             "node_runner.src.subprocess_pool_runner.SubprocessManager",
-            lambda cmd, log, cwd, run_name, env=None: _FakeSM(
-                cmd, log, cwd, run_name, env=env
+            lambda cmd, log, cwd, run_name, env=None, timeout=None: _FakeSM(
+                cmd, log, cwd, run_name, env=env, timeout=timeout
             ),
         )
 

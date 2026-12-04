@@ -3,7 +3,8 @@
 #SBATCH --nodes={{ n_workers }}
 #SBATCH --ntasks-per-node={{ processes_per_worker }}
 #SBATCH --partition={{ partition }}
-#SBATCH --output={{ slurm_logdir }}/slurm-%j.out
+{% if qos %}#SBATCH --qos={{ qos }}
+{% endif %}#SBATCH --output={{ slurm_logdir }}/slurm-%j.out
 #SBATCH --error={{ slurm_logdir }}/slurm-%j.err
 {% if cpus_per_task %}
 #SBATCH --cpus-per-task={{ cpus_per_task }}

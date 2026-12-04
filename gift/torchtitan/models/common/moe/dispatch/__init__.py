@@ -55,7 +55,8 @@ def dispatcher_for(
         config = AllToAllTokenDispatcher.Config(token_drop=dispatcher.token_drop)
     if config is not None:
         config._capacity_num_tokens = dispatcher._capacity_num_tokens
-        dispatcher = config.build()
+        replacement = config.build()
+        dispatcher = replacement
     dispatcher.wire_meshes(ep_mesh=ep_mesh)
     return dispatcher
 

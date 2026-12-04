@@ -33,10 +33,6 @@ pytest.importorskip("torch")
 import torch  # noqa: E402
 
 from torchtitan.distributed.gfsdp._param_group import GFSDPParamGroup  # noqa: E402
-from torchtitan.distributed.gfsdp._common import (  # noqa: E402
-    DataParallelMeshInfo,
-    TrainingState,
-)
 from torchtitan.distributed.gfsdp._state import (  # noqa: E402
     _forward_ordered_states,
     _grad_buffer_ctx_idx_map,
@@ -281,171 +277,9 @@ def test_a_buffer_the_target_already_owns_is_not_an_obstacle():
     target.data_buffer_ctx.owner = target
 
     GFSDPParamGroup._prefetch_unshard(target, "forward")
+
     assert target.unsharded
 
-
-class _FakeStream:
-    def __init__(self):
-        self.events = []
-
-    def record_event(self):
-        event = object()
-        self.events.append(event)
-        return event
-
-
-class _FakeBufferContext:
-    def __init__(self):
-        self.owner = None
-        self.release_event = None
-        self.yccl_handles = {torch.float32: None}
-
-    def conflicting_owner(self, owner):
-        return self.owner if self.owner is not None and self.owner is not owner else None
-
-    def wait_for_release(self, _stream):
-        return None
-
-
-def _post_backward_group(*, training_state, has_grad, reduce_grads, reshard_after_backward):
-    group = object.__new__(GFSDPParamGroup)
-    stream = _FakeStream()
-    param = torch.nn.Parameter(torch.ones(2))
-    param.grad = torch.ones_like(param) if has_grad else None
-    fsdp_param = SimpleNamespace(
-        unsharded_param=param,
-        unsharded_accumulated_grad=None,
-        _unsharded_accumulated_grad=torch.zeros_like(param),
-        unsharded_grad_data=param.grad,
-        sharded_param=SimpleNamespace(grad=None, requires_grad=True),
-    )
-    group._training_state = training_state
-    group._module_fqn = "test.group"
-    group._with_fqn = lambda name: name
-    group.fsdp_params = [fsdp_param]
-    group._all_gather_dtype_to_fsdp_params = {torch.float32: [fsdp_param]}
-    group.grad_buffer_ctx = _FakeBufferContext()
-    group.data_buffer_ctx = _FakeBufferContext()
-    group._direct_expert_dw_lease = None
-    group.device_handle = SimpleNamespace(current_stream=lambda: stream)
-    group.device = torch.device("cpu")
-    group.orig_dtype = torch.float32
-    group.param_dtype = torch.float32
-    group.reduce_dtype = torch.float32
-    group.gradient_divide_factor = None
-    group.force_sum_reduction_for_comms = False
-    group.mp_policy = SimpleNamespace(bit32_acc_for_bit16_reduce_scatter=False)
-    group._reduce_scatter_input = {torch.float32: torch.zeros(4)}
-    group._padded_sharded_param_grad = {torch.float32: torch.zeros(2)}
-    group.mesh_info = object.__new__(DataParallelMeshInfo)
-    group.mesh_info.shard_process_group = object()
-    group.comm_ctx = SimpleNamespace(reduce_scatter_stream=stream)
-    group.reduce_grads = reduce_grads
-    group.reshard_after_backward = reshard_after_backward
-    group._post_reduce_event = object()  # Must not count as a new reduction.
-    group._post_backward_prefetch_target = object()
-    group.data_buffer_ctx.owner = group
-    return group, stream
-
-
-def test_direct_expert_write_flows_into_existing_reduce_scatter(monkeypatch):
-    import torchtitan.distributed.gfsdp._param_group as param_group_module
-
-    group, _ = _post_backward_group(
-        training_state=TrainingState.PRE_BACKWARD,
-        has_grad=False,
-        reduce_grads=True,
-        reshard_after_backward=False,
-    )
-    expert = group.fsdp_params[0]
-    slot = group._reduce_scatter_input[torch.float32]
-    expert._unsharded_accumulated_grad = slot[:2]
-    slot[:2].fill_(7)
-    finished = []
-    group._direct_expert_dw_lease = SimpleNamespace(finish=lambda: finished.append(True))
-    group.grad_buffer_ctx.owner = group
-    reduce_event = object()
-
-    def reduce_scatter(params, params_with_grad, persistent_grad, original_slot, *_args):
-        assert finished == [True]
-        assert params == params_with_grad == [expert]
-        assert persistent_grad is group._padded_sharded_param_grad[torch.float32]
-        assert original_slot is slot
-        assert torch.equal(original_slot, torch.tensor([7.0, 7.0, 0.0, 0.0]))
-        return reduce_event
-
-    monkeypatch.setattr(param_group_module, "reduce_scatter", reduce_scatter)
-    group.post_backward()
-    assert group._direct_expert_dw_lease is None
-    assert expert.unsharded_accumulated_grad is None
-    assert group.grad_buffer_ctx.owner is None
-    assert group.grad_buffer_ctx.release_event is reduce_event
-
-
-@pytest.mark.parametrize(
-    (
-        "training_state",
-        "has_grad",
-        "reduce_grads",
-        "reshard_after_backward",
-        "expected_reductions",
-        "expected_prefetches",
-    ),
-    [
-        (TrainingState.PRE_BACKWARD, True, True, True, 1, 1),
-        (TrainingState.IDLE, False, True, True, 0, 0),
-        # A callback with stale group state and a nonempty grad still is not an
-        # actual PRE_BACKWARD completion for this call.
-        (TrainingState.IDLE, True, True, True, 1, 0),
-        (TrainingState.PRE_BACKWARD, True, False, True, 0, 0),
-        (TrainingState.PRE_BACKWARD, True, True, False, 1, 0),
-    ],
-)
-def test_post_backward_transition_requires_real_reduced_resharded_backward(
-    monkeypatch,
-    training_state,
-    has_grad,
-    reduce_grads,
-    reshard_after_backward,
-    expected_reductions,
-    expected_prefetches,
-):
-    import torchtitan.distributed.gfsdp._param_group as param_group_module
-
-    group, _stream = _post_backward_group(
-        training_state=training_state,
-        has_grad=has_grad,
-        reduce_grads=reduce_grads,
-        reshard_after_backward=reshard_after_backward,
-    )
-    reductions = []
-    prefetches = []
-    reduce_event = object()
-
-    def fake_reduce_scatter(*_args, **_kwargs):
-        reductions.append(True)
-        return reduce_event
-
-    def fake_reshard(self):
-        self.data_buffer_ctx.release_event = _stream.record_event()
-        self.data_buffer_ctx.owner = None
-
-    monkeypatch.setattr(param_group_module, "reduce_scatter", fake_reduce_scatter)
-    monkeypatch.setattr(GFSDPParamGroup, "reshard", fake_reshard)
-    monkeypatch.setattr(
-        GFSDPParamGroup,
-        "_prefetch_unshard",
-        staticmethod(lambda target, pass_type: prefetches.append((target, pass_type))),
-    )
-
-    group.post_backward()
-
-    assert len(reductions) == expected_reductions
-    assert len(prefetches) == expected_prefetches
-    if expected_prefetches:
-        assert prefetches == [(group._post_backward_prefetch_target, "backward")]
-    if not reduce_grads and has_grad:
-        assert group.grad_buffer_ctx.owner is group
 
 def test_a_buffer_someone_else_holds_skips_the_prefetch():
     """Taken from gigafsdp: a prefetch is an optimization, not an obligation.
@@ -535,3 +369,179 @@ def test_torch_still_keeps_the_flags_the_chunked_loss_borrows():
     assert "is_last_backward" in inspect.getsource(_fsdp_state.FSDPStateContext)
     assert "self._fsdp_param_group" in inspect.getsource(_fsdp_state.FSDPState)
     assert "reduce_grads" in inspect.getsource(_fsdp_param_group.FSDPParamGroup)
+
+
+class _ToyGfsdpUnit(torch.nn.Module):
+    moe_enabled = False
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.proj = torch.nn.Linear(width, width, bias=False)
+        self.forward_calls = 0
+
+    def forward(self, hidden: torch.Tensor, *_args) -> torch.Tensor:
+        self.forward_calls += 1
+        return self.proj(hidden)
+
+
+class _ToyMTP(torch.nn.Module):
+    def __init__(self, width: int, num_heads: int) -> None:
+        super().__init__()
+        self.layers = torch.nn.ModuleDict(
+            {str(index): _ToyGfsdpUnit(width) for index in range(num_heads)}
+        )
+        for layer in self.layers.values():
+            layer.block = SimpleNamespace(moe_enabled=False)
+
+
+class _ToyGfsdpModel(torch.nn.Module):
+    def __init__(
+        self,
+        num_mtp_heads: int,
+        *,
+        include_pre_mtp_source: bool = True,
+        include_norm: bool = True,
+        include_lm_head: bool = True,
+    ) -> None:
+        super().__init__()
+        width = 8
+        self.tok_embeddings = (
+            torch.nn.Embedding(16, width) if include_pre_mtp_source else None
+        )
+        self.layers = torch.nn.ModuleDict(
+            {"0": _ToyGfsdpUnit(width)} if include_pre_mtp_source else {}
+        )
+        self.norm = (
+            torch.nn.LayerNorm(width)
+            if include_pre_mtp_source and include_norm
+            else None
+        )
+        self.lm_head = (
+            torch.nn.Linear(width, 16, bias=False) if include_lm_head else None
+        )
+        self.mtp = _ToyMTP(width, num_mtp_heads)
+        self._skip_lm_head = False
+        self.execute_children = True
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        if not self.execute_children:
+            return tokens
+
+        hidden = (
+            self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
+        )
+        for layer in self.layers.values():
+            hidden = layer(hidden)
+
+        if self.training:
+            main = self.norm(hidden) if self.norm is not None else hidden
+            outputs = [main]
+            for layer in self.mtp.layers.values():
+                hidden = layer(hidden)
+                outputs.append(hidden)
+            return torch.stack(outputs)
+
+        hidden = self.norm(hidden) if self.norm is not None else hidden
+        return self.lm_head(hidden) if self.lm_head is not None else hidden
+
+
+@contextmanager
+def _one_rank_cpu_mesh():
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+
+    owns_process_group = not dist.is_initialized()
+    if owns_process_group:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    elif dist.get_world_size() != 1:
+        pytest.skip("the CPU hook test requires a one-rank process group")
+
+    try:
+        yield DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("fsdp",))
+    finally:
+        if owns_process_group:
+            dist.destroy_process_group()
+
+
+def _apply_cpu_gfsdp(model: torch.nn.Module, mesh, *, pp_enabled: bool = False) -> None:
+    from torchtitan.models.gift_moe._base.parallelize import apply_gfsdp
+
+    apply_gfsdp(
+        model,
+        mesh,
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        pp_enabled=pp_enabled,
+        ep_degree=2,
+        edp_mesh=mesh,
+    )
+
+
+@pytest.mark.parametrize("num_mtp_heads", [1, 2])
+def test_eval_prefetch_targets_the_shared_head(num_mtp_heads: int) -> None:
+    with _one_rank_cpu_mesh() as mesh:
+        model = _ToyGfsdpModel(num_mtp_heads)
+        _apply_cpu_gfsdp(model, mesh)
+        model.eval()
+
+        norm_state = model.norm._get_fsdp_state()
+        head_state = model.lm_head._get_fsdp_state()
+        model(torch.tensor([[1, 2]]))
+
+        assert norm_state._states_to_forward_prefetch == [head_state]
+
+
+def test_root_prefetch_tracks_train_eval_train_even_without_grad() -> None:
+    with _one_rank_cpu_mesh() as mesh:
+        model = _ToyGfsdpModel(num_mtp_heads=2)
+        _apply_cpu_gfsdp(model, mesh)
+        tokens = torch.tensor([[1, 2]])
+
+        norm_state = model.norm._get_fsdp_state()
+        mtp_state = model.mtp.layers["0"]._get_fsdp_state()
+        head_state = model.lm_head._get_fsdp_state()
+
+        model.train()
+        with torch.no_grad():
+            model(tokens)
+        assert norm_state._states_to_forward_prefetch == [mtp_state]
+
+        model.execute_children = False
+        model.eval()
+        with torch.no_grad():
+            model(tokens)
+        assert norm_state._states_to_forward_prefetch == [head_state]
+
+        model.train()
+        with torch.no_grad():
+            model(tokens)
+        assert norm_state._states_to_forward_prefetch == [mtp_state]
+
+
+def test_pruned_model_without_prefetch_source_registers_no_mtp_hook() -> None:
+    with _one_rank_cpu_mesh() as mesh:
+        model = _ToyGfsdpModel(
+            num_mtp_heads=1,
+            include_pre_mtp_source=False,
+            include_lm_head=False,
+        )
+        _apply_cpu_gfsdp(model, mesh, pp_enabled=True)
+        model.execute_children = False
+        model.eval()
+        model(torch.tensor([[1, 2]]))
+
+        assert len(model._forward_pre_hooks) == 1
+
+
+def test_pruned_model_without_post_mtp_successor_clears_eval_prefetch() -> None:
+    with _one_rank_cpu_mesh() as mesh:
+        model = _ToyGfsdpModel(
+            num_mtp_heads=1, include_norm=False, include_lm_head=False
+        )
+        _apply_cpu_gfsdp(model, mesh)
+        model.execute_children = False
+        model.eval()
+        model(torch.tensor([[1, 2]]))
+
+        source_state = model.layers["0"]._get_fsdp_state()
+        assert source_state._states_to_forward_prefetch == []

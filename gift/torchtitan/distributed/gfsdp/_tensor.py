@@ -63,6 +63,67 @@ def get_ragged_shard_placement(spec: DTensorSpec) -> RaggedShard:
     return cast("RaggedShard", spec.placements[get_ragged_shard_axis(spec)])
 
 
+def validate_ragged_spec(
+    spec: DTensorSpec, *, local_numel: int
+) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    """Validate flat ownership and return its fixed TP/EP partition geometry.
+
+    The ragged offset belongs to the local fixed partition, not global row-major
+    storage. Invalid user layouts raise ValueError before geometry collectives.
+    GFSDP may place empty shards at the partition end instead of their prefix offset.
+    """
+    if len(spec.placements) != spec.mesh.ndim or spec.tensor_meta is None:
+        raise ValueError("Invalid ragged placements or missing logical tensor metadata")
+    try:
+        axis = get_ragged_shard_axis(spec)
+    except AssertionError as exc:
+        raise ValueError(
+            "Invalid ragged placements: require exactly one RaggedShard"
+        ) from exc
+    placement = get_ragged_shard_placement(spec)
+    shape = spec.tensor_meta.shape
+    if any(
+        isinstance(p, Shard)
+        and (type(p.dim) is not int or not -len(shape) <= p.dim < len(shape))
+        for p in spec.placements
+    ):
+        raise ValueError("Invalid ragged TP/EP shard dimension")
+    coordinate = spec.mesh.get_coordinate()
+    if coordinate is None:
+        raise ValueError("Ragged parameter rank is outside its mesh")
+    if len(coordinate) != spec.mesh.ndim or any(
+        type(c) is not int or not 0 <= c < spec.mesh.size(index)
+        for index, c in enumerate(coordinate)
+    ):
+        raise ValueError("Invalid ragged mesh coordinate")
+    if (
+        not isinstance(placement.shard_numels, tuple)
+        or len(placement.shard_numels) != spec.mesh.size(axis)
+        or any(type(n) is not int or n < 0 for n in placement.shard_numels)
+        or type(placement.local_numel) is not int
+        or type(placement.global_offset) is not int
+        or type(local_numel) is not int
+        or placement.local_numel < 0
+        or placement.global_offset < 0
+        or placement.local_numel != placement.shard_numels[coordinate[axis]]
+        or (
+            placement.global_offset != sum(placement.shard_numels[: coordinate[axis]])
+            and not (
+                placement.local_numel == 0
+                and placement.global_offset == sum(placement.shard_numels)
+            )
+        )
+        or local_numel != placement.local_numel
+    ):
+        raise ValueError("Invalid ragged parameter storage or partition interval")
+    partition_shape, offsets = compute_local_shape_and_global_offset(
+        shape, spec.mesh, replace_ragged_shard(spec, Replicate())
+    )
+    if sum(placement.shard_numels) != math.prod(partition_shape):
+        raise ValueError("Invalid ragged parameter storage or partition interval")
+    return axis, tuple(partition_shape), tuple(offsets)
+
+
 def replace_ragged_shard(
     spec: DTensorSpec, new_placement: Placement
 ) -> tuple[Placement, ...]:

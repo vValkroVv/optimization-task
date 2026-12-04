@@ -139,45 +139,6 @@ class ParallelismConfig:
     single gradient buffer.
     """
 
-    gfsdp_reuse_bf16_expert_weights: bool = False
-    """
-    Opt in to reusing the existing BF16 all-gather input as GIFT MoE expert
-    compute storage. This applies only to PP1/EP>1 GFSDP expert groups with
-    FP32 masters, BF16 parameters, a size-one shard, equal local layouts, the
-    ordinary all-gather bucket, and no all-gather extension or YCCL handle.
-    Other groups and backends retain the ordinary path. The BF16 values are
-    derived runtime state and are not checkpointed. External master-weight
-    writers must notify GFSDP through `invalidate_bf16_weight_cache()` before
-    writing and `record_bf16_weight_write()` after the write completes.
-    """
-
-    gfsdp_fp8_expert_weights: bool = False
-    """Cache GFSDP routed-expert weight shards as E4M3 with FP32 block scales."""
-
-    gfsdp_direct_expert_dw: bool = False
-    """Write Hopper EP8 expert gradients directly into the FP32 reduce-scatter slot."""
-
-    gfsdp_split_layer0_ffn: bool = False
-    """Give layers.0's dense w1/w2/w3 FFN its own compiled GFSDP boundary."""
-
-    gfsdp_split_mtp_ffn: bool = False
-    """Give MTP layer 0's dense w1/w2/w3 FFN its own compiled GFSDP boundary."""
-
-    gfsdp_row_owner_embeddings: bool = False
-    """Route input embedding rows to dense GFSDP owners instead of sharding the full table."""
-
-    gfsdp_row_owner_embedding_optimizations: bool = False
-    """Opt in to precision-preserving row-owner embedding kernel optimizations."""
-
-    gfsdp_row_owner_embedding_optimization_stages: tuple[str, ...] | None = None
-    """Select row-owner embedding optimization stages; cannot be combined with the aggregate opt-in."""
-
-    gfsdp_mtp_transition_prefetch: bool = False
-    """Prefetch the last trunk layer after split MTP FFN backward using its released buffer region."""
-
-    gfsdp_retain_tail_weights: bool = False
-    """Retain unused GFSDP weight prefetches between nonfinal head backward callbacks."""
-
     fsdp_reshard_after_forward: Literal["default", "always", "never"] = "default"
     """
     `reshard_after_forward` specifies the policy for applying `reshard_after_forward`
@@ -222,7 +183,7 @@ class ParallelismConfig:
     """Whether to use SequenceParallel as part of tensor parallelism. Enabled by default."""
 
     full_dtensor: bool = False
-    """Whether to use full DTensor mode."""
+    """Full-DTensor training mode; ``True`` is unsupported for training."""
 
     pipeline_parallel_degree: int = 1
     """
@@ -445,46 +406,10 @@ class ParallelismConfig:
                 )
 
 
-SAC_CATEGORIES = ("mm", "mm_half", "attn", "comm", "experts", "experts_up", "other")
-
-
-def parse_sac_save_spec(spec: str | list[str]) -> frozenset[str]:
-    """Validate a SAC category list or a '+'-separated per-block save set."""
-    cats = spec.split("+") if isinstance(spec, str) else list(spec)
-    cats = [category for category in cats if category]
-    bad = sorted(set(cats) - set(SAC_CATEGORIES))
-    if bad:
-        raise ValueError(f"unknown SAC save categories {bad}; valid: {SAC_CATEGORIES}")
-    for pair in (("mm", "mm_half"), ("experts", "experts_up")):
-        if set(pair).issubset(cats):
-            raise ValueError(
-                f"SAC save categories {pair[0]} and {pair[1]} are mutually exclusive"
-            )
-    return frozenset(cats)
-
-
 @dataclass(kw_only=True, slots=True)
 class ActivationCheckpointConfig:
     mode: Literal["selective", "full", "memory_budget", "none"] = "selective"
     """Type of activation checkpointing to use"""
-
-    selective_save: list[str] = field(
-        default_factory=lambda: ["mm_half", "attn", "comm", "other"]
-    )
-    """Selective AC categories to save; an empty list recomputes all safe ops.
-
-    Categories: mm, mm_half (alternating mm/linear), attn, comm, experts,
-    experts_up (narrower up/gate grouped projections), other. mm/mm_half and
-    experts/experts_up are mutually exclusive. Router choices, FP8 amax,
-    CUDA-to-CPU copies and compiled regions always stay saved.
-    """
-
-    module_modes: list[str] = field(default_factory=list)
-    """Block overrides as '<fnmatch glob>=<mode>'; first matching rule wins.
-
-    Unmatched blocks use mode. Overrides accept full, selective, none, and
-    save:<category>+<category>; e.g. 'layers.5=save:experts_up+comm'.
-    """
 
     per_op_sac_force_recompute_mm_shapes_by_fqns: list[str] = field(
         default_factory=lambda: ["moe.router.gate"]
@@ -544,25 +469,6 @@ class ActivationCheckpointConfig:
     https://docs.pytorch.org/docs/stable/checkpoint.html for details.
     """
 
-    def __post_init__(self) -> None:
-        parse_sac_save_spec(self.selective_save)
-        if self.module_modes and self.mode in ("none", "memory_budget"):
-            raise ValueError(
-                "activation_checkpoint.module_modes requires mode='selective' or 'full'"
-            )
-        for rule in self.module_modes:
-            pattern, sep, mode = rule.partition("=")
-            if not sep or not pattern:
-                raise ValueError(
-                    f"activation_checkpoint.module_modes entry {rule!r} must be '<glob>=<mode>'"
-                )
-            if mode.startswith("save:"):
-                parse_sac_save_spec(mode[len("save:") :])
-            elif mode not in ("full", "selective", "none"):
-                raise ValueError(
-                    f"activation_checkpoint.module_modes has invalid mode {mode!r}"
-                )
-
 
 @dataclass(kw_only=True, slots=True)
 class CompileConfig:
@@ -573,45 +479,8 @@ class CompileConfig:
     """Which components to compile"""
 
     backend: str = "inductor"
-
-    cudagraph_exclude_blocks: list[str] = field(default_factory=list)
-    """Exact model block FQNs compiled without Inductor CUDA Graphs.
-
-    An empty list preserves the default compile call. A nonempty list requires
-    model compilation with the Inductor backend.
-    """
-
-    def __post_init__(self) -> None:
-        if type(self.cudagraph_exclude_blocks) is not list:
-            raise ValueError(
-                "compile.cudagraph_exclude_blocks must be a list of block FQNs"
-            )
-        if not self.cudagraph_exclude_blocks:
-            return
-        if any(
-            type(name) is not str or not name for name in self.cudagraph_exclude_blocks
-        ):
-            raise ValueError(
-                "compile.cudagraph_exclude_blocks must contain nonempty block FQNs"
-            )
-        if len(set(self.cudagraph_exclude_blocks)) != len(
-            self.cudagraph_exclude_blocks
-        ):
-            raise ValueError(
-                "compile.cudagraph_exclude_blocks contains duplicate block FQNs"
-            )
-        if not self.enable:
-            raise ValueError(
-                "compile.cudagraph_exclude_blocks requires compile.enable=true"
-            )
-        if "model" not in self.components:
-            raise ValueError(
-                "compile.cudagraph_exclude_blocks requires 'model' in compile.components"
-            )
-        if self.backend != "inductor":
-            raise ValueError(
-                "compile.cudagraph_exclude_blocks requires compile.backend='inductor'"
-            )
+    recompile_limit: int | None = None
+    """Override Dynamo's per-code-object limit for heterogeneous wrapped blocks."""
 
 
 @dataclass(kw_only=True, slots=True)

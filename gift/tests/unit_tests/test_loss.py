@@ -1,3 +1,4 @@
+from typing import Any
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
@@ -6,164 +7,120 @@
 
 import unittest
 
+
 import torch
-import torch.distributed as dist
+
+
 import torch.nn as nn
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Partial, Replicate
 from torchtitan.components.loss import (
     ChunkedCELoss,
     cross_entropy_loss,
     GradAccumulator,
     IGNORE_INDEX,
+    MSELoss,
+    _ce_gradient_scales,
+    _head_exposes_logits,
+    unpack_language_targets,
 )
 from torchtitan.models.common import Linear, Unembedding
 
 
 class TestLoss(unittest.TestCase):
-    def test_ignore_index_equal_per_token_contribution(self):
-        """Test that each valid token contributes equally to the loss.
+    def test_mse_is_sum_and_callers_apply_element_normalization(self) -> None:
+        predictions = torch.tensor(
+            [[0.5, -1.0], [2.0, 0.25]], dtype=torch.float32, requires_grad=True
+        )
+        targets = torch.tensor([[1.0, 1.0], [1.5, -0.25]], dtype=torch.float32)
+        loss_fn = MSELoss.Config().build()
 
-        This test verifies that:
-        1. Tokens marked with IGNORE_INDEX don't contribute to the loss
-        2. Each valid token contributes the same amount to the total loss
-        3. The sum-based loss calculation is correct for token normalization
-        """
+        loss = loss_fn(predictions, targets)
+        expected_sum = (predictions - targets).square().sum()
+        torch.testing.assert_close(loss, expected_sum)
+        (actual_grad,) = torch.autograd.grad(loss, predictions)
+        expected_grad = 2 * (predictions.detach() - targets)
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+        denominator = targets.numel()
+        external_mean = loss_fn(predictions, targets) / denominator
+        expected_mean = (predictions - targets).square().mean()
+        torch.testing.assert_close(external_mean, expected_mean)
+        (external_grad,) = torch.autograd.grad(external_mean, predictions)
+        torch.testing.assert_close(external_grad, expected_grad / denominator)
+
+        with self.assertRaises(TypeError):
+            loss_fn(predictions, targets, global_valid_tokens=torch.tensor(denominator))
+
+    def test_unpack_language_targets(self) -> None:
+        labels = torch.arange(6).reshape(2, 3)
+        aligned, positions, counts = unpack_language_targets(labels)
+        self.assertIs(aligned, labels)
+        self.assertIsNone(positions)
+        self.assertIsNone(counts)
+
+        count_plane = torch.tensor([2, 1]).view(2, 1).expand_as(labels)
+        packed_two = torch.stack((labels, count_plane), dim=1)
+        aligned, positions, counts = unpack_language_targets(packed_two)
+        torch.testing.assert_close(aligned, labels)
+        self.assertIsNone(positions)
+        torch.testing.assert_close(counts, count_plane[:, 0])
+
+        position_plane = torch.arange(6, 12).reshape_as(labels)
+        packed_three = torch.stack((labels, count_plane, position_plane), dim=1)
+        aligned, positions, counts = unpack_language_targets(packed_three)
+        torch.testing.assert_close(aligned, labels)
+        torch.testing.assert_close(positions, position_plane)
+        torch.testing.assert_close(counts, count_plane[:, 0])
+
+        for num_planes in (1, 4):
+            with self.subTest(num_planes=num_planes):
+                malformed = torch.zeros(2, num_planes, 3, dtype=torch.int64)
+                with self.assertRaisesRegex(ValueError, "two or three dense planes"):
+                    unpack_language_targets(malformed)
+
+    def test_row_loss_ignores_masked_positions_and_scales_with_rows(self) -> None:
         torch.manual_seed(42)
-        batch_size = 4
-        seq_len = 8
-        vocab_size = 100
-
-        # Create predictions (logits) - same for all test cases
-        predictions = torch.randn(batch_size, seq_len, vocab_size)
-
-        # Create base labels with some tokens as IGNORE_INDEX, others valid
-        # This ensures we test on the same subset of valid tokens
-        labels = torch.randint(0, vocab_size, (batch_size, seq_len))
-        # Mark specific positions as IGNORE_INDEX
-        labels[0, 1] = IGNORE_INDEX
-        labels[1, 3] = IGNORE_INDEX
-        labels[2, 5] = IGNORE_INDEX
-        labels[3, 7] = IGNORE_INDEX
-
-        # Test case 1: Compute loss on this label set
-        loss1 = cross_entropy_loss(predictions, labels)
-        num_valid_tokens1 = (labels != IGNORE_INDEX).sum().item()
-
-        # Test case 2: Use the exact same predictions and labels in multiple microbatches
-        # Simulating gradient accumulation with identical data
-        loss2 = cross_entropy_loss(predictions, labels) + cross_entropy_loss(
-            predictions, labels
+        predictions = torch.randn(4, 8, 100, requires_grad=True)
+        labels = torch.randint(0, 100, (4, 8))
+        labels[0, 1:] = IGNORE_INDEX
+        labels[1, 3:] = IGNORE_INDEX
+        counts = (labels != IGNORE_INDEX).sum(-1)
+        actual = cross_entropy_loss(predictions, labels, counts)
+        expected = sum(
+            torch.nn.functional.cross_entropy(
+                predictions[row].float(),
+                labels[row],
+                reduction="sum",
+                ignore_index=IGNORE_INDEX,
+            )
+            / counts[row]
+            for row in range(4)
         )
-        num_valid_tokens2 = num_valid_tokens1 * 2
-
-        # Per-token loss should be identical
-        per_token_loss1 = loss1 / num_valid_tokens1
-        per_token_loss2 = loss2 / num_valid_tokens2
-
-        self.assertAlmostEqual(
-            per_token_loss1.item(),
-            per_token_loss2.item(),
-            places=6,
-            msg="Per-token loss should be the same across gradient accumulation steps",
+        torch.testing.assert_close(actual, expected)
+        actual.backward()
+        assert predictions.grad is not None
+        assert predictions.grad[0, 1:].count_nonzero() == 0
+        doubled = cross_entropy_loss(
+            predictions.detach().repeat(2, 1, 1), labels.repeat(2, 1), counts.repeat(2)
         )
+        torch.testing.assert_close(doubled, actual * 2)
 
-        # Test case 3: Verify loss scaling with batch replication
-        # Stack the batch to create 2x the data
-        predictions_doubled = torch.cat([predictions, predictions], dim=0)
-        labels_doubled = torch.cat([labels, labels], dim=0)
-
-        loss_doubled = cross_entropy_loss(predictions_doubled, labels_doubled)
-        num_valid_tokens_doubled = (labels_doubled != IGNORE_INDEX).sum().item()
-
-        per_token_loss_doubled = loss_doubled / num_valid_tokens_doubled
-
-        self.assertAlmostEqual(
-            per_token_loss1.item(),
-            per_token_loss_doubled.item(),
-            places=6,
-            msg="Per-token loss should remain constant when scaling batch size",
-        )
-
-        # Verify that total loss scales linearly with number of valid tokens
-        expected_ratio = num_valid_tokens_doubled / num_valid_tokens1
-        actual_ratio = loss_doubled / loss1
-
-        self.assertAlmostEqual(
-            expected_ratio,
-            actual_ratio.item(),
-            places=6,
-            msg=f"Loss should scale linearly with valid token count. "
-            f"Expected ratio: {expected_ratio}, got: {actual_ratio.item()}",
-        )
-
-    def test_ignore_index_gradient_accumulation_consistency(self):
-        """Test that loss is consistent across gradient accumulation steps.
-
-        This simulates the scenario where we have:
-        - Multiple microbatches with different numbers of valid tokens
-        - Total loss should equal sum of individual losses
-        - Per-token loss should be consistent
-        """
+    def test_row_loss_accumulation_preserves_enclosing_sample_denominator(self) -> None:
         torch.manual_seed(123)
-        vocab_size = 100
-
-        # Microbatch 1: 2x4 with all valid tokens
-        pred1 = torch.randn(2, 4, vocab_size)
-        labels1 = torch.randint(0, vocab_size, (2, 4))
-        loss1 = cross_entropy_loss(pred1, labels1)
-        tokens1 = (labels1 != IGNORE_INDEX).sum()
-
-        # Microbatch 2: 2x4 with half valid tokens
-        pred2 = torch.randn(2, 4, vocab_size)
-        labels2 = torch.randint(0, vocab_size, (2, 4))
-        labels2[:, ::2] = IGNORE_INDEX  # Mask every other token
-        loss2 = cross_entropy_loss(pred2, labels2)
-        tokens2 = (labels2 != IGNORE_INDEX).sum()
-
-        # Microbatch 3: 2x4 with 1/4 valid tokens
-        pred3 = torch.randn(2, 4, vocab_size)
-        labels3 = torch.randint(0, vocab_size, (2, 4))
-        labels3[:, 1:] = IGNORE_INDEX  # Only first token valid
-        loss3 = cross_entropy_loss(pred3, labels3)
-        tokens3 = (labels3 != IGNORE_INDEX).sum()
-
-        # Simulate gradient accumulation: sum losses, sum tokens, then normalize
-        total_loss = loss1 + loss2 + loss3
-        total_tokens = tokens1 + tokens2 + tokens3
-        global_avg_loss = total_loss / total_tokens
-
-        # Verify this equals the average of individual per-token losses weighted by token count
-        weighted_avg = (
-            (loss1 / tokens1) * tokens1
-            + (loss2 / tokens2) * tokens2
-            + (loss3 / tokens3) * tokens3
-        ) / total_tokens
-
-        self.assertAlmostEqual(
-            global_avg_loss.item(),
-            weighted_avg.item(),
-            places=5,
-            msg="Global averaged loss should equal weighted average of per-token losses",
+        predictions = torch.randn(3, 5, 100)
+        labels = torch.randint(0, 100, (3, 5))
+        labels[0, 1:] = IGNORE_INDEX
+        labels[1, 3:] = IGNORE_INDEX
+        counts = (labels != IGNORE_INDEX).sum(-1)
+        whole = cross_entropy_loss(predictions, labels, counts) / 3
+        accumulated = sum(
+            cross_entropy_loss(predictions[rows], labels[rows], counts[rows]) / 3
+            for rows in (slice(0, 2), slice(2, 3))
         )
+        torch.testing.assert_close(accumulated, whole)
 
 
 class TestGradAccumulator(unittest.TestCase):
-    def test_direct_bf16_requires_complete_disjoint_coverage(self):
-        reference = torch.randn(2, 7, 16, dtype=torch.bfloat16)
-        chunks = reference.chunk(3, dim=1)
-        acc = GradAccumulator(
-            reference, num_chunks=3, dtype=torch.float32, direct_bf16=True
-        )
-        acc.add(chunks[0])
-        with self.assertRaisesRegex(ValueError, "cover"):
-            acc.result()
-        for chunk in chunks[1:]:
-            acc.add(chunk)
-        self.assertEqual(acc.result().dtype, torch.bfloat16)
-        self.assertTrue(torch.equal(acc.result().view(torch.int16), reference.view(torch.int16)))
-
-    def test_accumulate_matches_cat(self):
+    def test_accumulate_matches_cat(self) -> None:
         """Verify GradAccumulator produces the same result as torch.cat."""
         torch.manual_seed(42)
         B, L, D = 2, 8, 16
@@ -183,7 +140,7 @@ class TestGradAccumulator(unittest.TestCase):
         result = acc.result()
         torch.testing.assert_close(result, reference)
 
-    def test_accumulate_uneven_chunks_matches_cat(self):
+    def test_accumulate_uneven_chunks_matches_cat(self) -> None:
         """Verify accumulation when the final chunk is shorter."""
         torch.manual_seed(42)
 
@@ -203,7 +160,7 @@ class TestGradAccumulator(unittest.TestCase):
 
         torch.testing.assert_close(acc.result(), reference)
 
-    def test_accumulate_with_dtype_conversion(self):
+    def test_accumulate_with_dtype_conversion(self) -> None:
         """Verify fp32 accumulation from bf16 chunks."""
         torch.manual_seed(42)
         B, L, D = 2, 8, 16
@@ -221,78 +178,13 @@ class TestGradAccumulator(unittest.TestCase):
         expected = torch.cat([c.float() for c in bf16_chunks], dim=1)
         torch.testing.assert_close(result, expected)
 
-    def test_too_many_adds_raises(self):
+    def test_too_many_adds_raises(self) -> None:
         """Verify error when adding more chunks than expected."""
         acc = GradAccumulator(torch.randn(2, 8, 16), num_chunks=2, dtype=torch.float32)
         acc.add(torch.randn(2, 4, 16))
         acc.add(torch.randn(2, 4, 16))
         with self.assertRaises(ValueError):
             acc.add(torch.randn(2, 4, 16))
-
-
-class TestGradAccumulatorDTensor(unittest.TestCase):
-    """Regression tests for the DTensor path.
-
-    These pin down the contract that prevented the TP gradient-placement bug:
-    result() must label the buffer with the placement of the chunks that were
-    actually added (e.g. Partial(sum) for a loss-parallel ColwiseParallel
-    lm_head), not the placement of the reference activation.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        if not dist.is_initialized():
-            dist.init_process_group(
-                backend="gloo",
-                init_method="tcp://localhost:12358",
-                world_size=1,
-                rank=0,
-            )
-        cls._mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("tp",))
-
-    @classmethod
-    def tearDownClass(cls):
-        if dist.is_initialized():
-            dist.destroy_process_group()
-
-    def _make_chunk(self, shape, placement):
-        return DTensor.from_local(
-            torch.randn(*shape), self._mesh, (placement,), run_check=False
-        )
-
-    def test_result_takes_placement_from_first_chunk(self):
-        """result() wraps the buffer with chunk_grad's placement.
-
-        The pre-fix code wrapped with the reference activation's placement
-        (Replicate) even when chunks were Partial(sum), which silently dropped
-        the implied all-reduce and corrupted TP training.
-        """
-        B, L, D = 2, 8, 16
-        num_chunks = 4
-        reference = DTensor.from_local(
-            torch.zeros(B, L, D), self._mesh, (Replicate(),), run_check=False
-        )
-
-        acc = GradAccumulator(reference, num_chunks=num_chunks, dtype=torch.float32)
-        for _ in range(num_chunks):
-            acc.add(self._make_chunk((B, L // num_chunks, D), Partial()))
-
-        result = acc.result()
-        self.assertIsInstance(result, DTensor)
-        self.assertEqual(result.placements, (Partial(),))
-
-    def test_placement_mismatch_raises(self):
-        """A chunk whose placement disagrees with the first one is a bug."""
-        B, L, D = 2, 8, 16
-        num_chunks = 2
-        reference = DTensor.from_local(
-            torch.zeros(B, L, D), self._mesh, (Replicate(),), run_check=False
-        )
-
-        acc = GradAccumulator(reference, num_chunks=num_chunks, dtype=torch.float32)
-        acc.add(self._make_chunk((B, L // num_chunks, D), Partial()))
-        with self.assertRaisesRegex(ValueError, "does not match first chunk"):
-            acc.add(self._make_chunk((B, L // num_chunks, D), Replicate()))
 
 
 class _FakeDecoder(nn.Module):
@@ -306,14 +198,60 @@ class _FakeDecoder(nn.Module):
         self.tok_embeddings = None
         self.norm = None
 
-    def forward(self, tokens, skip_lm_head=False):
+    def forward(self, tokens: Any, skip_lm_head: Any = False) -> Any:
         if skip_lm_head:
             return tokens  # return hidden states directly
         return self.output(tokens)
 
 
 class TestChunkedCELoss(unittest.TestCase):
-    def _make_model_and_loss(self, dim=32, vocab_size=64, num_chunks=4):
+    def test_heads_with_output_hooks_keep_the_reference_projection(self) -> None:
+        model, _ = self._make_model_and_loss()
+        self.assertFalse(_head_exposes_logits(model.output))
+        with model.output.register_forward_hook(lambda *_: None):
+            self.assertTrue(_head_exposes_logits(model.output))
+        with model.output.register_full_backward_hook(lambda *_: None):
+            self.assertTrue(_head_exposes_logits(model.output))
+        self.assertFalse(_head_exposes_logits(model.output))
+
+    def test_cuda_ce_scales_use_mtp_weight_and_full_row_counts(self) -> None:
+        token_losses = torch.ones((4, 3), requires_grad=True)
+        counts = torch.tensor([7, 0, 5, 11])
+        scale, mtp_weight = 0.125, 0.3
+        row_losses = token_losses.sum(dim=-1) / counts.clamp_min(1)
+        main, mtp = row_losses.chunk(2)
+        loss = main.sum() * scale + (mtp.sum() * scale) * mtp_weight
+        (expected,) = torch.autograd.grad(loss, token_losses)
+        scales = _ce_gradient_scales(counts, scale, mtp_weight)
+        torch.testing.assert_close(
+            scales[:, None].expand_as(expected), expected, atol=0, rtol=0
+        )
+
+    def test_opt_in_assembles_bfloat16_gradients_for_short_last_chunk(self) -> None:
+        torch.manual_seed(42)
+        model, baseline = self._make_model_and_loss(16, 32, 4)
+        optimized = ChunkedCELoss(ChunkedCELoss.Config(num_chunks=4, use_cuda_ce=True))
+        optimized.set_lm_head(model.output)
+        hidden = torch.randn(2, 13, 16, dtype=torch.bfloat16, requires_grad=True)
+        labels = torch.randint(0, 32, (2, 13))
+        counts = (labels != IGNORE_INDEX).sum(dim=-1)
+
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            expected_loss, expected_grad = baseline._chunked_loss_and_grad(
+                hidden, labels, valid_target_counts=counts
+            )
+            actual_loss, actual_grad = optimized._chunked_loss_and_grad(
+                hidden, labels, valid_target_counts=counts
+            )
+
+        torch.testing.assert_close(actual_loss, expected_loss, atol=0, rtol=0)
+        assert actual_grad is not None and expected_grad is not None
+        self.assertEqual(actual_grad.dtype, torch.bfloat16)
+        torch.testing.assert_close(actual_grad.float(), expected_grad, atol=0, rtol=0)
+
+    def _make_model_and_loss(
+        self, dim: Any = 32, vocab_size: Any = 64, num_chunks: Any = 4
+    ) -> Any:
         """Create a fake Decoder and ChunkedCELoss for testing."""
         model = _FakeDecoder(dim, vocab_size)
         chunked_loss = ChunkedCELoss(ChunkedCELoss.Config(num_chunks=num_chunks))
@@ -321,7 +259,77 @@ class TestChunkedCELoss(unittest.TestCase):
         chunked_loss.lm_head = model.output
         return model, chunked_loss
 
-    def test_numerical_equivalence(self):
+    def test_missing_lm_head_fails_before_chunked_loss_side_effects(self) -> None:
+        loss_fn = ChunkedCELoss(ChunkedCELoss.Config(num_chunks=2))
+        hidden_states = torch.randn(2, 4, 8, requires_grad=True)
+        labels = torch.randint(0, 16, (2, 4))
+
+        with self.assertRaisesRegex(
+            AssertionError, "Set lm_head before calling ChunkedCELoss"
+        ):
+            loss_fn(hidden_states, labels)
+
+        self.assertEqual(loss_fn.components(), {})
+        self.assertEqual(loss_fn._calls, [])
+        self.assertIsNone(hidden_states.grad)
+
+    def test_finish_requires_lm_head_before_gradient_backprop(self) -> None:
+        loss_fn = ChunkedCELoss(ChunkedCELoss.Config(num_chunks=2))
+        hidden_states = torch.randn(2, 4, 8, requires_grad=True)
+        accumulated_grad = torch.randn_like(hidden_states)
+        total_loss = torch.randn((), requires_grad=True)
+
+        with self.assertRaisesRegex(
+            AssertionError, "Set lm_head before calling ChunkedCELoss"
+        ):
+            loss_fn._finish(hidden_states, accumulated_grad, total_loss)
+
+        self.assertIsNone(hidden_states.grad)
+        self.assertIsNone(total_loss.grad)
+
+    def test_bfloat16_hidden_gradient_is_assembled_in_float32(self) -> None:
+        torch.manual_seed(42)
+        batch, seq, dim, vocab_size, num_chunks = 2, 8, 16, 32, 4
+        model, chunked_loss = self._make_model_and_loss(dim, vocab_size, num_chunks)
+        hidden_states = torch.randn(batch, seq, dim).to(torch.bfloat16)
+        hidden_states.requires_grad_()
+        labels = torch.randint(0, vocab_size, (batch, seq))
+        labels[0, 1] = IGNORE_INDEX
+        counts = (labels != IGNORE_INDEX).sum(dim=-1)
+
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            _, accumulated_grad = chunked_loss._chunked_loss_and_grad(
+                hidden_states,
+                labels,
+                valid_target_counts=counts,
+            )
+
+        assert accumulated_grad is not None
+        expected_chunks = []
+        for hidden_chunk, label_chunk in zip(
+            torch.chunk(hidden_states.detach(), num_chunks, dim=1),
+            torch.chunk(labels, num_chunks, dim=1),
+        ):
+            hidden_chunk = hidden_chunk.contiguous().requires_grad_()
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                logits = model.output(hidden_chunk)
+                chunk_loss = (
+                    cross_entropy_loss(logits, label_chunk.contiguous(), counts) / batch
+                )
+            (chunk_grad,) = torch.autograd.grad(chunk_loss, hidden_chunk)
+            expected_chunks.append(chunk_grad)
+
+        expected_grad = torch.cat(expected_chunks, dim=1).float()
+        torch.testing.assert_close(
+            accumulated_grad,
+            expected_grad,
+            atol=0,
+            rtol=0,
+            check_dtype=False,
+        )
+        self.assertEqual(accumulated_grad.dtype, torch.float32)
+
+    def test_numerical_equivalence(self) -> None:
         """ChunkedCELoss must produce the same loss and gradients as the standard path."""
         torch.manual_seed(42)
         B, L, D, V = 2, 8, 32, 64
@@ -337,23 +345,32 @@ class TestChunkedCELoss(unittest.TestCase):
         labels = torch.randint(0, V, (B, L))
         labels[0, 1] = IGNORE_INDEX
         labels[1, 3] = IGNORE_INDEX
-        global_valid_tokens = (labels != IGNORE_INDEX).sum().float()
+        sample_counts = (labels != IGNORE_INDEX).sum(dim=-1)
 
         # Standard path: lm_head + ce_loss + backward
         hidden_std = hidden_states.detach().requires_grad_(True)
         logits_std = model_std.output(hidden_std)
-        loss_std = cross_entropy_loss(logits_std, labels)
-        scaled_loss_std = loss_std / global_valid_tokens
+        loss_std = cross_entropy_loss(logits_std, labels, sample_counts)
+        scaled_loss_std = loss_std / B
         scaled_loss_std.backward()
+        assert hidden_std.grad is not None
         grad_std = hidden_std.grad.clone()
+        assert model_std.output.weight.grad is not None
         lm_head_grad_std = model_std.output.weight.grad.clone()
 
         # Chunked path
         hidden_chunked = hidden_states.detach().requires_grad_(True)
 
-        loss_chunked = chunked_loss(hidden_chunked, labels, global_valid_tokens)
+        loss_chunked = chunked_loss(
+            hidden_chunked,
+            chunked_loss.pack_targets(
+                labels, pre_shift_target_counts=(labels != -100).sum(-1)
+            ),
+        )
         loss_chunked.backward()
+        assert hidden_chunked.grad is not None
         grad_chunked = hidden_chunked.grad.clone()
+        assert model_chunked.output.weight.grad is not None
         lm_head_grad_chunked = model_chunked.output.weight.grad.clone()
 
         # Verify loss values match
@@ -383,15 +400,14 @@ class TestChunkedCELoss(unittest.TestCase):
             msg="Chunked and standard lm_head gradients should match",
         )
 
-    def test_different_chunk_counts(self):
+    def test_different_chunk_counts(self) -> None:
         """Loss should be the same regardless of num_chunks."""
         torch.manual_seed(42)
         B, L, D, V = 2, 8, 32, 64
         labels = torch.randint(0, V, (B, L))
-        global_valid_tokens = (labels != IGNORE_INDEX).sum().float()
         hidden_states = torch.randn(B, L, D)
 
-        losses = []
+        losses: list[float] = []
         ref_state_dict = None
         for num_chunks in [1, 2, 4, 8]:
             model, chunked_loss = self._make_model_and_loss(D, V, num_chunks)
@@ -403,7 +419,12 @@ class TestChunkedCELoss(unittest.TestCase):
 
             h = hidden_states.detach().requires_grad_(True)
 
-            loss = chunked_loss(h, labels, global_valid_tokens)
+            loss = chunked_loss(
+                h,
+                chunked_loss.pack_targets(
+                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
+                ),
+            )
             loss.backward()
             losses.append(loss.item())
 
@@ -424,14 +445,19 @@ class TestChunkedCELossSoftcappedHead(unittest.TestCase):
     _B, _L, _D, _V = 2, 8, 32, 64
     _CAP = 30.0
 
-    def _run(self, head: nn.Module, hidden: torch.Tensor, labels: torch.Tensor):
+    def _run(self, head: nn.Module, hidden: torch.Tensor, labels: torch.Tensor) -> Any:
         loss_fn = ChunkedCELoss(ChunkedCELoss.Config(num_chunks=4))
         # Bypass the isinstance(model, Decoder) check for unit testing.
         loss_fn.lm_head = head
         h = hidden.detach().requires_grad_(True)
-        return loss_fn(h, labels, (labels != IGNORE_INDEX).sum().float())
+        return loss_fn(
+            h,
+            loss_fn.pack_targets(
+                labels, pre_shift_target_counts=(labels != -100).sum(-1)
+            ),
+        )
 
-    def _fixtures(self, logit_softcap: float):
+    def _fixtures(self, logit_softcap: float) -> Any:
         torch.manual_seed(42)
         plain = Linear.Config(in_features=self._D, out_features=self._V).build()
         head = Unembedding.Config(
@@ -443,7 +469,7 @@ class TestChunkedCELossSoftcappedHead(unittest.TestCase):
         labels = torch.randint(0, self._V, (self._B, self._L))
         return plain, head, hidden, labels
 
-    def test_uncapped_head_matches_plain_linear(self):
+    def test_uncapped_head_matches_plain_linear(self) -> None:
         """logit_softcap=0.0 leaves the chunked loss bit-for-bit unchanged."""
         plain, head, hidden, labels = self._fixtures(0.0)
         self.assertTrue(
@@ -452,14 +478,15 @@ class TestChunkedCELossSoftcappedHead(unittest.TestCase):
             )
         )
 
-    def test_capped_head_matches_explicitly_capped_logits(self):
+    def test_capped_head_matches_explicitly_capped_logits(self) -> None:
         """The cap reaches the chunked path, and matches capping the logits directly."""
         plain, head, hidden, labels = self._fixtures(self._CAP)
 
         logits = plain(hidden)
         capped = (self._CAP * torch.tanh(logits.float() / self._CAP)).to(logits.dtype)
-        expected = cross_entropy_loss(capped, labels) / (
-            (labels != IGNORE_INDEX).sum().float()
+        expected = (
+            cross_entropy_loss(capped, labels, (labels != IGNORE_INDEX).sum(dim=-1))
+            / labels.shape[0]
         )
 
         actual = self._run(head, hidden, labels)

@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from node_runner.src.obm_proxy.obm_proxy_manager import (
     ObmProxyManager,
     ObmProxyStartError,
 )
+from node_runner.src.obm_proxy.proxy.config import EgressTarget
 
 pytestmark = pytest.mark.unit
 
@@ -92,6 +94,47 @@ class _Resp:
 
 
 class TestObmProxyManager:
+    @pytest.mark.parametrize("enabled", [True, False])
+    @pytest.mark.parametrize("has_generation_config", [True, False])
+    def test_setup_passes_sampling_policy_without_reading_generation_config(
+        self, tmp_path: Path, enabled: bool, has_generation_config: bool
+    ):
+        if has_generation_config:
+            (tmp_path / "generation_config.json").write_text("not JSON")
+        config = create_test_config().model_copy(
+            update={
+                "use_default_sampling_params": enabled,
+            }
+        )
+        config.sampling_params.temperature = 0.0
+        config.sampling_params.seed = 42
+        config.sampling_params.max_new_tokens = 256
+
+        manager = _setup_manager(config, hf_checkpoint_path=tmp_path)
+
+        assert manager.sampling_params == {
+            "temperature": 0.0,
+            "seed": 42,
+            "max_new_tokens": 256,
+        }
+        assert (
+            json.loads(manager.proxy_envs["OBM_PROXY_SAMPLING_PARAMS"])
+            == manager.sampling_params
+        )
+        assert manager.proxy_envs["OBM_PROXY_USE_DEFAULT_SAMPLING_PARAMS"] == str(
+            enabled
+        )
+
+    @pytest.mark.parametrize(
+        "alias", ["use_default_sampling_params", "use-default-sampling-params"]
+    )
+    def test_sampling_mode_config_aliases(self, alias):
+        assert ObmProxyConfig().use_default_sampling_params is False
+        assert (
+            ObmProxyConfig.model_validate({alias: True}).use_default_sampling_params
+            is True
+        )
+
     def test_base_url_uses_localhost_and_api_port(self) -> None:
         manager = ObmProxyManager()
         manager.api_port = TEST_API_PORT
@@ -244,8 +287,18 @@ class TestObmProxyManager:
         assert manager.wait_for_obm_proxy_to_initialize() is True
         assert captured["url"] == READY_URL_TEMPLATE.format(port=TEST_API_PORT)
 
-    def test_start_runs_subprocess_and_waits(self, monkeypatch: pytest.MonkeyPatch):
+    def test_start_runs_subprocess_and_waits(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
         manager = _setup_manager()
+        manager.egress_targets = {
+            "terminal_bench": {
+                "rli": EgressTarget(
+                    "https://rli.test", verify=False, proxy_host="127.0.0.2"
+                )
+            }
+        }
         called = {"start": 0, "wait": 0}
         captured_env = {}
 
@@ -268,10 +321,25 @@ class TestObmProxyManager:
             lambda: called.__setitem__("wait", 1),
         )
         manager.start()
-        assert called == {"start": 1, "wait": 1}
+        first_metrics_dir = manager.metrics_dir
+        manager.start()
+        assert called == {"start": 2, "wait": 1}
         assert manager.subprocess_manager is not None
         assert captured_env[ENV_SGLANG_PORT] == str(SGLANG_PORT)
         assert captured_env[ENV_CHAT_TEMPLATE] == CHAT_TEMPLATE
+        assert json.loads(captured_env["OBM_PROXY_EGRESS_TARGETS"]) == {
+            "terminal_bench": {
+                "rli": {
+                    "url": "https://rli.test",
+                    "verify": False,
+                    "proxy_host": "127.0.0.2",
+                }
+            }
+        }
+        assert Path(first_metrics_dir).parent == tmp_path
+        assert captured_env["PROMETHEUS_MULTIPROC_DIR"] == manager.metrics_dir
+        assert manager.metrics_dir != first_metrics_dir
+        assert list(Path(manager.metrics_dir).iterdir()) == []
 
     def test_stop_branches(self):
         manager = ObmProxyManager()

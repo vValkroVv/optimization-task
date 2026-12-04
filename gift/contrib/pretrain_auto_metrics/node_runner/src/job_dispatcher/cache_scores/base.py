@@ -5,6 +5,7 @@ import json
 import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional, Sequence
 
@@ -13,6 +14,7 @@ import zstandard as zstd
 from ...logger import Logger
 
 OBM_ENCODED_PREFIX = "obm_enc_"
+ENCODED_PREFIXES = (OBM_ENCODED_PREFIX, "lm_eval_enc_")
 
 
 @dataclass(frozen=True)
@@ -47,9 +49,10 @@ def _iter_json_lines(lines: Iterable[str], source: object) -> Iterator[dict]:
 
 
 def decoded_name(path: Path) -> str:
-    if not path.name.startswith(OBM_ENCODED_PREFIX):
-        return path.name
-    return base64.urlsafe_b64decode(path.name[len(OBM_ENCODED_PREFIX) :]).decode()
+    for prefix in ENCODED_PREFIXES:
+        if path.name.startswith(prefix):
+            return base64.urlsafe_b64decode(path.name[len(prefix) :]).decode()
+    return path.name
 
 
 def encoded_path(path: Path) -> Path:
@@ -57,8 +60,14 @@ def encoded_path(path: Path) -> Path:
     return path.with_name(f"{OBM_ENCODED_PREFIX}{name}")
 
 
+def read_text(path: Path) -> str:
+    opener = gzip.open if path.name.startswith(ENCODED_PREFIXES) else open
+    with opener(path, "rt", encoding="utf-8") as f:
+        return f.read()
+
+
 def iter_jsonl(path: Path) -> Iterator[dict]:
-    opener = gzip.open if path.name.startswith(OBM_ENCODED_PREFIX) else open
+    opener = gzip.open if path.name.startswith(ENCODED_PREFIXES) else open
     try:
         with opener(path, "rt", encoding="utf-8") as f:
             yield from _iter_json_lines(f, path)
@@ -89,7 +98,12 @@ class CacheScoresBuilder(ABC):
         self.rebuilt_keys: set[tuple] = set()
 
     def _glob(self, pattern: str) -> list[Path]:
-        paths = sorted(self.metrics_dir.glob(pattern))
+        pattern_path = Path(pattern)
+        paths = sorted(
+            path
+            for path in self.metrics_dir.glob(str(pattern_path.with_name("*")))
+            if fnmatch(decoded_name(path), pattern_path.name)
+        )
         if self.run_files is None:
             return paths
         return [path for path in paths if path in self.run_files]

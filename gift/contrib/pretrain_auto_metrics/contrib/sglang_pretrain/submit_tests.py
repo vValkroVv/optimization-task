@@ -63,7 +63,7 @@ MODEL_TEST_TP_SIZES = {
 }
 DEFAULT_GIGAOMNI_CHECKPOINT_DIR = (
     "/workspace-SR008.nfs2/models/models_for_tests/sglang_pretrain/"
-    "10b_v30.1_chatml_v4__3__sft__va_ve_llm__video_sft_timestamps_tr__gigaomni_v2"
+    "10b_gigaomni_v2_av_tr77__llmf_main_c886500ec"
 )
 DEFAULT_N_GPUS = 1
 SUCCESS_STATUSES = {"Completed", "Succeeded"}
@@ -198,10 +198,9 @@ def main():
         n_gpus = max(MODEL_TEST_TP_SIZES.values(), default=DEFAULT_N_GPUS)
     else:
         n_gpus = DEFAULT_N_GPUS
-    if os.getenv("GIGAVISION_UPDATE_GOLDENS"):
-        env_variables["GIGAVISION_UPDATE_GOLDENS"] = os.environ[
-            "GIGAVISION_UPDATE_GOLDENS"
-        ]
+    for update_goldens in ("GIGAVISION_UPDATE_GOLDENS", "GIGAOMNI_UPDATE_GOLDENS"):
+        if os.getenv(update_goldens):
+            env_variables[update_goldens] = os.environ[update_goldens]
 
     if args.dry_run:
         print("=" * 60)

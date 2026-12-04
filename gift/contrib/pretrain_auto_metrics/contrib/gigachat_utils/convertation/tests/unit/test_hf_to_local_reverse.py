@@ -249,6 +249,12 @@ class TestConfigBackConversion:
         assert "model_type" not in local
         assert local["num_routed_experts"] == 4
 
+    def test_dsa_fields_inverted(self):
+        hf = {"model_type": "gigachat3_5", "index_n_heads": 64, "index_head_dim": 128, "index_topk": 2048}
+        local = convert_hf_config_to_local(hf)
+        assert (local["indexer_n_heads"], local["indexer_head_dim"], local["indexer_topk"]) == (64, 128, 2048)
+        assert not {"dsa_stage", "aux_kl_loss_koeff"} & set(local)
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # C. Full per-layer map_chunk round-trips (validates naming + routing)
@@ -260,6 +266,17 @@ def _forward(cfg, local_sd):
 
 def _reverse(cfg, hf_sd, moe_layout="ggemm", mtp_block_type="moe"):
     return HFToLocalPerLayerMapper(cfg, moe_layout=moe_layout, mtp_block_type=mtp_block_type).map_chunk(hf_sd)
+
+
+def _indexer_local(attn, cfg, n_heads=4, head_dim=8):
+    H, q_r = cfg["hidden_size"], cfg["q_lora_rank"]
+    i = attn + "indexer."
+    return {
+        i + "wq.weight": _t(n_heads * head_dim, q_r),
+        i + "wk.weight": _t(head_dim, H),
+        i + "k_norm.weight": _t(head_dim),
+        i + "weights_proj.weight": _t(n_heads, H),
+    }
 
 
 def _moe_experts_local(prefix, E, H, I):
@@ -347,6 +364,14 @@ class TestMlaMoeRoundTrip:
         hf = _forward(cfg, local)
         back = _reverse(cfg, hf, moe_layout=layout)
         _assert_roundtrip(local, back)
+
+    def test_dsa_indexer_roundtrip(self):
+        cfg = _base_cfg()
+        prefix = "model.layers.1."
+        local = {**self._mla_attn_local(prefix, cfg), **_indexer_local(prefix + "self_attn._attn.", cfg)}
+        hf = _forward(cfg, local)
+        assert prefix + "self_attn.indexer.wq_b.weight" in hf
+        _assert_roundtrip(local, _reverse(cfg, hf))
 
 
 class TestGatedNorms:
@@ -505,6 +530,17 @@ class TestMtpRoundTrip:
         assert "model.layers.1.embed_tokens.weight" not in hf  # no embed in this chunk
         back = _reverse(cfg, hf, mtp_block_type="moe")
         _assert_roundtrip(local, back)
+
+    @pytest.mark.parametrize("block_type", ["moe", "dense"])
+    def test_mtp_dsa_indexer_roundtrip(self, block_type):
+        cfg = _base_cfg(num_hidden_layers=1, num_nextn_predict_layers=1)
+        attn = "model.mtp_block.mtp_layers.0.decoder_layer.self_attn.base_attn."
+        if block_type == "moe":
+            attn += "_attn."
+        local = _indexer_local(attn, cfg)
+        hf = _forward(cfg, local)
+        assert "model.layers.1.self_attn.indexer.wq_b.weight" in hf
+        _assert_roundtrip(local, _reverse(cfg, hf, mtp_block_type=block_type))
 
     @pytest.mark.parametrize("block_type", ["moe", "dense"])
     def test_mtp_norms_roundtrip(self, block_type):

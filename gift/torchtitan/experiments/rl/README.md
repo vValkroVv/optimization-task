@@ -10,6 +10,12 @@ The integration consists of the following components:
 1. **vLLM Model Wrapper** (`models/vllm_wrapper.py`): Adapts TorchTitan models for vLLM's inference engine
 2. **RL Training Loop** (`grpo.py`): GRPO-based RL training with Monarch actors (single-turn only for now)
 
+Model and transformer-block calls require `BatchMetadata`. The batcher supplies
+`TrainingBatch.token_mask` for physical inputs and `token_labels_mask` for
+unshifted response supervision. Both exclude packing padding while physical
+validity includes prompts. The policy trainer forwards these masks and packed
+positions through metadata; the vLLM wrapper builds metadata for unpadded tokens.
+
 
 ## Key features available
 

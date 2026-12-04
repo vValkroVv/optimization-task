@@ -58,6 +58,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher[DeepEPDispatchMetadata]):
         num_local_tokens_per_expert_E: torch.Tensor,
         *,
         score_before_experts: bool,
+        capacity_mask_T: torch.Tensor | None = None,
         use_fp8_dispatch: bool = False,
         expert_weights: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, DeepEPDispatchMetadata]:
@@ -88,6 +89,7 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher[DeepEPDispatchMetadata]):
             topk_expert_ids_TK,
             num_experts=num_experts,
             ep_group=ep_group,
+            capacity_mask=capacity_mask_T,
         )
 
         hidden_states_RD, num_global_tokens_per_local_expert_e, state = (

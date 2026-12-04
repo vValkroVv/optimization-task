@@ -678,16 +678,12 @@ class TestBucketingPrefetchOrder(FSDPTest):
         labels = torch.randint(
             0, vocab_size, (self.BATCH_SIZE, self.SEQ_LEN), device="cuda"
         )
-        global_valid_tokens = torch.tensor(
-            self.BATCH_SIZE * self.SEQ_LEN, dtype=torch.float, device="cuda"
-        )
 
         # One forward_backward_step triggers _make_fx_forward_backward_step
         # which traces the model and applies all graph passes.
         trainer.forward_backward_step(
             input_dict={"input": inputs},
             labels=labels,
-            global_valid_tokens=global_valid_tokens,
         )
 
         layer_ids = self._get_bucketed_ag_layer_order(trainer._traced_step.gm)

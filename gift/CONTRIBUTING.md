@@ -91,6 +91,11 @@ Submodule updates must be intentional:
 
 ## Testing Expectations
 
+New production `nn.Module` classes must pass the automatic Muon module-inventory
+and constructor-coverage jobs, including subclasses that inherit an existing
+contract. Add an explicit coverage decision and a small meta constructor (or use
+an existing registered model case). See [Muon module contract](docs/muon_module_contract.md#adding-a-module-ci-coverage).
+
 Run focused tests for the changed area and report exact commands in the MR.
 
 Recommended minimums:

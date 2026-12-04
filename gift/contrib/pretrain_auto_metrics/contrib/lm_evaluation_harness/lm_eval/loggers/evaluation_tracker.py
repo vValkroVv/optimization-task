@@ -1,3 +1,5 @@
+import base64
+import gzip
 import json
 import logging
 import os
@@ -32,6 +34,18 @@ from lm_eval.utils import (
 
 
 eval_logger = logging.getLogger(__name__)
+
+ENCRYPT_ENV = "LM_EVAL_ENCRYPT"
+ENCODED_PREFIX = "lm_eval_enc_"
+
+
+def open_output(path: Path, mode: str):
+    if os.environ.get(ENCRYPT_ENV) != "1":
+        return path.open(mode, encoding="utf-8")
+    name = base64.urlsafe_b64encode(path.name.encode()).decode()
+    return gzip.open(
+        path.with_name(f"{ENCODED_PREFIX}{name}"), f"{mode}t", encoding="utf-8"
+    )
 
 
 # Heavy raw-text doc fields stripped from logged samples when filter_prompt_in_samples_lc is on,
@@ -261,7 +275,8 @@ class EvaluationTracker:
                         f"results_{self.date_id}.json"
                     )
 
-                file_results_aggregated.open("w", encoding="utf-8").write(dumped)
+                with open_output(file_results_aggregated, "w") as f:
+                    f.write(dumped)
 
                 if self.api and self.push_results_to_hub:
                     repo_id = (
@@ -327,6 +342,7 @@ class EvaluationTracker:
                     f"samples_{task_name}_{self.date_id}.jsonl"
                 )
 
+                dumps_by_file = defaultdict(list)
                 for sample in samples:
                     # we first need to sanitize arguments and resps
                     # otherwise we won't be able to load the dataset
@@ -392,8 +408,11 @@ class EvaluationTracker:
                     else:
                         out_file = file_results_samples
 
-                    with open(out_file, "a", encoding="utf-8") as f:
-                        f.write(sample_dump)
+                    dumps_by_file[out_file].append(sample_dump)
+
+                for out_file, dumps in dumps_by_file.items():
+                    with open_output(out_file, "a") as f:
+                        f.writelines(dumps)
 
                 if self.api and self.push_samples_to_hub:
                     repo_id = (

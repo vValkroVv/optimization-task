@@ -24,6 +24,7 @@ from torchtitan.distributed.pipeline_context import (
     pipeline_metadata_inference,
 )
 from torchtitan.distributed.pipeline_parallel import MetadataSilentStage
+from torchtitan.components.loss import MSELoss
 from torchtitan.protocols.moe_monitoring import DispatchObservation
 from tests.unit_tests.callbacks.trainer_stub import snapshot
 
@@ -93,7 +94,7 @@ def _run_schedule(rank, *, checkpointed, monitor_first_step, corrected):
     model = _ObservedStage(source._observe(accum), checkpointed=checkpointed)
     stage_type = MetadataSilentStage if corrected else PipelineStage
     stage = stage_type(model, rank, 2, torch.device("cpu"))
-    schedule = Schedule1F1B(stage, n_microbatches=2, loss_fn=torch.nn.MSELoss())
+    schedule = Schedule1F1B(stage, n_microbatches=2, loss_fn=MSELoss.Config().build())
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
     numerics = []
     for step in (1, 2):

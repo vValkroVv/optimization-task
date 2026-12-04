@@ -5,9 +5,11 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+import yaml
 
 
 # Load utils module directly to avoid lm_eval import chain
@@ -185,3 +187,112 @@ class TestFilters:
         ds = self.FakeDataset([{"n_needles": 4}])
         filtered = filter_2needle(ds)
         assert len(filtered.rows) == 0
+
+    @pytest.mark.parametrize(
+        "filter_fn, needles, lower, upper",
+        [
+            (mrcr_utils.filter_2needle_256k, 2, 131072, 262144),
+            (mrcr_utils.filter_2needle_512k, 2, 262144, 524288),
+            (mrcr_utils.filter_2needle_1m, 2, 524288, 1048576),
+            (mrcr_utils.filter_4needle_256k, 4, 131072, 262144),
+            (mrcr_utils.filter_4needle_512k, 4, 262144, 524288),
+            (mrcr_utils.filter_4needle_1m, 4, 524288, 1048576),
+            (mrcr_utils.filter_8needle_256k, 8, 131072, 262144),
+            (mrcr_utils.filter_8needle_512k, 8, 262144, 524288),
+            (mrcr_utils.filter_8needle_1m, 8, 524288, 1048576),
+        ],
+    )
+    def test_long_context_filters(self, filter_fn, needles, lower, upper):
+        lengths = [lower - 1, lower, lower + 1, upper - 1, upper, upper + 1]
+        rows = [
+            {"n_needles": n, "tokens": length} for n in [2, 4, 8] for length in lengths
+        ]
+
+        with patch.object(
+            mrcr_utils, "_token_count", side_effect=lambda doc: doc["tokens"]
+        ):
+            result = filter_fn(self.FakeDataset(rows))
+
+        assert result.rows == [
+            {"n_needles": needles, "tokens": lower + 1},
+            {"n_needles": needles, "tokens": upper - 1},
+            {"n_needles": needles, "tokens": upper},
+        ]
+
+
+@pytest.mark.parametrize(
+    "tokens, expected_bin",
+    [
+        (4095, None),
+        (4096, "8k"),
+        (4097, "8k"),
+        (8191, "8k"),
+        (8192, "8k"),
+        (8193, "16k"),
+        (16383, "16k"),
+        (16384, "16k"),
+        (16385, "32k"),
+        (32767, "32k"),
+        (32768, "32k"),
+        (32769, "64k"),
+        (65535, "64k"),
+        (65536, "64k"),
+        (65537, "128k"),
+        (131071, "128k"),
+        (131072, "128k"),
+        (131073, "256k"),
+        (262143, "256k"),
+        (262144, "256k"),
+        (262145, "512k"),
+        (524287, "512k"),
+        (524288, "512k"),
+        (524289, "1m"),
+        (1048575, "1m"),
+        (1048576, "1m"),
+        (1048577, None),
+    ],
+)
+def test_context_bins_have_no_gaps_or_overlaps(tokens, expected_bin):
+    with patch.object(mrcr_utils, "_token_count", return_value=tokens):
+        matches = [
+            key
+            for key in mrcr_utils.CONTEXT_BINS
+            if mrcr_utils._is_in_context_bin({}, key)
+        ]
+    assert matches == ([] if expected_bin is None else [expected_bin])
+
+
+def test_token_count_uses_each_message_content_and_answer():
+    doc = {
+        "prompt": json.dumps(
+            [
+                {"role": "user", "content": "a"},
+                {"role": "assistant", "content": "b"},
+            ]
+        ),
+        "answer": "!",
+    }
+    assert mrcr_utils._token_count(doc) == 3
+
+
+def test_group_registers_all_24_needle_context_pairs():
+    task_dir = Path(_UTILS_PATH).parent
+    group = yaml.safe_load((task_dir / "mrcr.yaml").read_text())
+    names = {
+        f"mrcr_{needles}needle_{context}"
+        for needles in [2, 4, 8]
+        for context in ["8k", "16k", "32k", "64k", "128k", "256k", "512k", "1m"]
+    }
+    assert len(group["task"]) == 24
+    assert set(group["task"]) == names
+    assert group["aggregate_metric_list"] == [
+        {"metric": "mrcr_score", "weight_by_size": True}
+    ]
+    for name in names:
+        config = yaml.load(
+            (task_dir / f"{name}.yaml").read_text(), Loader=yaml.BaseLoader
+        )
+        assert config["task"] == name
+        assert config["include"] == "_mrcr_common_yaml"
+        assert config["test_split"] == "train"
+        assert config["process_docs"] == "utils.filter_" + name.removeprefix("mrcr_")

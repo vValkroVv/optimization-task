@@ -39,7 +39,6 @@ from torchtitan.callbacks.metrics.stats import (
     _ACC_DTYPE,
     _EPS,
     _assert_order_stat_size,
-    _dtensor_reduce_groups,
     _warn_full_tensor_fallback,
     apply_stat_op,
     histogram,
@@ -101,10 +100,6 @@ _POOL_OVER_LOSS = ReduceStageConfig(group="loss", op=ReduceOp.mean)
 class _RouterAccum:
     """One MoE layer's router statistics over the forwards of one batch"""
 
-    # Mesh axes the local token histogram is split over (tp, ep). dp and cp are
-    # not DTensor axes for activations; those are pooled over the loss mesh
-    # later.
-    token_axes: tuple[str, ...]
     tokens: list[torch.Tensor] = field(default_factory=list)
     scores: list[torch.Tensor] = field(default_factory=list)
     # Router ids that fell outside [0, E) — histogram's overflow bin, summed
@@ -497,9 +492,11 @@ class ModellingSource(MonitorSource):
                 )
         if self.config.moe.needs_router:
             for unit in self._units:
+                pre_hook, router_hook = self._router_hooks(unit)
                 self._handles.append(
-                    unit.router.register_forward_hook(self._router_hook(unit))
+                    unit.module.register_forward_pre_hook(pre_hook, with_kwargs=True)
                 )
+                self._handles.append(unit.router.register_forward_hook(router_hook))
         for fqn, module in self._clip_targets:
             self._handles.append(
                 module.register_forward_pre_hook(self._clip_pre_hook())
@@ -689,22 +686,40 @@ class ModellingSource(MonitorSource):
                 if isinstance(value, torch.Tensor) and not value.is_complex():
                     yield f"_{role}.{idx}", value
 
-    def _router_hook(self, unit: MoEMonitorUnit):
+    def _router_hooks(self, unit: MoEMonitorUnit):
         num_experts = int(unit.router.num_experts)
+        # The router sees dense tokens; physical validity belongs to its MoE input.
+        batch_metadata = None
+
+        def pre_hook(module: nn.Module, inputs: tuple[Any, ...], kwargs: dict) -> None:
+            nonlocal batch_metadata
+            batch_metadata = None
+            if in_metadata_probe() or not self.active or self._is_recompute():
+                return
+            batch_metadata = kwargs["batch_metadata"]
 
         def hook(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+            nonlocal batch_metadata
             if in_metadata_probe():
                 return
             del module, inputs
             if not self.active or self._is_recompute():
                 return
-            self._accumulate_router(unit, num_experts, output)
+            assert batch_metadata is not None, "MoE forward must bind batch_metadata"
+            self._accumulate_router(
+                unit, num_experts, output, batch_metadata.token_mask
+            )
+            batch_metadata = None
 
-        return hook
+        return pre_hook, hook
 
     @callback_timer(timer_level=2)
     def _accumulate_router(
-        self, unit: MoEMonitorUnit, num_experts: int, output: Any
+        self,
+        unit: MoEMonitorUnit,
+        num_experts: int,
+        output: Any,
+        token_mask: torch.Tensor | None,
     ) -> None:
         """Add one router forward to this batch's accumulator."""
         # The exact TokenChoiceTopKRouter.forward contract, not an arity
@@ -721,29 +736,27 @@ class ModellingSource(MonitorSource):
         topk_expert_ids = out.topk_expert_ids_BLK
         router_scores = out.scores_BLE
         with torch.no_grad():
-            token_axes = (
-                tuple(
-                    axis
-                    for axis in (_dtensor_reduce_groups(topk_expert_ids) or ())
-                    if axis not in ("dp_replicate", "dp_shard", "cp")
-                )
-                if isinstance(topk_expert_ids, DTensor)
-                else ()
+            hist = histogram(
+                topk_expert_ids
+                if token_mask is None
+                else topk_expert_ids.masked_fill(~token_mask.unsqueeze(-1), -1),
+                num_experts,
+                ignore_index=-1,
             )
-            ids = (
-                topk_expert_ids.to_local()
-                if isinstance(topk_expert_ids, DTensor)
-                else topk_expert_ids
-            )
-            hist = histogram(ids, num_experts)
 
-            scores = router_scores.detach().mean(dim=(0, 1), dtype=_ACC_DTYPE)
+            # Preserve the original mean reduction and microbatch weighting.
+            scores = router_scores.detach()
+            if token_mask is not None:
+                scores = torch.where(token_mask.unsqueeze(-1), scores, 0)
+            scores = scores.mean(dim=(0, 1), dtype=_ACC_DTYPE)
+            if token_mask is not None:
+                scores = scores * (
+                    token_mask.numel() / token_mask.sum(dtype=_ACC_DTYPE).clamp_min(1)
+                )
             if unit.module.expert_bias_E is not None:
                 scores = scores + unit.module.expert_bias_E
 
-            accum = self._router_accum.setdefault(
-                unit.name, _RouterAccum(token_axes=token_axes)
-            )
+            accum = self._router_accum.setdefault(unit.name, _RouterAccum())
             # The (E,) slice keeps the per-expert contract; the overflow bin
             # is a routing-bug detector and travels as its own scalar.
             accum.tokens.append(hist[:num_experts])
@@ -795,12 +808,7 @@ class ModellingSource(MonitorSource):
             # (E,) vectors of the same placement per unit, so one gather
             # serves all the layers instead of three each.
             vectors = [
-                (
-                    "tokens",
-                    self.reducer.reduce_over_groups(
-                        tokens, accum.token_axes, ReduceOp.sum
-                    ),
-                ),
+                ("tokens", tokens),
                 ("scores", scores),
                 ("bias", unit.module.expert_bias_E),
             ]
@@ -810,9 +818,7 @@ class ModellingSource(MonitorSource):
                 pending.append(
                     (
                         f"{prefix}/tokens_out_of_range",
-                        self.reducer.reduce_over_groups(
-                            accum.out_of_range, accum.token_axes, "sum"
-                        ),
+                        accum.out_of_range,
                     )
                 )
 
@@ -1010,6 +1016,8 @@ class ModellingSource(MonitorSource):
         assert self.reducer is not None
         support = self.reducer.shard_stats
         config = self.config.moe
+        if not config.weight_stats:
+            return
         for param_name, param, num_experts, packed_names in self._iter_expert_weights(
             unit
         ):

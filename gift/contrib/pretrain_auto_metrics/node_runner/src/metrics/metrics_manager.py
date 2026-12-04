@@ -8,10 +8,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Literal, cast
 
 from ..config_manager import ConfigManager
-from ..config_model import AutometricsConfig, JudgeEndpoint, NodeRunnerConfigModel
+from ..config_model import (
+    AutometricsConfig,
+    JudgeEndpoint,
+    ModelInfoConfig,
+    NodeRunnerConfigModel,
+)
 from ..convertation_manager import ConvertationManager
 from ..inference.engine import EngineLoad, EngineUnit, InferenceEngine
 from ..inference.inference_manager import InferenceManager
@@ -29,8 +34,13 @@ from .evaluators import (
     ForgeEvaluator,
     GigaMetricEvaluator,
     GigaMetricJudgedEvaluator,
-    HarborRliEvaluator,
+    TerminalBench21Evaluator,
+    SweBenchMultilingualEvaluator,
+    HarnessBenchLiteEvaluator,
+    HarnessBenchMediumEvaluator,
+    CoworkBenchEvaluator,
     JobBenchEvaluator,
+    HealthAdminBenchEvaluator,
     LmEvalEvaluator,
     LmmsEvalEvaluator,
     MeraEvaluator,
@@ -48,10 +58,12 @@ from .evaluators import (
     Tau3Evaluator,
     TerminalBenchEvaluator,
     TokenNllEvaluator,
+    WideSearchEvaluator,
 )
 from .evaluators.interface import EVALUATED, MetricsEvaluator, Stage
 from .tensorboard_saver import TensorBoardSaver
 from ..job_dispatcher import JD
+from ..job_dispatcher.submetrics import MetricValue
 
 EVALUATORS: dict[str, type[MetricsEvaluator]] = {
     "lm_eval": LmEvalEvaluator,
@@ -65,7 +77,11 @@ EVALUATORS: dict[str, type[MetricsEvaluator]] = {
     "swe_bench": SweBenchEvaluator,
     "nl2repo": Nl2RepoEvaluator,
     "terminal_bench": TerminalBenchEvaluator,
-    "harbor_rli": HarborRliEvaluator,
+    "terminal_bench_2_1": TerminalBench21Evaluator,
+    "swe_bench_multilingual": SweBenchMultilingualEvaluator,
+    "harness_bench_lite": HarnessBenchLiteEvaluator,
+    "harness_bench_medium": HarnessBenchMediumEvaluator,
+    "cowork_bench": CoworkBenchEvaluator,
     "pier_rli": PierRliEvaluator,
     "acc_len": AccLenEvaluator,
     "skillsbench": SkillsBenchEvaluator,
@@ -80,8 +96,10 @@ EVALUATORS: dict[str, type[MetricsEvaluator]] = {
     "forge": ForgeEvaluator,
     "safety_unified": SafetyUnifiedEvaluator,
     "jobbench": JobBenchEvaluator,
+    "healthadminbench": HealthAdminBenchEvaluator,
     "aa_lcr": AaLcrEvaluator,
     "dredd": DreddEvaluator,
+    "widesearch": WideSearchEvaluator,
     "claweval": ClawEvalEvaluator,
 }
 
@@ -117,7 +135,7 @@ class Task:
     def admissible(self) -> bool:
         if self.state != "pending":
             return False
-        if self.scores_previous_stage:
+        if self.after is not None and self.scores_previous_stage:
             return self.after.state == "done"
         return self.previous_ended
 
@@ -152,7 +170,7 @@ class EngineOpLog:
 
     def start(
         self,
-        action: Literal["up", "down"],
+        action: Literal["up", "down", "prepare_stop", "is_stopped"],
         units_by_engine: dict[str, list[EngineUnit]],
     ) -> list[PendingOp]:
         pending: list[PendingOp] = []
@@ -176,6 +194,7 @@ class EngineOpLog:
     def finished(self, op: PendingOp) -> bool:
         if op.succeeded is not None:
             return True
+        assert op.index is not None
         if not self._om.barrier_released(self._stage(op.index)):
             return False
         some_rank_failed = self._om.barrier_released(self._failed_stage(op.index))
@@ -184,7 +203,7 @@ class EngineOpLog:
 
     def run(
         self,
-        action: Literal["up", "down"],
+        action: Literal["up", "down", "prepare_stop", "is_stopped"],
         units_by_engine: dict[str, list[EngineUnit]],
     ) -> list[PendingOp]:
         ops = self.start(action, units_by_engine)
@@ -192,6 +211,10 @@ class EngineOpLog:
             while not self.finished(op):
                 time.sleep(self.POLL_SECONDS)
         return ops
+
+    def stop(self, units_by_engine: dict[str, list[EngineUnit]]) -> list[PendingOp]:
+        self.run("prepare_stop", units_by_engine)
+        return self.run("down", units_by_engine)
 
     def finish(self) -> None:
         self._om.publish_op({"action": "finish"})
@@ -218,6 +241,10 @@ class EngineOpLog:
             engine = self._engines[engine_key]
             if action == "up":
                 engine.start()
+            elif action == "prepare_stop":
+                engine.prepare_stop()
+            elif action == "is_stopped":
+                return engine.is_stopped()
             else:
                 engine.stop()
             return True
@@ -309,6 +336,7 @@ class DynamicScheduler:
             is_judge = key != EVALUATED
             self._slots[key] = EngineSlot(key, engine, engine.units(from_tail=is_judge))
         self._quarantined: set[int] = set()
+        self._stopping: dict[str, dict[EngineUnit, float]] = {}
         self._starting: list[PendingOp] = []
         self._drains: list[Drain] = []
         self._tasks = tasks
@@ -323,6 +351,7 @@ class DynamicScheduler:
         Logger.info(f"[scheduler] units: {units_by_engine}, tasks: {task_names}")
         try:
             while True:
+                self._recheck_stops()
                 self._attach_started_units()
                 self._advance_drains()
                 self._probe()
@@ -386,13 +415,17 @@ class DynamicScheduler:
             self._release(idle)
 
     def _placeable(self, unit: EngineUnit) -> bool:
-        return self._quarantined.isdisjoint(unit.ranks)
+        return self._quarantined.isdisjoint(unit.ranks) and all(
+            set(stopping.ranks).isdisjoint(unit.ranks)
+            for units in self._stopping.values()
+            for stopping in units
+        )
 
     def _anchors(self, key: str) -> list[EngineUnit]:
         return [
             unit
             for unit in self._slots[key].units
-            if unit.standalone and self._placeable(unit)
+            if unit.standalone and self._quarantined.isdisjoint(unit.ranks)
         ]
 
     def _can_place_together(self, keys: tuple[str, ...]) -> bool:
@@ -410,9 +443,12 @@ class DynamicScheduler:
             if task.state != "pending" or not task.previous_ended:
                 continue
             nothing_to_score = (
-                task.scores_previous_stage and task.after.state == "failed"
+                task.after is not None
+                and task.scores_previous_stage
+                and task.after.state == "failed"
             )
             if nothing_to_score:
+                assert task.after is not None
                 Logger.error(f"[scheduler] skip {task.name}: {task.after.name} failed")
                 self._end(task, "failed")
             elif not self._can_place_together(task.stage.engine_keys):
@@ -463,7 +499,9 @@ class DynamicScheduler:
             unit for unit in slot.units if unit not in slot.up and self._placeable(unit)
         ]
         if slot.key != EVALUATED and self._has_unfinished_tasks(EVALUATED):
-            evaluated_anchors = self._anchors(EVALUATED)
+            evaluated_anchors = [
+                unit for unit in self._anchors(EVALUATED) if self._placeable(unit)
+            ]
             if evaluated_anchors:
                 anchor_ranks = set(evaluated_anchors[0].ranks)
                 missing = [
@@ -745,14 +783,14 @@ class DynamicScheduler:
                 continue
             slot.up.append(unit)
             Logger.info(f"[scheduler] {slot.key} unit {list(unit.ranks)} is up")
-        if failed or without_anchor:
-            self._stop({slot.key: failed + without_anchor})
         for unit in failed:
             self._quarantined.update(unit.ranks)
             Logger.error(
                 f"[scheduler] {slot.key} unit {list(unit.ranks)} failed to start, "
                 "its nodes are quarantined"
             )
+        if failed or without_anchor:
+            self._stop({slot.key: failed + without_anchor})
         slot_failed_to_start = not slot.up and not self._starting_units(slot)
         if slot_failed_to_start:
             for task in self._tasks:
@@ -775,12 +813,38 @@ class DynamicScheduler:
             slot.changed()
 
     def _stop(self, units_by_engine: dict[str, list[EngineUnit]]) -> None:
-        for op in self._op_log.run("down", units_by_engine):
+        for op in self._op_log.stop(units_by_engine):
             if not op.succeeded:
-                self._quarantined.update(op.unit.ranks)
+                if op.unit.ranks and self._quarantined.isdisjoint(op.unit.ranks):
+                    self._stopping.setdefault(op.engine_key, {})[op.unit] = (
+                        time.monotonic() + self.DRAIN_TIMEOUT_SECONDS
+                    )
                 Logger.error(
                     f"[scheduler] {op.engine_key} unit {list(op.unit.ranks)} failed "
-                    "to stop, its nodes are quarantined"
+                    "to stop, its nodes remain unavailable"
+                )
+
+    def _recheck_stops(self) -> None:
+        units = {key: list(stopping) for key, stopping in self._stopping.items()}
+        for op in self._op_log.run("is_stopped", units):
+            if (
+                not op.succeeded
+                and time.monotonic() < self._stopping[op.engine_key][op.unit]
+            ):
+                continue
+            del self._stopping[op.engine_key][op.unit]
+            if not self._stopping[op.engine_key]:
+                del self._stopping[op.engine_key]
+            if op.succeeded:
+                Logger.info(
+                    f"[scheduler] {op.engine_key} unit {list(op.unit.ranks)} "
+                    "has stopped, its nodes are available again"
+                )
+            else:
+                self._quarantined.update(op.unit.ranks)
+                Logger.error(
+                    f"[scheduler] {op.engine_key} unit {list(op.unit.ranks)} "
+                    "did not finish stopping, its nodes remain quarantined"
                 )
 
     def _run_task(self, task: Task) -> None:
@@ -805,13 +869,13 @@ class DynamicScheduler:
 
 
 class AutoMetricsManager:
-    def __init__(self):
+    def __init__(self) -> None:
         self.tensorboard_path: Path | None = None
         self.checkpoint_path: Path | None = None
         self.run_name: str | None = None
         self.artifacts_path: Path | None = None
         self.hf_checkpoint_path: Path | None = None
-        self.model_info = None
+        self.model_info: ModelInfoConfig | None = None
         self.job_id: str | None = None
         self.pam_config_path: Path | None = None
         self.run_uuid: str = str(uuid.uuid4())
@@ -852,6 +916,8 @@ class AutoMetricsManager:
             self._build_tasks()
 
     def run_pipeline(self) -> None:
+        assert self.orkestration_manager is not None
+        assert self.run_config is not None
         op_log = EngineOpLog(self.orkestration_manager, self.engines_by_key)
         if not self.orkestration_manager.is_master:
             op_log.follow()
@@ -861,6 +927,7 @@ class AutoMetricsManager:
             DynamicScheduler(op_log, self.engines_by_key, self.tasks).run()
 
     def _setup_engines(self) -> None:
+        assert self.run_config is not None
         judges: list[str] = []
         for _, config in self.run_config.autometrics.evaluators:
             for judge in config.secondary_model_names:
@@ -877,7 +944,12 @@ class AutoMetricsManager:
             )
 
     def _build_tasks(self) -> None:
+        assert self.run_config is not None
+        assert self.artifacts_path is not None
+        assert self.hf_checkpoint_path is not None
+        assert self.model_info is not None
         evaluated = self.engines_by_key[EVALUATED]
+        assert evaluated.obm_proxy_manager is not None
         judge_endpoints: dict[str, JudgeEndpoint] = {}
         for key, engine in self.engines_by_key.items():
             if key != EVALUATED:
@@ -888,10 +960,8 @@ class AutoMetricsManager:
             config.judge_endpoints = judge_endpoints
             evaluator = EVALUATORS[name]()
             base_url = evaluated.base_url
-            if (
-                evaluator.LATENCY
-                and evaluated.obm_proxy_manager is not None
-                and (evaluated.worker_urls or self.run_config.is_replay_mode)
+            if evaluator.LATENCY and (
+                evaluated.worker_urls or self.run_config.is_replay_mode
             ):
                 base_url += "/latency"
             config.apply_defaults(
@@ -909,6 +979,7 @@ class AutoMetricsManager:
                 self.hf_checkpoint_path,
                 self.model_info,
             )
+            evaluator.register_egress(name, evaluated.obm_proxy_manager)
             Logger.info(f"Evaluator {name} registered successfully")
             tasks: list[Task] = []
             previous_task = None
@@ -930,7 +1001,9 @@ class AutoMetricsManager:
         scoring_failed = any(
             task.scores_previous_stage and task.state == "failed" for task in tasks
         )
-        if not some_stage_done or scoring_failed:
+        if scoring_failed or (
+            not some_stage_done and not evaluator.PUBLISH_PARTIAL_METRICS
+        ):
             return
         try:
             self.save_evaluator_metrics(evaluator_name, evaluator)
@@ -942,6 +1015,7 @@ class AutoMetricsManager:
     def _archive_previous_metrics(self, autometrics_config: AutometricsConfig) -> None:
         if not autometrics_config.globals.full_metrics_recalculate:
             return
+        assert self.artifacts_path is not None
         metrics_dir = self.artifacts_path / "metrics"
         if not metrics_dir.exists():
             return
@@ -953,6 +1027,8 @@ class AutoMetricsManager:
 
     @cached_property
     def tensorboard_saver(self) -> TensorBoardSaver:
+        assert self.checkpoint_path is not None
+        assert self.run_name is not None
         return TensorBoardSaver(
             self.checkpoint_path, self.tensorboard_path, self.run_name
         )
@@ -967,7 +1043,9 @@ class AutoMetricsManager:
 
             upload = None
             # An external API run has no checkpoint, so there is no jd_data.json
+            assert self.run_config is not None
             if not self.run_config.autometrics.inference.uses_external_api:
+                assert self.hf_checkpoint_path is not None
                 artifacts_path = JD.checkpoint_artifacts_path(self.hf_checkpoint_path)
                 JD.ensure_autometrics_record(
                     artifacts_path=artifacts_path,
@@ -993,6 +1071,7 @@ class AutoMetricsManager:
                         f"{len(metrics)} metric(s) not recorded to jd_data"
                     )
                 if evaluator.measurement_files is not None:
+                    assert evaluator.metrics_dir is not None
                     upload = JD.publish_metrics_cache_per_measurement(
                         make_builder=evaluator.make_cache_scores_builder,
                         measurement=evaluator.measurement_files,
@@ -1002,7 +1081,9 @@ class AutoMetricsManager:
                         run_uuid=self.run_uuid,
                     )
 
-            self.tensorboard_saver.save_metrics_to_tensorboard(metrics)
+            self.tensorboard_saver.save_metrics_to_tensorboard(
+                cast(dict[str, MetricValue], metrics)
+            )
             evaluator.after_run(metrics, upload)
 
     def cleanup(self) -> None:

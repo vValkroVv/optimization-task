@@ -11,7 +11,7 @@ from ...job_dispatcher import JD, SubmetricGroup
 from ...job_dispatcher.cache_scores.scalar import ScalarCacheScoresBuilder
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from .interface import ScoringMetricsEvaluator
 
 _JD_METRIC_RE = re.compile(r"(?:^|/)accuracy(?:_repeat_\d+)?$")
@@ -112,7 +112,11 @@ class AaLcrEvaluator(ScoringMetricsEvaluator):
         ]
         Logger.info(f"AaLcr run phase={phase}")
         sm = SubprocessManager(
-            cmd, Logger.autometrics_log_file, str(self._runner_root), f"AaLcr {phase}"
+            cmd,
+            Logger.autometrics_log_file,
+            str(self._runner_root),
+            f"AaLcr {phase}",
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         sm.start()
         sm.wait_for_completion()

@@ -1546,43 +1546,59 @@ class Gigachat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
         return attn_output * gate_values
 
     def dispatch_attn_forward_method(self, forward_batch: ForwardBatch):
-        # Dense (indexer-removed) full-attn layers prefill as MHA, not absorbed
-        # MLA (~20x slower on large tiles). Decode still uses absorbed MLA.
-        if not self.use_dsa:
+        # Only layers routed to a separate dense backend override server dispatch.
+        dense_backend = self._dense_layer_backend() if not self.use_dsa else None
+        if dense_backend is not None:
             from sglang.srt.models.deepseek_common.attention_backend_handler import (
                 AttentionBackendRegistry,
-                _support_mha_one_shot,
             )
 
             self.current_attention_backend = "fa3"
-            method = AttentionBackendRegistry.get_handler("fa3")(self, forward_batch)
-            # fp8 prefix hit must not use absorbed MLA (dequantizes the whole KV
-            # buffer); prefer MHA.
-            if (
-                method == deepseek_v2.AttnForwardMethod.MLA
-                and self.kv_cache_dtype == "fp8_e4m3"
-                and forward_batch.forward_mode.is_extend_without_speculative()
-                and not is_in_tc_piecewise_cuda_graph()
-            ):
-                if _support_mha_one_shot(self, forward_batch, "fa3"):
-                    method = deepseek_v2.AttnForwardMethod.MHA_ONE_SHOT
-                elif not getattr(self, "disable_chunked_prefix_cache", True):
-                    method = deepseek_v2.AttnForwardMethod.MHA_CHUNKED_KV
+            attn_forward_method = AttentionBackendRegistry.get_handler("fa3")(
+                self, forward_batch
+            )
+        else:
+            attn_forward_method = super().dispatch_attn_forward_method(forward_batch)
+
+        # FA3 absorbed MLA dequantizes the whole FP8 KV buffer. Prefer MHA for
+        # dense FP8 prefill, including plain models without a split backend.
+        if (
+            not self.use_dsa
+            and self.current_attention_backend == "fa3"
+            and attn_forward_method == deepseek_v2.AttnForwardMethod.MLA
+            and self.kv_cache_dtype == "fp8_e4m3"
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not is_in_tc_piecewise_cuda_graph()
+        ):
+            from sglang.srt.models.deepseek_common.attention_backend_handler import (
+                _support_mha_one_shot,
+            )
+
+            if _support_mha_one_shot(self, forward_batch, "fa3"):
+                attn_forward_method = deepseek_v2.AttnForwardMethod.MHA_ONE_SHOT
+            elif not getattr(self, "disable_chunked_prefix_cache", True):
+                attn_forward_method = deepseek_v2.AttnForwardMethod.MHA_CHUNKED_KV
+
+        if dense_backend is not None:
             # MHA prefix paths need the dense backend to support chunked KV;
             # fall back to absorbed MLA when it cannot (enable_chunk_kv False).
             if (
-                method
+                attn_forward_method
                 in (
                     deepseek_v2.AttnForwardMethod.MHA_ONE_SHOT,
                     deepseek_v2.AttnForwardMethod.MHA_CHUNKED_KV,
                 )
                 and forward_batch.extend_prefix_lens_cpu is not None
                 and any(forward_batch.extend_prefix_lens_cpu)
-                and self._dense_layer_chunk_kv_disabled()
+                and getattr(dense_backend, "enable_chunk_kv", None) is False
             ):
-                method = deepseek_v2.AttnForwardMethod.MLA
-            return method
-        attn_forward_method = super().dispatch_attn_forward_method(forward_batch)
+                attn_forward_method = deepseek_v2.AttnForwardMethod.MLA
+            if attn_forward_method in (
+                deepseek_v2.AttnForwardMethod.MHA_ONE_SHOT,
+                deepseek_v2.AttnForwardMethod.MHA_CHUNKED_KV,
+            ):
+                self.current_attention_backend = "flashmla"
+            return attn_forward_method
         if (
             attn_forward_method == deepseek_v2.AttnForwardMethod.MLA_FUSED_ROPE_CPU
             and self._norm_type in {"GatedNorm", "ZeroCenteredGatedNorm"}
@@ -1598,17 +1614,11 @@ class Gigachat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
             return deepseek_v2.AttnForwardMethod.MLA
         return attn_forward_method
 
-    def _dense_layer_chunk_kv_disabled(self) -> bool:
-        """True iff this dense layer's real backend has enable_chunk_kv False.
-        False when the backend has no such attribute (native-MHA fa3)."""
+    def _dense_layer_backend(self):
         backend = get_attn_backend()
         backend = getattr(backend, "primary", backend)  # unwrap TBO
-        for getter in ("_full_attn_backend_for", "_backend_for"):
-            resolve = getattr(backend, getter, None)
-            if resolve is not None:
-                backend = resolve(None, layer_id=self.attn_mha.layer_id)
-                break
-        return getattr(backend, "enable_chunk_kv", None) is False
+        resolve = getattr(backend, "dense_backend_for", None)
+        return resolve(self.attn_mha.layer_id) if resolve is not None else None
 
     def _get_mla_kv_buffer(
         self,
@@ -1769,11 +1779,7 @@ class Gigachat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
         forward_batch.set_attn_attend_prefix_cache(False)
         attn_output = self.attn_mha(q, k, v, forward_batch, save_kv_cache=False)
 
-        # Backends that implement neither `mha_return_lse` nor
-        # `attn_attend_prefix_cache` (Triton) return a bare tensor from a plain
-        # extend over prefix+new KV, so their result is already complete and there
-        # is no per-chunk lse to merge.
-        if has_extend_prefix and isinstance(attn_output, tuple):
+        if has_extend_prefix:
             attn_output, lse = attn_output
             forward_batch.set_attn_attend_prefix_cache(True)
             attn_output = self._chunked_prefix_attn_mha(

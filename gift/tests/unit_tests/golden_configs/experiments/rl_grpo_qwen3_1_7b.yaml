@@ -67,6 +67,7 @@ materialized_model:
   dim: 2048
   enable_weight_tying: true
   hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
   hidden_z_loss_patterns: {}
   init: &InitPolicy_ed0342fa18fd5816
     __type__: torchtitan.config.schema.models.common.init_policy.InitPolicy
@@ -2443,10 +2444,12 @@ materialized_model:
     hidden_z_loss: null
     init_role: embedding
     num_embeddings: 151936
+    padding_idx: null
     param_init:
       weight:
         __type__: param_init:skip
     sharding_config: null
+    zero_padded_inputs: false
   vocab_size: 151936
 model:
   __type__: torchtitan.config.sections.ModelSection
@@ -2457,6 +2460,7 @@ model:
     dim: 2048
     enable_weight_tying: true
     hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
     hidden_z_loss_patterns: {}
     init: *InitPolicy_ed0342fa18fd5816
     init_role: null
@@ -2500,8 +2504,8 @@ trainer:
     components:
     - model
     - loss
-    cudagraph_exclude_blocks: []
     enable: true
+    recompile_limit: null
   dump_folder: outputs/rl
   env:
     __type__: rl env:sum_digits
@@ -2564,10 +2568,6 @@ trainer:
       fsdp_reshard_after_forward: default
       full_dtensor: false
       gfsdp_match_fsdp2_init: false
-      gfsdp_reuse_bf16_expert_weights: false
-      gfsdp_row_owner_embeddings: false
-      gfsdp_split_layer0_ffn: false
-      gfsdp_split_mtp_ffn: false
       module_fqns_per_model_part: null
       pipeline_parallel_balancing: layer_count
       pipeline_parallel_degree: 1
@@ -2624,15 +2624,9 @@ trainer:
       early_stop: false
       memory_budget: 0.5
       mode: none
-      module_modes: []
       per_op_sac_force_recompute_mm_shapes_by_fqns:
       - moe.router.gate
       preserve_rng_state: true
-      selective_save:
-      - mm_half
-      - attn
-      - comm
-      - other
       visualize_memory_budget_pareto: false
     checkpoint:
       __type__: checkpoint:default
@@ -2676,6 +2670,7 @@ trainer:
       decay_type: linear
       min_lr_factor: 0.0
       total_steps: null
+      warmup_start_factor: null
       warmup_steps: 2
     optimizer:
       __type__: optimizer:default
@@ -2702,10 +2697,6 @@ trainer:
       fsdp_reshard_after_forward: default
       full_dtensor: false
       gfsdp_match_fsdp2_init: false
-      gfsdp_reuse_bf16_expert_weights: false
-      gfsdp_row_owner_embeddings: false
-      gfsdp_split_layer0_ffn: false
-      gfsdp_split_mtp_ffn: false
       module_fqns_per_model_part: null
       pipeline_parallel_balancing: layer_count
       pipeline_parallel_degree: 1

@@ -1,17 +1,36 @@
 dataset_path: ai-sage/chgk_culture
 test_split: test
 output_type: generate_until
+description: "Ниже вопросы интеллектуальной игры «Что? Где? Когда?». К каждому вопросу дано короткое рассуждение и ответ.\n\n"
 doc_to_text: !function utils.doc_to_text
 doc_to_target: !function utils.doc_to_target
 process_results: !function utils.process_results
+num_fewshot: 4
+fewshot_config:
+  sampler: first_n
+  doc_to_target: !function utils.fewshot_to_target
+  samples:
+    - question: "Это слово образовано из названий первых двух букв старославянского алфавита. Назовите это слово."
+      reasoning: "Первые буквы старославянского алфавита назывались «аз» и «буки», из их названий и сложилось слово."
+      answer: "азбука"
+    - question: "Этот салат, без которого трудно представить советский новогодний стол, носит фамилию француза, державшего в Москве ресторан «Эрмитаж». Назовите этот салат."
+      reasoning: "Ресторан «Эрмитаж» в XIX веке держал повар Люсьен Оливье, и придуманный им салат получил его фамилию."
+      answer: "оливье"
+    - question: "Говорят, что ЕГО можно увидеть только с закрытыми глазами. Назовите ЕГО."
+      reasoning: "С закрытыми глазами наяву ничего не видно, но ночью человек видит сновидение."
+      answer: "сон"
+    - question: "12 апреля 1961 года ОН произнёс одно слово, которое потом повторяли миллионы. Назовите это слово."
+      reasoning: "12 апреля 1961 года Юрий Гагарин отправился в первый космический полёт и на старте сказал знаменитое слово."
+      answer: "Поехали"
 generation_kwargs:
   until:
+    - "\n\n"
     - "Вопрос:"
-  max_gen_toks: 8192
+  max_gen_toks: 384
   do_sample: false
 metric_list:
   - metric: exact_match
     aggregation: mean
     higher_is_better: true
 metadata:
-  version: 1.0
+  version: 2.0

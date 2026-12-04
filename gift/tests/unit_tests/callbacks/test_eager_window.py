@@ -178,7 +178,7 @@ def test_weight_only_monitoring_hooks_nothing_and_keeps_the_step_compiled():
     source = _modelling(routed, model)
     source.active = True
     source.batch_start(_state(2, model))
-    assert len(source._handles) == 1, "the router hook alone"
+    assert len(source._handles) == 2, "MoE input and router output hooks"
     source.close()
 
     callback = MonitoringCallback(

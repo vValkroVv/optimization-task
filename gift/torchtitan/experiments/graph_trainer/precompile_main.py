@@ -27,7 +27,7 @@ parallelism degrees, expert parallelism excluded.
 
 import contextlib
 import os
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -35,16 +35,12 @@ import torch.distributed as dist
 from torchtitan.tools.utils import TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelDims
 from torchtitan.config.cli import get_argv, load_trainer_config
-from torchtitan.config.schema.models.common.attention.softmax.gqa import (
-    SoftmaxAttentionConfig,
-)
 from torchtitan.experiments.graph_trainer.common_utils import (
     maybe_register_blockmask_pytree_node,
 )
 from torchtitan.experiments.graph_trainer.precompile import _FX_TRACE_ARTIFACT_KEY
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
-from torchtitan.models.common.attention import FlexAttention, VarlenAttention
 from torchtitan.models.common.decoder_blocks import Decoder
 from torchtitan.tools import utils
 from torchtitan.tools.logging import logger
@@ -207,41 +203,8 @@ def _precompile_aot_fx_trace(
     dummy_labels = torch.randint(
         0, vocab_size, (local_batch_size, seq_len), device=device
     )
-    # The trainer computes global_valid_tokens via dist_sum (an
-    # all-reduce + .item()), which returns a Python float. Use the
-    # same type here so make_fx bakes it as a graph constant — not a
-    # graph input — identical to the non-precompile runtime trace.
-    global_batch_size = (
-        local_batch_size
-        * parallel_dims.dp_shard
-        * parallel_dims.dp_replicate
-        * parallel_dims.cp
-    )
-    dummy_global_valid_tokens = float(global_batch_size * seq_len)
     extra_inputs: dict[str, torch.Tensor] = {}
     extra_kwargs: dict[str, Any] = {}
-
-    if isinstance(model_config, Decoder.Config) and model_config.layers:
-        attn_config = model_config.layers[0].attention
-        assert isinstance(attn_config, SoftmaxAttentionConfig)
-        inner_attention = attn_config.inner_attention
-
-        if attn_config.mask_type == "block_causal":
-            positions = torch.arange(
-                0, dummy_inputs.shape[1], dtype=torch.int32, device=dummy_inputs.device
-            ).expand(dummy_inputs.shape)
-        else:
-            positions = torch.arange(
-                dummy_inputs.shape[1], dtype=torch.int32, device=dummy_inputs.device
-            ).repeat(dummy_inputs.shape[0], 1)
-
-        if isinstance(inner_attention, (FlexAttention.Config, VarlenAttention.Config)):
-            extra_kwargs["attention_masks"] = cast(Decoder, model).get_attention_masks(
-                positions=positions,
-            )
-
-        extra_kwargs["positions"] = positions
-
     # TODO: Add CP support — call prepare_context_parallel_input here
     # to shard dummy_inputs/dummy_labels/extra_kwargs along the sequence
     # dimension, matching the trainer's post_dataloading_process.
@@ -249,6 +212,26 @@ def _precompile_aot_fx_trace(
         raise NotImplementedError(
             "CooR precompile does not yet support context parallelism. "
             "Set --parallelism.context_parallel_degree 1."
+        )
+
+    if isinstance(model_config, Decoder.Config):
+        from torchtitan.components.batch import prepare_decoder_batch
+
+        dummy_inputs, dummy_labels, extra_inputs, extra_kwargs = prepare_decoder_batch(
+            {
+                "input": dummy_inputs,
+                "positions": torch.arange(
+                    seq_len, dtype=torch.int32, device=device
+                ).expand(local_batch_size, -1),
+                "pre_shift_target_counts": torch.full(
+                    (local_batch_size,), seq_len, dtype=torch.int64, device=device
+                ),
+            },
+            dummy_labels,
+            [model],
+            parallel_dims=parallel_dims,
+            parallelism=config.parallelism,
+            device=device,
         )
 
     # Enable loss_parallel when TP is active and loss_parallel is not
@@ -273,7 +256,6 @@ def _precompile_aot_fx_trace(
         traced_result = minimal_fx_tracer(fwd_bwd_fn, module=model)(
             dummy_inputs,
             dummy_labels,
-            dummy_global_valid_tokens,
             extra_inputs,
             extra_kwargs,
         )

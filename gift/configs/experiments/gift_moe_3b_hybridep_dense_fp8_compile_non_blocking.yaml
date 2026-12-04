@@ -13,7 +13,9 @@ model:
       mla_moe:
         moe:
           experts:
-            token_dispatcher: {non_blocking_capacity_factor: 1.0}
+            token_dispatcher:
+              non_blocking_capacity_factor: 1.0
+              pad_multiple: 1
 
 # Fixed-capacity HybridEP has no valid FP8-expert gradient path yet. Dense
 # projections remain FP8; experts use BF16 so this recipe can run safely.

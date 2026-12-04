@@ -535,11 +535,7 @@ class BaseJob(ABC, BaseJobAssertor):
             return None
         if self.priority_class == "leads":
             return "leads"
-        if self._uses_team_qos():
-            return self._resolve_slurm_team()
-        if self.priority_class == "high":
-            return self.queue_name
-        return None
+        return self._resolve_slurm_team()
 
     def _resolve_gpu_type(self) -> Optional[str]:
         if self.gpu_type:
@@ -558,7 +554,7 @@ class BaseJob(ABC, BaseJobAssertor):
 
     def _resolve_allocation_name(self) -> Optional[str]:
         if self.region == "SR008":
-            if self.queue_name == "giga-audio":
+            if self.queue_name in ("giga-audio", "tmp-vision"):
                 return "alloc-giga-audio-h100-sr008"
             if self._is_tts_workspace():
                 return "alloc-sberdevices-gigatts-h100-sr008"
@@ -666,9 +662,7 @@ class BaseJob(ABC, BaseJobAssertor):
             self.queue_name = env_queue_name
             return env_queue_name
         elif self.submission_type == "slurm":
-            self.queue_name = (
-                self._resolve_slurm_team() if self._uses_team_qos() else None
-            )
+            self.queue_name = self._resolve_slurm_team()
         elif self.region == "SR006":
             self.queue_name = None
         elif self.region == "SR004":

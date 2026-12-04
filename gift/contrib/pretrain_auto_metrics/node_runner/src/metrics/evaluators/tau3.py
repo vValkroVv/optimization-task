@@ -9,6 +9,8 @@ from .tau2 import Tau2Evaluator
 
 
 class Tau3Evaluator(Tau2Evaluator):
+    PUBLISH_PARTIAL_METRICS = True
+
     def setup(
         self,
         autometric_runs_config: Tau3EvaluatorConfig,

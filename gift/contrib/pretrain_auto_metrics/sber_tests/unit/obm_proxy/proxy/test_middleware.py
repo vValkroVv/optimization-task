@@ -18,7 +18,9 @@ pytestmark = pytest.mark.unit
 
 def _app_with_metrics(metrics: ProxyMetrics) -> FastAPI:
     app = FastAPI()
-    app.add_middleware(MetricsMiddleware, metrics=metrics)
+    app.add_middleware(
+        MetricsMiddleware, metrics=metrics, egress_hosts=frozenset({"127.0.0.2"})
+    )
 
     @app.get("/work")
     async def work() -> JSONResponse:
@@ -29,6 +31,8 @@ def _app_with_metrics(metrics: ProxyMetrics) -> FastAPI:
         raise RuntimeError("boom")
 
     @app.get("/ready")
+    @app.get("/metrics/egress")
+    @app.get("/v1/sessions/s1")
     async def ready() -> JSONResponse:
         return JSONResponse(content={"ready": True})
 
@@ -52,11 +56,16 @@ class TestMetricsMiddleware:
         assert snap["routes"]["GET /work"]["4xx"] == 0
         assert snap["routes"]["GET /work"]["5xx"] == 0
 
-    def test_skips_health_paths(self):
+    @pytest.mark.parametrize(
+        "path",
+        ["/ready", "/metrics/egress", "http://127.0.0.2/v1/sessions/s1"],
+        ids=["health", "egress_metrics", "egress_per_session_path"],
+    )
+    def test_skips_health_and_egress_paths(self, path: str):
         metrics = ProxyMetrics()
         client = TestClient(_app_with_metrics(metrics))
 
-        response = client.get("/ready")
+        response = client.get(path)
         assert response.status_code == 200
 
         snap = metrics.snapshot()

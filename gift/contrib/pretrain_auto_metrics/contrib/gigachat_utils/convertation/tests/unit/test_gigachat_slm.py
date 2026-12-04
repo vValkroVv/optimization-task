@@ -851,4 +851,3 @@ class TestGigachatSLMRemoteCodeRoundtrip:
         assert torch.isfinite(logits).all()
         generated = model.generate(input_ids, attention_mask=attention_mask, max_new_tokens=3, do_sample=False, pad_token_id=0)
         assert generated.shape == (2, 9)
-

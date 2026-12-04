@@ -261,7 +261,12 @@ def test_hybridep_drops_before_transport_and_reports_requested_routes(
     ids = torch.tensor([0, 1]).expand(8, 2).clone()
     demand = torch.tensor([8, 8, 0, 0])
     dispatcher.dispatch(
-        torch.ones(8, 3), scores, ids, demand, score_before_experts=False
+        torch.ones(8, 3),
+        scores,
+        ids,
+        demand,
+        score_before_experts=False,
+        capacity_mask_T=torch.ones(8, dtype=torch.bool),
     )
     call = dispatcher._dispatch_tokens.call_args
     expected = torch.zeros(8, 2, dtype=torch.bool)

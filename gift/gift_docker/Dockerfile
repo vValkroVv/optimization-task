@@ -8,15 +8,17 @@ ARG TORCHTITAN_HOME=/home/user/torchtitan
 ARG CUDA_HOME=/usr/local/cuda
 ARG NVSHMEM_DIR=/home/user/nvshmem
 ARG NCCL_TESTS_REF=a0b82b2260cf5152b9f8c061bbf7eaf0ba096432
-ARG DEEPEP_BRANCH=hybrid-ep
-ARG DEEPEP_REF=1b8f467
+ARG DEEPEP_REF=91c269385d762c50a40c1f80cb675d1ad46799a2
 ARG CUDACHERRY_COMMIT=585bd50a641857ccae8b5ec691bb15791c9529e7
 ARG USE_CPP_20_STANDARD=1
+ARG NVIDIA_GDRCOPY=enabled
+ARG NVIDIA_IMEX_CHANNELS=0
 
 FROM ${BASE_IMAGE} AS base
 ARG CUDA_HOME
-ARG DEEPEP_BRANCH
 ARG DEEPEP_REF
+ARG NVIDIA_GDRCOPY
+ARG NVIDIA_IMEX_CHANNELS
 ARG NVSHMEM_DIR
 ARG TORCHTITAN_HOME
 ARG UV_TARGET
@@ -31,7 +33,6 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV CUDA_HOME=${CUDA_HOME} \
     CUDACHERRY_DISABLE_JIT=1 \
-    DEEPEP_BRANCH=${DEEPEP_BRANCH} \
     DEEPEP_REF=${DEEPEP_REF} \
     CUDACHERRY_COMMIT=${CUDACHERRY_COMMIT} \
     NVSHMEM_DIR=${NVSHMEM_DIR} \
@@ -47,8 +48,8 @@ ENV CUDA_HOME=${CUDA_HOME} \
     USER_HOME=${USER_HOME} \
     USER_NAME=${USER_NAME} \
     USER_UID=${USER_UID} \
-    NVIDIA_GDRCOPY=enabled \
-    NVIDIA_IMEX_CHANNELS=0 \
+    NVIDIA_GDRCOPY=${NVIDIA_GDRCOPY} \
+    NVIDIA_IMEX_CHANNELS=${NVIDIA_IMEX_CHANNELS} \
     USE_CPP_20_STANDARD=${USE_CPP_20_STANDARD}
 
 # Needed for non-login Docker RUN commands and runtime processes
@@ -154,7 +155,8 @@ RUN uv pip install \
         --no-deps \
         "${TORCHTITAN_HOME}/contrib/streaming"
 
-RUN apt-get update \
+RUN --mount=type=secret,id=ci_job_token,required=true,env=CI_JOB_TOKEN \
+    apt-get update \
     && apt-get install -y --no-install-recommends libnvidia-ml-dev \
     && NVSHMEM_PKG_DIR="$(python3 -c "import nvidia.nvshmem as n; print(n.__path__[0])")" \
     && test -d "${NVSHMEM_PKG_DIR}/lib" \
@@ -163,7 +165,9 @@ RUN apt-get update \
     && test -n "${HOST_LIB}" \
     && ln -sfn "$(basename "${HOST_LIB}")" "${NVSHMEM_PKG_DIR}/lib/libnvshmem_host.so" \
     && ln -sfn "${NVSHMEM_PKG_DIR}" "${NVSHMEM_DIR}" \
-    && git clone --branch "${DEEPEP_BRANCH}" https://github.com/deepseek-ai/DeepEP.git /tmp/DeepEP \
+    && git clone \
+        "https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ai.cloud.ru/gigallms/hybridep.git" \
+        /tmp/DeepEP \
     && cd /tmp/DeepEP \
     && git checkout "${DEEPEP_REF}" \
     && rm -f .use_nixl \

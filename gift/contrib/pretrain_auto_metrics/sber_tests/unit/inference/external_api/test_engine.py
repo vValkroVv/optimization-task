@@ -1,8 +1,10 @@
 import requests
 import pytest
 import sys
+from unittest.mock import Mock
 
 from node_runner.src.config_model import ExternalApiInferenceConfig
+from node_runner.src.inference import engine as inference_engine
 from node_runner.src.inference.external_api.engine import (
     ExternalApiEngine,
     ExternalApiProxyStartError,
@@ -183,14 +185,35 @@ class _FakeObmProxy:
     def __init__(self):
         self.api_port = 29999
         self.base_url = "http://127.0.0.1:29999"
+        self.metrics_dir = "/tmp/obm_proxy_metrics_test"
+        self.subprocess_manager = None
         self.started = False
         self.stopped = False
 
     def start(self):
         self.started = True
+        self.subprocess_manager = Mock()
+        self.subprocess_manager.is_alive.return_value = True
 
     def stop(self):
         self.stopped = True
+        self.subprocess_manager = None
+
+
+class _IdleScraper:
+    def __init__(self, log_profile, model_name, targets):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _no_egress_scraping(monkeypatch):
+    monkeypatch.setattr(inference_engine, "MetricsScraper", _IdleScraper)
 
 
 class TestExternalApiEngineLifecycle:
@@ -288,7 +311,7 @@ class TestExternalApiEngineLifecycle:
         assert engine.subprocess_manager.started is True
         assert engine.obm_proxy_manager is None
 
-    def test_stop_stops_obm_proxy_and_subprocess(self):
+    def test_stop_releases_the_api_proxy_and_close_also_stops_the_obm_proxy(self):
         engine = _engine(_config("openai", "https://api.openai.com"))
         engine.obm_proxy_manager = _FakeObmProxy()
         subprocess_manager = _FakeSubprocessManager([], None, None, "proxy")
@@ -296,9 +319,13 @@ class TestExternalApiEngineLifecycle:
 
         assert engine.stop() is None
 
-        assert engine.obm_proxy_manager.stopped is True
+        assert engine.obm_proxy_manager.stopped is False
         assert subprocess_manager.stopped is True
         assert engine.subprocess_manager is None
+
+        engine.close()
+
+        assert engine.obm_proxy_manager.stopped is True
 
     def test_stop_stops_subprocess_without_obm_proxy(self):
         engine = _engine(_config("openai", "https://api.openai.com"))
@@ -310,11 +337,11 @@ class TestExternalApiEngineLifecycle:
         assert subprocess_manager.stopped is True
         assert engine.subprocess_manager is None
 
-    def test_stop_without_subprocess_still_stops_obm_proxy(self):
+    def test_close_without_subprocess_still_stops_obm_proxy(self):
         engine = _engine(_config("openai", "https://api.openai.com"))
         engine.obm_proxy_manager = _FakeObmProxy()
 
-        assert engine.stop() is None
+        assert engine.close() is None
         assert engine.obm_proxy_manager.stopped is True
 
 
@@ -479,9 +506,11 @@ class TestExternalApiEngineAsSchedulerEngine:
 
         class _ObmProxy(_FakeObmProxy):
             def start(self):
+                super().start()
                 events.append("obm_start")
 
             def stop(self):
+                super().stop()
                 events.append("obm_stop")
 
         monkeypatch.setattr(
@@ -500,10 +529,8 @@ class TestExternalApiEngineAsSchedulerEngine:
         assert events == [
             "api_proxy_start",
             "obm_start",
-            "obm_stop",
             "api_proxy_stop",
             "api_proxy_start",
-            "obm_start",
             "obm_stop",
             "api_proxy_stop",
             "obm_stop",

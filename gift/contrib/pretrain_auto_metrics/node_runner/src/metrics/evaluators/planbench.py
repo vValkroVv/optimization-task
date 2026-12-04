@@ -11,6 +11,7 @@ from ...config_model import ModelInfoConfig, PlanbenchEvaluatorConfig
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS
 from ...subprocess_pool_runner import SubprocessPoolRunner
 
 _RESULT_FILENAME_BY_TASK: dict[str, str] = {
@@ -114,6 +115,7 @@ class PlanbenchEvaluator(MetricsEvaluator):
             autometrics_log_file=self.log_file,
             cwd=str(self.planbench_root),
             env=proc_env,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         ).run_all()
 
         if not any(self._result_path(d).is_file() for d in cfg.domains):

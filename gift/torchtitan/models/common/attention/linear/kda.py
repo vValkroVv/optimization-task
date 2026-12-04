@@ -8,10 +8,10 @@ lazily. RoPE unused.
 TODO: training path only (chunk mode; no SP/CP, no cache).
 """
 
+from typing import TypeAlias
+
 import torch
 from torch import nn
-
-from typing import TypeAlias
 
 from torchtitan.config.schema.models.common.attention.linear.kda import (
     KimiDeltaAttentionConfig,
@@ -20,9 +20,12 @@ from torchtitan.models.common.attention.const import AttentionMasksType
 from torchtitan.models.common.attention.linear.fla_custom_ops import kda_chunk_op
 from torchtitan.models.common.attention.linear.gated_delta import GatedDeltaAttention
 from torchtitan.models.common.attention.varlen_meta import (
+    VarlenMetadata,
     flatten_varlen_batch,
     unflatten_varlen_batch,
-    VarlenMetadata,
+)
+from torchtitan.protocols.optim import (
+    OptimParamSpec,
 )
 
 __all__ = ["KimiDeltaAttention"]
@@ -31,6 +34,16 @@ __all__ = ["KimiDeltaAttention"]
 class KimiDeltaAttention(GatedDeltaAttention):
     """Gating is a per-head-channel ``g`` and the output gate, both low-rank
     two-layer projections through ``head_v_dim``, plus a per-value-head ``beta``."""
+
+    optim_policies = (
+        OptimParamSpec("A_log", "adam"),
+        OptimParamSpec("dt_bias", "adam"),
+        OptimParamSpec("b_proj", "adam"),
+        OptimParamSpec("f_proj_in", "adam"),
+        OptimParamSpec("f_proj_out", "adam"),
+        OptimParamSpec("g_proj_in", "adam"),
+        OptimParamSpec("g_proj_out", "adam"),
+    )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = KimiDeltaAttentionConfig

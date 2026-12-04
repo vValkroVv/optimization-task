@@ -175,14 +175,14 @@ def _moe_sharding_config(*, enable_ep: bool, enable_sp: bool) -> ShardingConfig:
             "expert_bias_E": dense_param_placement(tp=Replicate()),
             "tokens_per_expert_E": _tokens_per_expert_placement(enable_ep=enable_ep),
         },
-        # token_mask is per-token and identical on every TP rank;
+        # Batch masks stay replicated across TP; the router aligns them to scores.
         in_src_shardings={
             "x_BLD": dense_activation_placement(tp=sp_layout),
-            "token_mask": dense_activation_placement(tp=Replicate()),
+            "batch_metadata": dense_activation_placement(tp=Replicate()),
         },
         in_dst_shardings={
             "x_BLD": dense_activation_placement(tp=moe_desired_input_layouts),
-            "token_mask": dense_activation_placement(tp=Replicate()),
+            "batch_metadata": dense_activation_placement(tp=Replicate()),
         },
         out_src_shardings=dense_activation_placement(
             tp=Shard(1) if enable_ep else Partial()
@@ -279,6 +279,7 @@ def set_moe_sharding_config(
         state_shardings=state_shardings,
         in_dst_shardings={
             "x_BLD": experts_in_layout,
+            "token_mask": experts_in_layout,
             "topk_scores_BLK": experts_in_layout,
             "topk_expert_ids_BLK": experts_in_layout,
             "num_local_tokens_per_expert_E": _tokens_per_expert_placement(
@@ -295,6 +296,7 @@ def set_moe_sharding_config(
                 # num_local_tokens_per_expert_E is routing metadata, but it is
                 # still a DTensor input to local_map and must have placements.
                 _tokens_per_expert_placement(enable_ep=enable_ep),
+                experts_in_layout,
             ),
         ),
     )

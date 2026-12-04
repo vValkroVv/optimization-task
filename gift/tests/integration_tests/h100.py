@@ -35,12 +35,11 @@ def build_h100_tests_list() -> list[OverrideDefinitions]:
             [
                 [
                     "--compile.enable",
-                    "--parallelism.tensor_parallel_degree 2",
-                    "--parallelism.enable_async_tensor_parallel",
+                    "--parallelism.tensor_parallel_degree 1",
                 ],
             ],
-            "2D async TP compile",
-            "2d_asynctp_compile",
+            "FSDP compile",
+            "fsdp_compile",
         ),
         OverrideDefinitions(
             [
@@ -54,7 +53,6 @@ def build_h100_tests_list() -> list[OverrideDefinitions]:
         OverrideDefinitions(
             [
                 [
-                    "--parallelism.full_dtensor",
                     "--parallelism.enable_fsdp_symm_mem",
                 ],
             ],

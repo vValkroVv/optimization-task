@@ -1,0 +1,169 @@
+config_version: 1
+# First 10 decoder layers and MTP from GOIDA 700B (ddc1d3100).
+imports:
+  - ../../../presets/init/gift_hybrid.yaml
+model:
+  label: goida_700b
+  config:
+    init:
+      conv:
+        weight: !replace {type: xavier_uniform}
+    type: gift_3_5
+    dim: 7168
+    vocab_size: 128256
+    rope: {type: complex, dim: 64, max_seq_len: 4096, theta: 100000.0}
+    norm: &norm {type: gated_rmsnorm, norm_backend: cute, eps: 1.0e-6, zero_centered: false}
+    lm_head: {type: unembedding, logit_softcap: 30.0}
+    hidden_z_loss_patterns:
+      'layers.*.post_attn_norm': &z {on: input, coef: 1.0e-7}
+      'layers.*.post_ffn_norm': *z
+    blocks:
+      gdn_dense: &dense
+        attention: &gdn
+          type: gdn
+          num_k_heads: 32
+          num_v_heads: 64
+          head_k_dim: 128
+          head_v_dim: 128
+          conv_size: 4
+          o_norm: {activation: sigmoid, eps: 1.0e-6, zero_centered: false}
+          o_norm_output_multiplier: 2.0
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: {<<: *norm, param_init: {weight: {type: zeros}}}
+        post_ffn_norm: *norm
+        feed_forward: {hidden_dim: 18432, swiglu_limit: 10.0}
+      mla_moe: &mla_moe
+        <<: *dense
+        feed_forward: null
+        attention: &mla
+          type: mla
+          n_heads: 64
+          gate: {}
+          q_norm: *norm
+          kv_norm: *norm
+          q_lora_rank: 1536
+          kv_lora_rank: 512
+          qk_nope_head_dim: 128
+          qk_rope_head_dim: 64
+          v_head_dim: 128
+          use_mla_scaling_factor: true
+        moe: &moe
+          experts:
+            num_experts: 256
+            hidden_dim: 2048
+            swiglu_limit: 10.0
+            token_dispatcher:
+              type: hybridep
+              pad_multiple: 128
+          router: {top_k: 8, score_func: sigmoid, route_norm: true, route_scale: 2.5}
+          shared_experts: {hidden_dim: 2048, swiglu_limit: 10.0}
+          router_aux_loss_coef: 0.0001
+          load_balance_strategy: adaptive
+          load_balance_coeff: 0.001
+      gdn_moe: &gdn_moe {<<: *mla_moe, attention: *gdn}
+      mla_moe_half: &mla_half {<<: *mla_moe, moe: &half {<<: *moe, load_balance_coeff: 0.0005}}
+      gdn_moe_half: &gdn_half {<<: *gdn_moe, moe: *half}
+      mtp: {<<: *dense, attention: *mla}
+    mtp:
+      layers: [{block: mtp}]
+    # Linear from 0.1 to 1 in 15000 * (layer_id + 1) / 64 batches.
+    layers:
+      - {<<: *dense, attn_residual_scale: &s0 {start_value: 0.1, warmup_steps: 234.375}, ffn_residual_scale: *s0}
+      - {<<: *dense, attn_residual_scale: &s1 {start_value: 0.1, warmup_steps: 468.75}, ffn_residual_scale: *s1}
+      - {<<: *dense, attn_residual_scale: &s2 {start_value: 0.1, warmup_steps: 703.125}, ffn_residual_scale: *s2}
+      - {<<: *mla_half, attn_residual_scale: &s3 {start_value: 0.1, warmup_steps: 937.5}, ffn_residual_scale: *s3}
+      - {<<: *gdn_half, attn_residual_scale: &s4 {start_value: 0.1, warmup_steps: 1171.875}, ffn_residual_scale: *s4}
+      - {<<: *gdn_half, attn_residual_scale: &s5 {start_value: 0.1, warmup_steps: 1406.25}, ffn_residual_scale: *s5}
+      - {<<: *gdn_half, attn_residual_scale: &s6 {start_value: 0.1, warmup_steps: 1640.625}, ffn_residual_scale: *s6}
+      - {<<: *mla_half, attn_residual_scale: &s7 {start_value: 0.1, warmup_steps: 1875.0}, ffn_residual_scale: *s7}
+      - {<<: *gdn_moe, attn_residual_scale: &s8 {start_value: 0.1, warmup_steps: 2109.375}, ffn_residual_scale: *s8}
+      - {<<: *gdn_moe, attn_residual_scale: &s9 {start_value: 0.1, warmup_steps: 2343.75}, ffn_residual_scale: *s9}
+
+dump_folder: outputs/perf_700b_crop_nopp_ep16_gfsdp2
+
+hf_assets_path: /mnt/nfs/07-share/models_templates/dclm-7b-128k_digit_tokenizer_FIM
+
+dataloader:
+  type: streaming_text
+  dataset:
+    streams:
+    - name: law
+      local: /mnt/nfs/07-share/pretrain-data/registries/tokenized_datasets/ready
+      split: legal_orginized_b524cb72
+      proportion: 0.178
+    epoch_size: 1062000000
+    fim_rates:
+      vanilla_fim: 0.1
+      inline_fim: 0.0
+      multiline_fim: 0.0
+      syntax_aware_fim: 0.0
+    shuffle: true
+    shuffle_algo: py1br
+    shuffle_seed: 2048
+    ncn_multiplier: 64
+    predownload: 100000
+    cache_limit: 256gb
+    enable_syntax_aware_fim: true
+  num_workers: 4
+  prefetch_factor: 1
+  persistent_workers: false
+  pin_memory: true
+  drop_last: true
+
+training:
+  seq_len: 4096
+  local_batch_size: 3
+  global_batch_size: 384
+  steps: 100
+
+parallelism:
+  fsdp_backend: gfsdp2
+  gfsdp_match_fsdp2_init: true
+  data_parallel_replicate_degree: 1
+  data_parallel_shard_degree: -1
+  fsdp_reshard_after_forward: always
+  expert_parallel_degree: 16
+  pipeline_parallel_degree: 1
+
+loss: {type: mtp, loss_weights: [0.1], num_chunks: 4}
+optimizer: {name: AdamW, lr: 0.00014, beta1: 0.9, beta2: 0.95, eps: 1.0e-20, weight_decay: 0.1}
+lr_scheduler: {warmup_steps: 2000, decay_ratio: 0.0}
+activation_checkpoint: {mode: full, preserve_rng_state: true}
+checkpoint: {enable: false}
+debug: {seed: 96, moe_force_load_balance: true}
+
+# Advance the layer-specific ProRes schedules without collecting production metrics.
+callbacks:
+  prores: {type: prores_warmup, emit_metrics: false}
+
+fp8:
+  dense_include_linear_layers: .*\.(w1|w2|w3|wo|o_proj|qkv_proj|z_proj)$
+  dense_use_shared_quantizer: true
+  dense_fused_swiglu_quant: true
+  sparse_use_grouped_gemm: true
+  sparse_deep_gemm_num_sms: 116
+  deep_gemm_warmup_on_start: true
+  sparse_fused_swiglu_quant: true
+compile:
+  enable: true
+  components:
+  - model
+  - loss
+  backend: inductor
+
+metrics:
+  enable_tensorboard: true
+  log_freq: 1
+
+profiler:
+  enable_profiling: true
+  profile_freq: 7
+  profiler_repeat: 1
+  profiler_warmup: 1
+  enable_memory_snapshot: true
+  memory_start_step: 1
+  memory_end_step: 5
+
+comm:
+  train_timeout_seconds: 1800

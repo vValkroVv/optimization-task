@@ -55,9 +55,9 @@ class MoECaptureConfig:
     asks for nothing is not collected -- see :attr:`requested`.
     """
 
-    # Over the batch-summed (E,) token histogram.
+    # Over the batch-summed (E,) token histogram, excluding physical padding.
     token_metrics: list[MetricConfig] = field(default_factory=list)
-    # Over the batch-averaged (E,) per-expert mean router score.
+    # Over the batch-averaged (E,) per-expert mean router score, excluding padding.
     score_metrics: list[MetricConfig] = field(default_factory=list)
     bias_metrics: list[MetricConfig] = field(default_factory=list)
     # L1-normalized token fraction per expert: one series per expert per layer.

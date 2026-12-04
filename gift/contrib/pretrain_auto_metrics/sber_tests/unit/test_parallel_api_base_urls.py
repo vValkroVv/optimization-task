@@ -62,7 +62,7 @@ def test_tau2_build_cli_run_uses_v1_api_bases():
     assert agent_args["api_base"] == f"{BASE_URL}/v1"
     assert user_args["api_base"] == f"{SECONDARY_BASE_URL}/v1"
     assert nl_args["api_base"] == f"{SECONDARY_BASE_URL}/v1"
-    assert agent_args["timeout"] == 21600
+    assert agent_args["timeout"] == 7200
 
 
 def test_forge_meta_override_uses_v1_api_bases():

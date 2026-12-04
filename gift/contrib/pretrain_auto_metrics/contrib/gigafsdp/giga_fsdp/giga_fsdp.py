@@ -530,6 +530,7 @@ class GigaFSDP(nn.Module):
         self._is_main_parameter_trainable = is_main_parameter_trainable(self._module)
 
         separate_module_metaparms : List[MetaParam] = []
+        stm_modules : list[SuperTensorModule] = []
         max_buffer_size = 0
         max_grad_buffer_size = 0
         sum_shards = 0
@@ -549,6 +550,7 @@ class GigaFSDP(nn.Module):
                 separate_module_metaparms.extend(layer_separate_module_metaparms)
             elif isinstance(module_, SuperTensorModule):
                 self._super_tensors.append(module_.super_tensor)
+                stm_modules.append(module_)
 
                 max_buffer_size = max(max_buffer_size, module_.super_tensor.weight_buffer_size)
                 max_grad_buffer_size = max(max_grad_buffer_size, module_.super_tensor.grad_buffer_size)
@@ -565,6 +567,13 @@ class GigaFSDP(nn.Module):
                                            module_.super_tensor.params_freezed,
                                            ParamBufferPrefix.FREEZED
                                            if self._is_main_parameter_trainable else ParamBufferPrefix.TRAINABLE)
+
+        self._setup_tied_modules(stm_modules)
+        sum_shards -= sum(st.shard_size for st in self._tied_secondary_to_primary)
+        for st in self._tied_secondary_to_primary:
+            st.shard.data = torch.empty(0, dtype=st.shard.dtype, device=st.shard.device)
+        if self._tied_secondary_to_primary:
+            torch.cuda.empty_cache()
 
         self._create_separate_module_super_tensor(separate_module_metaparms)
         # count of SuperTensors without optional layernorm_supertensor
@@ -709,9 +718,24 @@ class GigaFSDP(nn.Module):
         self._all_buffers = [buffer for buffer in self._all_buffers if buffer is not None]
 
         ## Assign buffers to SuperTensors
+        shard_offsets : dict[SuperTensor, Tuple[int, int]] = {}
         shard_buffer_offset = 0
         shard_buffer_offset_freezed = 0
-        for idx, module_ in enumerate(m for m in self._module.modules() if isinstance(m, SuperTensorModule)):
+        for module_ in stm_modules:
+            st = module_.super_tensor
+            if st in self._tied_secondary_to_primary:
+                continue
+            shard_offsets[st] = (shard_buffer_offset, shard_buffer_offset_freezed)
+            shard_buffer_offset += st.shard_size
+            shard_buffer_offset_freezed += st.shard_size_freezed
+        for st, primary_st in self._tied_secondary_to_primary.items():
+            shard_offsets[st] = (shard_offsets[primary_st][0], 0)
+
+        for idx, module_ in enumerate(stm_modules):
+            st = module_.super_tensor
+            is_tied_secondary = st in self._tied_secondary_to_primary
+            offset, offset_freezed = shard_offsets[st]
+
             module_.super_tensor.set_buffers(
                 self._weight_buffers[idx % len(self._weight_buffers)]
                 if self._zero_stage < 3 else self._weight_buffers[0],
@@ -724,15 +748,13 @@ class GigaFSDP(nn.Module):
             module_.super_tensor.set_weight_shard_buffers(
                     self._main_parameter_bit16,
                     self._freezed_parameter_bit16 if self._is_main_parameter_trainable else self._main_parameter_bit16,
-                    shard_buffer_offset,
-                    shard_buffer_offset_freezed,
-                    self._main_parameter
+                    offset,
+                    offset_freezed,
+                    self._main_parameter,
+                    copy_init=not is_tied_secondary,
                 )
 
             module_.init_layerwise_params(self._main_parameter, self._freezed_parameter)
-
-            shard_buffer_offset += module_.super_tensor.shard_size
-            shard_buffer_offset_freezed += module_.super_tensor.shard_size_freezed
 
             if bit32_acc_for_bit16_reduce_scatter:
                 module_.super_tensor.enable_bit32_acc_for_bit16_reduce_scatter()
@@ -740,8 +762,7 @@ class GigaFSDP(nn.Module):
         if self._float8_all_gather_on_experts:
             self._setup_fp8_expert_state()
 
-        self._setup_tied_modules()
-        self._init_tied_modules()
+        self._finalize_tied_modules()
 
         self._set_buffers_to_separate_module_super_tensor()
 
@@ -857,41 +878,101 @@ class GigaFSDP(nn.Module):
             )
             scale_offset += n
 
-    def _setup_tied_modules(self):
+    def _setup_tied_modules(self, stm_modules: list["SuperTensorModule"]):
         config = getattr(self._module, "config", None) # конфиг отсутствует в MultimodalModel, поэтому обращаемся к модулю напрямую
-        tied_modules_groups = getattr(config, "tied_modules_groups", []) # [[modules_group]]
-        tied_modules_names = {} # {"module_name": (modules_group,)}
-        self._tied_modules = defaultdict(list) # {(modules_group,): [module_]}
+        tied_modules_groups = getattr(config, "tied_modules_groups", None) or [] # [[modules_group]]
+
+        name_to_module = {module_.super_tensor.name: module_ for module_ in stm_modules}
+        if tied_modules_groups and len(name_to_module) != len(stm_modules):
+            names = [module_.super_tensor.name for module_ in stm_modules]
+            duplicates = sorted({n for n in names if names.count(n) > 1})
+            raise ValueError(
+                f"Wrapped module names must be unique to use tied_modules_groups, "
+                f"got duplicates: {duplicates}."
+            )
+
+        self._tied_groups : list[list["SuperTensorModule"]] = []
+        self._tied_secondary_to_primary : dict["SuperTensor", "SuperTensor"] = {}
 
         for modules_group in tied_modules_groups:
+            if len(set(modules_group)) != len(modules_group):
+                raise ValueError(f"Tied group {modules_group} lists a module twice.")
             for module_name in modules_group:
-                tied_modules_names[module_name] = tuple(modules_group)
+                if module_name not in name_to_module:
+                    raise ValueError(f"There is no SuperTensorModule called {module_name}.")
 
-        all_modules = {
-            module.super_tensor.name: module.flatten for module in self._module.modules() if isinstance(module, SuperTensorModule)
-        }
+            if len(modules_group) < 2:
+                if modules_group:
+                    logger.warning(
+                        f"Tied group {modules_group} has one member; put tied modules in the same group."
+                    )
+                continue
 
-        for module_name in tied_modules_names:
-            if module_name in all_modules:
-                modules_group = tied_modules_names[module_name]
-                flatten_module = all_modules[module_name]
-                self._tied_modules[modules_group].append(flatten_module)
-            else:
-                raise ValueError(f"There is no SuperTensorModule called {module_name}.")
+            if self.is_inference_mode:
+                logger.warning(f"Ignoring tied modules group {modules_group} in inference mode.")
+                continue
+            group_names = set(modules_group)
+            group = [m for m in stm_modules if m.super_tensor.name in group_names]
 
-    @torch.no_grad()
-    def _init_tied_modules(self):
-        for modules_group in self._tied_modules:
-            init_values = self._tied_modules[modules_group][0]
-            for flatten_module in self._tied_modules[modules_group][1:]:
-                flatten_module.copy_(init_values)
+            already_tied = {m.super_tensor for g in self._tied_groups for m in g}
+            primary_st = group[0].super_tensor
+            for module_ in group:
+                st = module_.super_tensor
+                if st in already_tied:
+                    raise ValueError(
+                        f"Tied module {st.name} appears in more than one tied group "
+                        f"or twice in the same group."
+                    )
+                already_tied.add(st)
+                if not st.is_trainable or st.shard_size_freezed != 0:
+                    raise ValueError(
+                        f"Tied module {st.name} must be fully trainable "
+                        f"({st.is_trainable=}, {st.shard_size_freezed=})."
+                    )
+                if st is primary_st:
+                    continue
 
-    @torch.no_grad()
-    def _sync_tied_modules(self):
-        for modules_group in self._tied_modules:
-            grad_values = torch.stack([flatten_module.grad for flatten_module in self._tied_modules[modules_group]], dim=0).sum(dim=0)
-            for flatten_module in self._tied_modules[modules_group]:
-                flatten_module.grad.copy_(grad_values)
+                if st._fsdp_process_group is not primary_st._fsdp_process_group:
+                    raise ValueError(
+                        f"Tied modules {primary_st.name} and {st.name} must share one "
+                        f"fsdp process group."
+                    )
+                if (st.shard_size, st.padded_numel) != (primary_st.shard_size, primary_st.padded_numel):
+                    raise ValueError(
+                        f"Tied modules {primary_st.name} "
+                        f"({primary_st.shard_size=}, {primary_st.padded_numel=}) and {st.name} "
+                        f"({st.shard_size=}, {st.padded_numel=}) must have identical shard layouts."
+                    )
+                if st.params_shapes != primary_st.params_shapes:
+                    raise ValueError(
+                        f"Tied modules {primary_st.name} {primary_st.params_shapes} and "
+                        f"{st.name} {st.params_shapes} must have identical param shapes."
+                    )
+                mp_pg = st._model_parallel_process_group
+                if mp_pg is not None and mp_pg.size() > 1 and (
+                    [p.split_type for p in st.params] != [p.split_type for p in primary_st.params]
+                ):
+                    raise ValueError(
+                        f"Tied modules {primary_st.name} "
+                        f"{[p.split_type.value for p in primary_st.params]} and {st.name} "
+                        f"{[p.split_type.value for p in st.params]} must have identical TP "
+                        f"split types when tensor parallelism is enabled."
+                    )
+                if st.is_fp8 or primary_st.is_fp8:
+                    raise ValueError(
+                        f"Tied modules {primary_st.name} and {st.name} cannot use fp8 all-gather."
+                    )
+                self._tied_secondary_to_primary[st] = primary_st
+            self._tied_groups.append(group)
+
+    def _finalize_tied_modules(self):
+        for group in self._tied_groups:
+            shared_rs_state = {"first_reduce_scatter": True}
+            for module_ in group:
+                module_.super_tensor.share_reduce_scatter_state(shared_rs_state)
+            primary_flatten = group[0].flatten
+            for module_ in group[1:]:
+                module_.register_parameter("flatten", primary_flatten)
 
     def _setup_meta_info(self):
         self._meta_info = {}
@@ -950,6 +1031,14 @@ class GigaFSDP(nn.Module):
 
         # add fields for optimizer convertation
         fill_optimizer_meta_info(self, special_process_group_fn=special_process_group_fn)
+
+        for key in (
+            MetaInfoKeys.TIED_SECONDARY_LAYER_NAMES,
+            MetaInfoKeys.TIED_PARAM_ALIASES,
+            MetaInfoKeys.OPTIMIZER_STATE_IDX_TO_LAYER_NAME,
+        ):
+            if key not in self._meta_info["meta_for_hash"]:
+                self._meta_info["meta_for_hash"].append(key)
 
         logger.info(f"meta_info: {self._meta_info}")
 
@@ -1075,8 +1164,6 @@ class GigaFSDP(nn.Module):
             comm_wait_event = torch.cuda.Event()
             comm_wait_event.record(self._comm_stream)
             comm_wait_event.wait()
-
-            self._sync_tied_modules()
 
             if self._is_main_parameter_trainable:
                 # for all types of fsdp(ep_fsdp)/tp(ep) groups we need to divide grad by basic fsdp group size,
@@ -1260,6 +1347,8 @@ class GigaFSDP(nn.Module):
         else: # multiple fsdp process groups
             for module in self._module.modules():
                 if isinstance(module, SuperTensorModule) and module.super_tensor.is_trainable:
+                    if module.super_tensor in self._tied_secondary_to_primary:
+                        continue
                     pg_kit_to_grad_list[module.pg_kit].append(module.flatten.grad)
 
         total_norm = 0
@@ -1312,6 +1401,26 @@ class GigaFSDP(nn.Module):
             assert torch.__future__.get_swap_module_params_on_conversion() == False, \
                 "Can't use swap_tensors while load GigaFSDP state_dict"
             module.has_ema_flag = any(key.endswith(EMA_SUFFIX) for key in state_dict.keys())
+
+            prefix = args[0] if args else kwargs.get("prefix", "")
+            first_seen : dict[tuple, Tuple[str, torch.Tensor]] = {}
+            for name, param in module.named_parameters(remove_duplicate=False):
+                key = f"{prefix}{name}"
+                value = state_dict.get(key)
+                if not isinstance(value, torch.Tensor):
+                    continue
+                view = (param.untyped_storage().data_ptr(), param.storage_offset(),
+                        tuple(param.shape), param.dtype)
+                if view not in first_seen:
+                    first_seen[view] = (key, value)
+                    continue
+                first_key, first_value = first_seen[view]
+                if first_value.shape != value.shape or not torch.equal(
+                        first_value, value):
+                    raise RuntimeError(
+                        f"Checkpoint values differ for tied weights {key} and {first_key}. "
+                        f"Make them identical or disable tied_modules_groups."
+                    )
         return load_state_dict_pre_hook
 
     def _get_load_state_dict_post_hook(self):
@@ -1673,7 +1782,8 @@ class SuperTensor:
 
         self.weight_reusable_buffer = None
         self.grad_reusable_buffer = None
-        self.first_reduce_scatter = True  # For ZeRO-2,3
+        self._first_reduce_scatter = True  # For ZeRO-2,3
+        self._tied_rs_state : Optional[dict] = None  # shared across a tied group
 
         # Set by metric_sampler's adapter; called with the full unsharded local gradient
         # buffer right before it is reduce-scattered across `_fsdp_process_group`.
@@ -1850,6 +1960,22 @@ class SuperTensor:
     def set_is_last_accumulation_step(self, is_last_accumulation_step):
         self._is_last_accumulation_step = is_last_accumulation_step
 
+    @property
+    def first_reduce_scatter(self) -> bool:
+        if self._tied_rs_state is not None:
+            return self._tied_rs_state["first_reduce_scatter"]
+        return self._first_reduce_scatter
+
+    @first_reduce_scatter.setter
+    def first_reduce_scatter(self, value: bool):
+        if self._tied_rs_state is not None:
+            self._tied_rs_state["first_reduce_scatter"] = value
+        else:
+            self._first_reduce_scatter = value
+
+    def share_reduce_scatter_state(self, state: dict):
+        self._tied_rs_state = state
+
     def set_buffers(self, weight_reusable_buffer, grad_reusable_buffer):
         assert self.weight_reusable_buffer is None, "attempt to set buffer for initialized supertensor"
         if self.is_fp8:
@@ -1918,17 +2044,18 @@ class SuperTensor:
             weight_freezed_shard_buffer : Optional[torch.Tensor],
             offset : int,
             offset_freezed : int,
-            fp32_shard_buffer : nn.Parameter
+            fp32_shard_buffer : nn.Parameter,
+            copy_init : bool = True,
         ):
         if self.params:
             # main_parameter
             old_shard = self.shard.data
             self.shard_offset = offset
             self.shard.data = weight_shard_buffer.narrow(0, offset, self.shard_size)
-            self.shard.data.copy_(old_shard)
+            if copy_init:
+                self.shard.data.copy_(old_shard)
 
-            # main_parameter_fp32
-            fp32_shard_buffer.data[offset : offset + self.shard_size] = old_shard
+                fp32_shard_buffer.data[offset : offset + self.shard_size] = old_shard
             assert fp32_shard_buffer.grad is not None, \
                 f"f{self.is_trainable=} for supertensor {self.name=}, but {fp32_shard_buffer.grad=}"
             self.fp32_grad_shard = fp32_shard_buffer.grad.narrow(0, offset, self.shard_size)

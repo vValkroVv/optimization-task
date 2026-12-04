@@ -226,3 +226,75 @@ class TestSecondaryPreset:
     def test_unknown_preset_raises(self):
         with pytest.raises(ValueError, match="unknown SGLang preset"):
             SglangInferenceConfig.for_secondary_preset("no-such-model", {})
+
+
+class TestTraceArgs:
+    def test_plain_sglang_adds_the_engine_to_the_dump(self):
+        args = _autometrics({"tp": 8, "enable_metrics": False}).inference.trace_args()
+
+        assert args["engine"] == "sglang"
+        assert args["tp-size"] == "8"
+        assert args["enable-metrics"] == "False"
+        assert "prefill-fraction" not in args
+
+    def test_pd_flattens_both_sides_and_keeps_the_fraction(self):
+        args = _autometrics(
+            {"prefill": {"tp": 8}, "decode": {"tp": 4}, "prefill_fraction": 0.25}
+        ).inference.trace_args()
+
+        assert args["engine"] == "sglang_pd"
+        assert args["prefill-fraction"] == "0.25"
+        assert args["prefill.tp-size"] == "8"
+        assert args["decode.tp-size"] == "4"
+        assert "prefill" not in args
+        assert "prefill.engine" not in args
+
+    def test_processor_fields_are_in_the_dump(self):
+        with_processor = _autometrics({"processor-path": "/p/proc"}).inference
+        without_processor = _autometrics({"tp": 8}).inference
+
+        assert with_processor.trace_args()["processor-path"] == "/p/proc"
+        assert "processor-path" not in without_processor.trace_args()
+        assert (
+            without_processor.trace_args()["processor-name"]
+            == "processors/GigaVisionProcessor"
+        )
+
+    def test_pd_sides_keep_their_processor(self):
+        args = _autometrics(
+            {"prefill": {"processor-path": "/p/proc"}, "decode": {}}
+        ).inference.trace_args()
+
+        assert args["prefill.processor-path"] == "/p/proc"
+        assert "decode.processor-path" not in args
+        assert args["decode.processor-name"] == "processors/GigaVisionProcessor"
+
+    @pytest.mark.parametrize(
+        "flag",
+        [
+            "api-key",
+            "api_key",
+            "hf-secret",
+            "auth-header",
+            "db-password",
+            "hf-token",
+            "hf_token",
+            "session-cookie",
+            "gitlab-credential",
+            "bearer",
+        ],
+    )
+    def test_secret_flags_are_masked(self, flag: str):
+        args = _autometrics({flag: "s3cr3t"}).inference.trace_args()
+
+        assert args[flag] == "***"
+        assert "s3cr3t" not in str(args)
+
+    @pytest.mark.parametrize(
+        ("flag", "value"),
+        [("tokenizer-path", "/tok"), ("max-total-tokens", "4096")],
+    )
+    def test_token_shaped_flags_are_not_secrets(self, flag: str, value: str):
+        args = _autometrics({flag: value}).inference.trace_args()
+
+        assert args[flag] == value

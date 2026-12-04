@@ -14,6 +14,10 @@ from torch import nn
 
 from torchtitan.config.schema.models.common.norms.gated_norm import GatedRMSNormConfig
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    DeclarativeOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = ["GatedRMSNorm"]
 
@@ -37,8 +41,14 @@ def _gated_rms_norm(
     return (n * gating_weight * gate).to(x.dtype)
 
 
-class GatedRMSNorm(Module):
+class GatedRMSNorm(Module, DeclarativeOptimSpec):
     """RMSNorm with a learned low-rank self-gate (standard or zero-centered)."""
+
+    optim_policies = (
+        OptimParamSpec("weight", "adam"),
+        OptimParamSpec("gate_up_weight", "adam"),
+        OptimParamSpec("gate_down_weight", "adam"),
+    )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = GatedRMSNormConfig
@@ -62,9 +72,7 @@ class GatedRMSNorm(Module):
             torch.empty(config.normalized_shape, config.gate_rank)
         )
 
-    def forward(
-        self, x: torch.Tensor, *, residual: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.norm_backend == "cute":
             # Form 1+w in fp32, before the kernel rounds tensor-core operands.
             weight = 1.0 + self.weight.float() if self.zero_centered else self.weight
@@ -75,9 +83,8 @@ class GatedRMSNorm(Module):
                 self.gate_down_weight,
                 eps=self.eps,
                 gating_weight=self.gating_weight,
-                residual=residual,
             )
-        output = _gated_rms_norm(
+        return _gated_rms_norm(
             x,
             self.weight,
             self.gate_up_weight,
@@ -86,4 +93,3 @@ class GatedRMSNorm(Module):
             gating_weight=self.gating_weight,
             zero_centered=self.zero_centered,
         )
-        return output if residual is None else residual + output

@@ -15,14 +15,21 @@ from ...config_model import (
     ModelInfoConfig,
 )
 from ...job_dispatcher import JD
+from ...job_dispatcher.cache_scores import LmmsEvalMetricsDirCacheBuilder
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...job_dispatcher.submetrics import JDMetricEntry
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
-from ...subprocess_manager import SubprocessManager, SubprocessManagerError
+from ...subprocess_manager import (
+    SHOOTER_TIMEOUT_SECONDS,
+    SubprocessManager,
+    SubprocessManagerError,
+)
 
 _PRESERVED_GIGAVISION_ENV = {"GIGAVISION_JOB_MODE", "GIGAVISION_JOB_RUN_ID"}
 _LATEST_MERGED_SHOOTER_VERSION = "latest-merged"
+_LMMS_EVAL_SUBMODULE = Path(__file__).resolve().parents[4] / "contrib" / "lmms-eval"
+_LMMS_EVAL_VERSION_FILE = _LMMS_EVAL_SUBMODULE.with_name("lmms-eval.version")
 
 
 class LmmsEvalEvaluator(MetricsEvaluator):
@@ -40,9 +47,10 @@ class LmmsEvalEvaluator(MetricsEvaluator):
         self._create_metrics_dir(artifacts_path, "lmms_eval")
         self.run_env = self._build_subprocess_env()
         self.lmms_eval_venv_python = autometric_runs_config.lmms_eval_venv_python
-        self.lmms_eval_version_file = autometric_runs_config.lmms_eval_version_file
+        self.shooter_version: str | None = None
         self.run_exports: dict[str, dict[str, Path]] = {}
         self._jd_metrics: dict[str, JDMetricEntry] = {}
+        self.cache_s3_paths: dict[str, str] = {}
         self.cmds_to_run = self._convert_raw_config_to_bash(
             autometric_runs_config,
             self.metrics_dir,
@@ -54,9 +62,30 @@ class LmmsEvalEvaluator(MetricsEvaluator):
     def run(self) -> None:
         Logger.info("Starting lmms-eval runs through gigavision-eval")
         self.autometrics_log_file = self.log_file
+        self._record_lmms_eval_version()
 
         for run_name, command in self.cmds_to_run.items():
             self._run_command(command, run_name)
+
+    def _record_lmms_eval_version(self) -> None:
+        if not (_LMMS_EVAL_SUBMODULE / "lmms_eval").is_dir():
+            raise RuntimeError(
+                f"lmms-eval submodule is not checked out at {_LMMS_EVAL_SUBMODULE}; "
+                "run `git submodule update --init contrib/lmms-eval`"
+            )
+        version_path = self.metrics_dir / "lmms_eval_version.txt"
+        command = [
+            self.lmms_eval_venv_python,
+            "-m",
+            "gigavision_eval.cli.main",
+            "jd",
+            "version",
+            "--output",
+            str(version_path),
+        ]
+        self._run_command(command, "Resolve lmms-eval version")
+        self.shooter_version = version_path.read_text(encoding="utf-8").strip()
+        Logger.info(f"lmms-eval version: {self.shooter_version}")
 
     def get_metrics(self) -> dict[str, float]:
         if self.metrics_dir is None:
@@ -87,6 +116,15 @@ class LmmsEvalEvaluator(MetricsEvaluator):
     def after_run(
         self, metrics: dict[str, float], uploaded: Optional[MeasurementUpload] = None
     ) -> None:
+        version_file = Path(self.metrics_dir) / "lmms_eval_version.txt"
+        self.cache_s3_paths = JD.upload_metrics_and_cache_scores(
+            make_builder=self.make_cache_scores_builder,
+            metrics_dir=Path(self.metrics_dir),
+            hf_checkpoint_path=self.hf_checkpoint_path,
+            shooter_name="lmms_eval",
+            version_file=str(version_file),
+            uploaded=uploaded,
+        )
         self._send_metrics_to_jd(metrics)
         tar_path = JD.tar_metrics_dir(
             self.metrics_dir, self.artifacts_path, type(self).__name__
@@ -94,6 +132,11 @@ class LmmsEvalEvaluator(MetricsEvaluator):
         JD.symlink_metrics_for_transfer(
             tar_path, self.hf_checkpoint_path, type(self).__name__
         )
+
+    def make_cache_scores_builder(
+        self, run_files: Optional[set[Path]] = None
+    ) -> LmmsEvalMetricsDirCacheBuilder:
+        return LmmsEvalMetricsDirCacheBuilder(Path(self.metrics_dir), run_files)
 
     def _convert_raw_config_to_bash(
         self,
@@ -118,6 +161,17 @@ class LmmsEvalEvaluator(MetricsEvaluator):
         for key in list(env):
             if key.startswith("GIGAVISION_") and key not in _PRESERVED_GIGAVISION_ENV:
                 env.pop(key, None)
+        env["LMMS_EVAL_VERSION_FILE"] = str(_LMMS_EVAL_VERSION_FILE)
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(
+                None,
+                [
+                    str(_LMMS_EVAL_SUBMODULE),
+                    str(_LMMS_EVAL_SUBMODULE / "packages" / "gigavision-eval" / "src"),
+                    env.get("PYTHONPATH"),
+                ],
+            )
+        )
         return env
 
     def _gigavision_eval_runs_to_bash_list(
@@ -281,6 +335,7 @@ class LmmsEvalEvaluator(MetricsEvaluator):
             None,
             run_name,
             env=self.run_env,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         sm.start()
         sm.wait_for_completion()
@@ -501,7 +556,10 @@ class LmmsEvalEvaluator(MetricsEvaluator):
         ):
             return
 
-        shooter_version = JD.get_shooter_version(self.lmms_eval_version_file)
+        shooter_version = self.shooter_version
+        if shooter_version is None:
+            Logger.warning("shooter_version is not set, skipping JD metrics send")
+            return
         body, step = JD.build_metrics_body(
             hf_checkpoint_path=self.hf_checkpoint_path,
             jd_metrics=self._jd_metrics,
@@ -519,6 +577,12 @@ class LmmsEvalEvaluator(MetricsEvaluator):
         )
         if cache_s3_path is not None:
             body["cache_s3_path"] = cache_s3_path
+
+        cache_dir_s3_path = (getattr(self, "cache_s3_paths", None) or {}).get(
+            "cache_dir_s3_path"
+        )
+        if cache_dir_s3_path:
+            body["cache_dir_s3_path"] = cache_dir_s3_path
 
         JD.save_metrics_json(body, step, self.metrics_dir)
         self._sync_jd_dataset_mapping(self._get_first_run_config_path())

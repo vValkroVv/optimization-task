@@ -232,6 +232,118 @@ def _flat_buffer_layouts_match(
     return True
 
 
+def _check_remapped_tied_values(
+    module_name: str,
+    module: GigaFSDP,
+    source_meta: Dict[str, Any],
+    target_meta: Dict[str, Any],
+    source_fqn_of: Dict[str, str],
+    model_state_dict: OrderedDict,
+) -> None:
+    aliases = target_meta.get(MetaInfoKeys.TIED_PARAM_ALIASES, {})
+    if not aliases:
+        return
+
+    source_param_layers = source_meta.get(MetaInfoKeys.PARAM_NAME_TO_LAYER_NAME, {})
+    local_mismatch = False
+    process_group = None
+    mismatch_names = []
+    checked_names = []
+
+    source_by_canonical = {
+        canonical_fqn(fqn): fqn for fqn in source_param_layers
+    }
+
+    def resolve_source_fqn(fqn: str) -> Optional[str]:
+        source_fqn = source_fqn_of.get(fqn)
+        if source_fqn is not None:
+            return source_fqn
+        if fqn in source_param_layers:
+            return fqn
+        return source_by_canonical.get(canonical_fqn(fqn))
+
+    def source_slice(fqn: str):
+        source_fqn = resolve_source_fqn(fqn)
+        if source_fqn is None or source_fqn not in source_param_layers:
+            return None, None
+        source_layer = source_param_layers[source_fqn]
+        try:
+            source_fqns, source_numels, _, _ = _flat_buffer_layout(source_meta, source_layer)
+        except (KeyError, IndexError):
+            return None, None
+        source = model_state_dict.get(f"{module_name}.{source_layer}")
+        if not isinstance(source, torch.Tensor):
+            return None, None
+        offsets = _parameter_offsets(source_fqns, source_numels)
+        if source_fqn not in offsets:
+            return None, None
+        offset, numel = offsets[source_fqn]
+        pg = _flat_buffer_process_group(module, source_layer)
+        rank = (
+            torch.distributed.get_rank(pg)
+            if torch.distributed.is_initialized()
+            else 0
+        )
+        local_start = rank * source.numel()
+        local_end = local_start + source.numel()
+        begin = max(offset, local_start)
+        end = min(offset + numel, local_end)
+        if begin >= end:
+            return source.new_empty(0), pg
+        return source.narrow(0, begin - local_start, end - begin), pg
+
+    for secondary, primary in aliases.items():
+        secondary_value, secondary_pg = source_slice(secondary)
+        primary_value, primary_pg = source_slice(primary)
+        if secondary_value is None or primary_value is None:
+            continue
+        if secondary_pg is not primary_pg:
+            raise RuntimeError(
+                f"Cannot validate tied checkpoint values for {secondary} and {primary}: "
+                "source buffers use different process groups."
+            )
+        if process_group is None:
+            process_group = primary_pg
+        elif process_group is not primary_pg:
+            raise RuntimeError(
+                "Cannot validate tied checkpoint values across multiple process groups."
+            )
+        checked_names.append((secondary, primary))
+        if secondary_value.numel() != primary_value.numel():
+            local_mismatch = True
+        else:
+            secondary_value = secondary_value.to(dtype=primary_value.dtype)
+            valid = (secondary_value != DUMMY_VALUE) & (primary_value != DUMMY_VALUE)
+            if not torch.equal(
+                secondary_value[valid],
+                primary_value[valid],
+            ):
+                local_mismatch = True
+                mismatch_names.append((secondary, primary))
+
+    if process_group is not None and torch.distributed.is_initialized() and process_group.size() > 1:
+        backend = torch.distributed.get_backend(process_group)
+        if backend == "nccl":
+            flag_device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            flag_device = primary_value.device if primary_value is not None else "cpu"
+        flag = torch.tensor(
+            [int(local_mismatch)],
+            dtype=torch.int32,
+            device=flag_device,
+        )
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=process_group)
+        local_mismatch = bool(flag.item())
+    if local_mismatch:
+        names = mismatch_names[0] if mismatch_names else (
+            checked_names[0] if checked_names else ("<unknown>", "<unknown>")
+        )
+        raise RuntimeError(
+            f"Checkpoint values differ for tied weights {names[0]} and {names[1]}. "
+            "Make them identical before migrating to a tied layout, or load weights only."
+        )
+
+
 def _flat_buffer_process_group(
     module: GigaFSDP, layer_name: str
 ) -> torch.distributed.ProcessGroup:
@@ -466,6 +578,15 @@ def _remap_flat_buffer(
     if any(".indexer." not in fqn for fqn in changed_fqns):
         return None
 
+    _check_remapped_tied_values(
+        module_name,
+        module,
+        source_meta,
+        target_meta,
+        source_fqn_of,
+        model_state_dict,
+    )
+
     process_group = _flat_buffer_process_group(module, target_layer_name)
 
     consumed = []
@@ -575,6 +696,26 @@ def _resolve_compatible_buffer_name(
     return candidate
 
 
+def _check_tied_value_matches(param: torch.Tensor,
+                              loaded_val: Optional[torch.Tensor],
+                              param_name: str,
+                              primary_name: str,
+                              missing_keys: List[str]) -> None:
+    if loaded_val is None:
+        log.error(f"Skipping {param_name}: state_dict value is None.")
+        missing_keys.append(param_name)
+        return
+    loaded_val = loaded_val.to(device=param.device, dtype=param.dtype)
+    keep_mask = loaded_val != DUMMY_VALUE  # dummies mark weights absent in the checkpoint
+    if torch.equal(param[keep_mask], loaded_val[keep_mask]):
+        return
+    max_diff = (param[keep_mask] - loaded_val[keep_mask]).abs().max().item()
+    raise RuntimeError(
+        f"Checkpoint values differ for tied weights {param_name} and {primary_name} "
+        f"(max |diff| = {max_diff:.3e}). Make them identical or disable tied_modules_groups."
+    )
+
+
 @torch.no_grad() # type: ignore
 def load_gigafsdp_model_state_dict(model: torch.nn.Module, model_state_dict: OrderedDict) -> Tuple[List[str], List[str]]:
     """ Upload gigafsdp sharded checkpoint. """
@@ -588,6 +729,7 @@ def load_gigafsdp_model_state_dict(model: torch.nn.Module, model_state_dict: Ord
         module_layout_transition = False
 
         local_state_dict = module.local_state_dict()
+        loaded_views: Dict[Tuple, str] = {}
         for param_name, param in local_state_dict.items():
             if "meta" in param_name:
                 continue
@@ -624,9 +766,19 @@ def load_gigafsdp_model_state_dict(model: torch.nn.Module, model_state_dict: Ord
                 module_layout_transition = True
             loaded_val = model_state_dict[source_param_name]
             if loaded_val is None:
-                log.error(f"Load gigafsdp model state dict: {module_param_name} is None in state_dict, skipping!")
+                log.error(f"Skipping {module_param_name}: state_dict value is None.")
                 missing_keys.append(module_param_name)
                 continue
+
+            view = (param.untyped_storage().data_ptr(), param.storage_offset(),
+                    tuple(param.shape), param.dtype)
+            primary_name = loaded_views.get(view)
+            if primary_name is not None:
+                _check_tied_value_matches(param, loaded_val,
+                                          module_param_name, primary_name, missing_keys)
+                continue
+            loaded_views[view] = module_param_name
+
             param_mask = _copy_with_dummy_mask(param, loaded_val)
             if param_mask.any():
                 log.info(
@@ -897,7 +1049,7 @@ def shard_layerwise_param_state(
     shard_size = meta[f'{param_group}_parameter_shard_bounaries'][meta_info_idx]
     total_numels = sum(meta[f'{param_group}_shards_numels'][meta_info_idx])
 
-    flat_padded_params = torch.cat(param_tensors + [torch.zeros(padded_numel - total_numels)])
+    flat_padded_params = torch.cat(param_tensors + [param_tensors[0].new_zeros(padded_numel - total_numels)])
     assert flat_padded_params.shape[0] == padded_numel, \
         f"Params count at layer {layer_name} != expected layer total numels." \
         f" {flat_padded_params.shape[0]=} != {padded_numel=}, expected {total_numels=}"
@@ -914,10 +1066,17 @@ def _shard_unflat_opt_state_dict(
     ranks_to_write: List[int],
     meta: Dict[str, Any],
     module_name: str = "model",
-    model_normalize_fqns: Optional[Callable] = None
+    model_normalize_fqns: Optional[Callable] = None,
+    prune_empty_param_groups: bool = False,
     ) -> List[OrderedDict]:
 
     optimizer_name = list(mono_opt_sd.keys())[0]
+    if optimizer_name == 'Muon' or 'muon_meta' in mono_opt_sd[optimizer_name]:
+        from .muon_checkpoint import shard_muon_optimizer
+        normalize = clean_param_name if model_normalize_fqns is None else lambda name: model_normalize_fqns(clean_param_name(name))
+        return [OrderedDict({optimizer_name: state}) for state in shard_muon_optimizer(
+            mono_opt_sd[optimizer_name], ranks_to_write, meta, shard_layerwise_param_state,
+            get_layer_meta_info_idx, normalize)]
     layer_name_to_optimizer_state_idx = {v : k for k, v in meta[MetaInfoKeys.OPTIMIZER_STATE_IDX_TO_LAYER_NAME].items()}
     
     if model_normalize_fqns is None:
@@ -976,10 +1135,100 @@ def _shard_unflat_opt_state_dict(
             for idx in range(len(ranks_to_write)):
                 shard_opt_state_dicts[idx][optimizer_name]['state'][state_idx][moment_name] = shards[idx]
 
+    tied_secondary_layer_names = set(meta.get(MetaInfoKeys.TIED_SECONDARY_LAYER_NAMES, []))
+
+    def same_optimizer_value(left, right):
+        if torch.is_tensor(left) or torch.is_tensor(right):
+            return (
+                torch.is_tensor(left)
+                and torch.is_tensor(right)
+                and left.dtype == right.dtype
+                and left.shape == right.shape
+                and torch.equal(left, right)
+            )
+        if isinstance(left, dict) or isinstance(right, dict):
+            return (
+                isinstance(left, dict)
+                and isinstance(right, dict)
+                and left.keys() == right.keys()
+                and all(same_optimizer_value(left[key], right[key]) for key in left)
+            )
+        if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+            return (
+                isinstance(left, type(right))
+                and len(left) == len(right)
+                and all(same_optimizer_value(a, b) for a, b in zip(left, right))
+            )
+        return left == right
+
+    def validate_tied_optimizer_states():
+        aliases = meta.get(MetaInfoKeys.TIED_PARAM_ALIASES, {})
+        if not aliases:
+            return
+        source_groups = mono_opt_sd[optimizer_name]['param_groups']
+        group_by_name = {}
+        for group_idx, group in enumerate(source_groups):
+            for param_name in group.get('params', []):
+                if not isinstance(param_name, str):
+                    continue
+                normalized = normalizer_fn(param_name)
+                previous = group_by_name.setdefault(normalized, group_idx)
+                if previous != group_idx:
+                    raise ValueError(
+                        f"Tied optimizer parameter {param_name} appears in multiple groups."
+                    )
+
+        state_by_name = {
+            normalizer_fn(param_name): state
+            for param_name, state in mono_opt_sd[optimizer_name]['state'].items()
+            if isinstance(param_name, str)
+        }
+
+        def find_name(fqn, values):
+            candidates = [normalizer_fn(f"{module_name}.{fqn}"), normalizer_fn(fqn)]
+            matches = [candidate for candidate in candidates if candidate in values]
+            if not matches:
+                return None
+            return matches[0]
+
+        for secondary, primary in aliases.items():
+            secondary_name = find_name(secondary, group_by_name)
+            primary_name = find_name(primary, group_by_name)
+            if secondary_name is None and primary_name is None:
+                continue
+            if secondary_name is None and primary_name is not None:
+                continue
+            if primary_name is None:
+                raise ValueError(
+                    f"Tied optimizer state has secondary {secondary} but no primary {primary}."
+                )
+            if group_by_name[secondary_name] != group_by_name[primary_name]:
+                raise ValueError(
+                    f"Tied optimizer parameters {secondary} and {primary} must share an optimizer group."
+                )
+
+            secondary_state = state_by_name.get(secondary_name)
+            primary_state = state_by_name.get(primary_name)
+            if secondary_state is None and primary_state is None:
+                continue
+            if secondary_state is None or primary_state is None:
+                raise ValueError(
+                    f"Optimizer state is missing for one of tied weights {secondary} and {primary}."
+                )
+            if not same_optimizer_value(secondary_state, primary_state):
+                raise ValueError(
+                    f"Optimizer states differ for tied weights {secondary} and {primary}; "
+                    "load weights only or explicitly migrate the optimizer state."
+                )
+
+    validate_tied_optimizer_states()
+
+    emptied_group_idxs = []
     for group_idx in range(len(mono_opt_sd[optimizer_name]['param_groups'])):
-        group_params = [ param for param in mono_opt_sd[optimizer_name]['param_groups'][group_idx]['params'] if param.startswith(module_name) ]
+        group_params_all = [ param for param in mono_opt_sd[optimizer_name]['param_groups'][group_idx]['params'] if param.startswith(module_name) ]
         layer_names = []
-        for param in group_params:
+        group_params = []
+        for param in group_params_all:
             param_name_wo_module = param[len(module_name) + 1 :]
             if param_name_wo_module not in param_name_to_layer_name:
                 raise KeyError(
@@ -989,17 +1238,46 @@ def _shard_unflat_opt_state_dict(
                     f'compatible with the checkpoint. Can\'t shard '
                     f'optimizer state.'
                 )
-            layer_names.append(param_name_to_layer_name[param_name_wo_module])
+            layer_name = param_name_to_layer_name[param_name_wo_module]
+            if layer_name in tied_secondary_layer_names:
+                log.info(f'Dropping tied-secondary optimizer state: {param} ({layer_name}).')
+                continue
+            layer_names.append(layer_name)
+            group_params.append(param)
+
+        if not group_params:
+            if group_params_all:
+                if prune_empty_param_groups:
+                    emptied_group_idxs.append(group_idx)
+                    log.warning(f'Pruning optimizer group {group_idx}: only tied secondaries {group_params_all}.')
+                else:
+                    log.warning(
+                        f'Keeping empty optimizer group {group_idx} for positional compatibility. '
+                        f'Keep it in the optimizer config or set prune_empty_param_groups=True.'
+                    )
+            continue
 
         current_layer_name, current_param_names = layer_names[0], [group_params[0]]
         for layer_name, param_name in zip(layer_names[1:], group_params[1:]):
             if layer_name != current_layer_name:
                 create_state(current_layer_name, current_param_names, group_idx)
-                current_layer_name, current_param_names = layer_name, [param_name]                
+                current_layer_name, current_param_names = layer_name, [param_name]
             else:
                 current_param_names.append(param_name)
 
         create_state(current_layer_name, current_param_names, group_idx)
+
+    missing_layers = set(layer_name_to_optimizer_state_idx) - visited_layer_names
+    if missing_layers:
+        raise RuntimeError(
+            f"Checkpoint has no optimizer state for layers {sorted(missing_layers)}. "
+            f"For former tied secondaries, keep tied_modules_groups enabled or "
+            f"replicate the primary's optimizer state before converting."
+        )
+
+    for group_idx in reversed(emptied_group_idxs):
+        for shard_opt_state_dict in shard_opt_state_dicts:
+            del shard_opt_state_dict[optimizer_name]['param_groups'][group_idx]
 
     return shard_opt_state_dicts
 
@@ -1009,21 +1287,25 @@ def shard_unflat_opt_state_dict(
     ranks_to_write: List[int],
     meta: Dict[str, Any],
     module_name: str = "model",
-    model_normalize_fqns: Optional[Callable] = None
+    model_normalize_fqns: Optional[Callable] = None,
+    prune_empty_param_groups: bool = False,
     ) -> List[OrderedDict]:
-    
+
     if MetaInfoKeys.PARAMS_MAPPING in meta:
-        return legacy_shard_unflat_opt_state_dict(mono_opt_sd, 
-                                                  ranks_to_write, 
+        if any(name == 'Muon' or 'muon_meta' in state for name, state in mono_opt_sd.items()):
+            raise ValueError('Legacy GigaFSDP metadata cannot shard Muon optimizer state; load weights only')
+        return legacy_shard_unflat_opt_state_dict(mono_opt_sd,
+                                                  ranks_to_write,
                                                   meta,
                                                   module_name,
                                                   model_normalize_fqns)
     else:
-        return _shard_unflat_opt_state_dict(mono_opt_sd, 
-                                            ranks_to_write, 
+        return _shard_unflat_opt_state_dict(mono_opt_sd,
+                                            ranks_to_write,
                                             meta,
                                             module_name,
-                                            model_normalize_fqns)
+                                            model_normalize_fqns,
+                                            prune_empty_param_groups=prune_empty_param_groups)
 
 
 def _model_config_get(config: Any, key: str, default: Any = False) -> Any:
@@ -1031,6 +1313,63 @@ def _model_config_get(config: Any, key: str, default: Any = False) -> Any:
     if isinstance(config, dict):
         return config.get(key, default)
     return getattr(config, key, default)
+
+
+def convert_monolith_expert_kernel_if_needed(
+    mono_sd: OrderedDict,
+    mono_model_sd: OrderedDict,
+    mono_opt_sd: Optional[Dict[str, Any]],
+    *,
+    model_config: Union[Dict[str, Any], Any],
+) -> Optional[Tuple[str, str]]:
+    """Permute MoE expert weights / Adam moments of a monolith checkpoint trained with a
+    different MoE kernel (``moe_impl``) than the target model (ggemm <-> sonic), in place.
+    Rewrites ``moe_impl`` / ``use_new_expert_weight_layout`` in the checkpoint HF config."""
+    from .moe_expert_layout import (
+        LAYOUT_KEY,
+        convert_monolith_state_for_expert_kernel,
+        declared_expert_weight_layout,
+        expert_dims_from_config,
+        language_model_config_content,
+        plan_expert_kernel_conversion,
+    )
+
+    try:
+        content = mono_sd['state']['integrations']['huggingface']['model']['config']['content']
+    except (KeyError, TypeError):
+        return None
+    lm_content = language_model_config_content(content)
+    if lm_content is None:
+        return None
+
+    ckpt_moe_impl = lm_content.get("moe_impl")
+    model_moe_impl = _model_config_get(model_config, "moe_impl", None)
+    model_new_layout = bool(_model_config_get(model_config, "use_new_expert_weight_layout", False))
+    model_native_sonic = bool(_model_config_get(model_config, "use_native_sonic_layout", False))
+    plan = plan_expert_kernel_conversion(
+        ckpt_moe_impl, model_moe_impl,
+        ckpt_use_new_expert_weight_layout=bool(lm_content.get("use_new_expert_weight_layout", False)),
+        model_use_new_expert_weight_layout=model_new_layout,
+        ckpt_use_native_sonic_layout=bool(lm_content.get("use_native_sonic_layout", False)),
+        model_use_native_sonic_layout=model_native_sonic,
+        ckpt_declared_layout=declared_expert_weight_layout(lm_content),
+        model_declared_layout=_model_config_get(model_config, LAYOUT_KEY, None),
+    )
+    if plan is None:
+        return None
+
+    hidden_size, intermediate_size = expert_dims_from_config(lm_content)
+    src_layout, dst_layout = plan
+    log.info(f"Checkpoint moe_impl={ckpt_moe_impl}, model moe_impl={model_moe_impl}: converting expert weights"
+             f"{' and optimizer moments' if mono_opt_sd else ''} {src_layout} -> {dst_layout}")
+    convert_monolith_state_for_expert_kernel(
+        mono_model_sd, mono_opt_sd, src_layout, dst_layout,
+        hidden_size=hidden_size, intermediate_size=intermediate_size)
+    lm_content["moe_impl"] = model_moe_impl
+    lm_content["use_new_expert_weight_layout"] = model_new_layout
+    lm_content[LAYOUT_KEY] = dst_layout
+    lm_content["use_native_sonic_layout"] = model_native_sonic
+    return plan
 
 
 def shard_checkpoint(*,
@@ -1044,19 +1383,32 @@ def shard_checkpoint(*,
     ranks_to_write: Optional[List] = None,
     load_strict: bool = False,
     model_normalize_fqns: Optional[Callable] = None,
-    add_hash_to_state_dict_fn: Optional[Callable] = None
+    add_hash_to_state_dict_fn: Optional[Callable] = None,
+    prune_empty_param_groups: bool = False,
 ):
     """Convert monolith checkpoint to sharded one.
 
     Args:
         weights_only (bool, optional): Whether to shard only model weight or optimizer
             state as well. Default: ``False``.
+        prune_empty_param_groups (bool, optional): Drop optimizer param groups that
+            became empty because all their params were tied secondaries (their state
+            lives under the primary). Enable when the new run's optimizer config no
+            longer declares such a group; keep disabled to preserve the group
+            positionally. Default: ``False``.
     """
     mono_sd = torch.load(checkpoint_path, 
                          map_location='cpu', 
                          mmap=True,
                          weights_only=False,)
     mono_model_sd = mono_sd['state'].pop('model')
+
+    has_optimizer = OPTIMIZERS_FIELD in mono_sd["state"]
+    if has_optimizer:
+        mono_opt_sd = mono_sd['state'].pop(OPTIMIZERS_FIELD)
+
+    convert_monolith_expert_kernel_if_needed(
+        mono_sd, mono_model_sd, mono_opt_sd if has_optimizer else None, model_config=model_config)
 
     new_expert_layout_flag_from_model = _model_config_get(
         model_config, "use_new_expert_weight_layout", False)
@@ -1074,10 +1426,6 @@ def shard_checkpoint(*,
     if start_from_sf_checkpoint_in_old_expert_weight_layout and new_expert_layout_flag_from_model:
         raise RuntimeError("While loading checkpoint from shards, it's not allowed " +
             "to load checkpoint for new layout model from old layout!")
-
-    has_optimizer = OPTIMIZERS_FIELD in mono_sd["state"]
-    if has_optimizer:
-        mono_opt_sd = mono_sd['state'].pop(OPTIMIZERS_FIELD)
 
     if not has_optimizer and OPTIMIZERS_FIELD in gigafsdp_state_dict['state']:
         gigafsdp_state_dict['state'].pop(OPTIMIZERS_FIELD)
@@ -1104,11 +1452,12 @@ def shard_checkpoint(*,
             assert module_name == "model", (
                 "Gigafsdp now support only one trainable nn.Module - 'model' optimizer sharding"
             )
-            shard_opts = shard_unflat_opt_state_dict(mono_opt_sd, 
-                                                     ranks_to_write, 
-                                                     meta, 
+            shard_opts = shard_unflat_opt_state_dict(mono_opt_sd,
+                                                     ranks_to_write,
+                                                     meta,
                                                      module_name=module_name,
-                                                     model_normalize_fqns=model_normalize_fqns)
+                                                     model_normalize_fqns=model_normalize_fqns,
+                                                     prune_empty_param_groups=prune_empty_param_groups)
 
     sharded_state_dicts = [copy.copy(mono_sd) for _ in ranks_to_write]
 

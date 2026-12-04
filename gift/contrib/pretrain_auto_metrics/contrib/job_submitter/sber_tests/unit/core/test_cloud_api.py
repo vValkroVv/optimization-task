@@ -2,9 +2,10 @@ import pytest
 import requests
 
 from job_submitter.core.backends import CloudBackend
-from job_submitter.core.cloud_api import CLOUD_API_ENV, CloudApi
+from job_submitter.core.cloud_api import CLOUD_API_ENV, CloudApi, CloudJobReference
 from job_submitter.core.job_config import JobTemplate
 from job_submitter.core.job_kill import CloudKillBackend
+from job_submitter.infrastructure.mlspace.job_handle import GatewayJobHandle
 from sber_tests.test_support.mlspace import API_URL, FakeHttp, set_mlspace_env
 
 pytestmark = pytest.mark.unit
@@ -85,3 +86,29 @@ def test_public_kill_deletes_job(public_http):
         CloudKillBackend().kill("lm-mpi-job-1", "SR008") == 'Job "lm-mpi-job-1" deleted'
     )
     assert public_http.calls[-1][:2] == ("DELETE", f"{API_URL}/jobs/lm-mpi-job-1")
+
+
+def test_public_attach_uses_saved_region_without_submitting(public_http, monkeypatch):
+    monkeypatch.setenv(CLOUD_API_ENV, "gateway")
+    reference = CloudJobReference("existing-job", "SR006", CloudApi.PUBLIC)
+
+    handle = CloudBackend.attach(reference)
+
+    assert handle.job_name == "existing-job"
+    assert public_http.calls == []
+    assert handle.status() == "Job status=Pending"
+    method, url, headers, _ = public_http.calls[0]
+    assert (method, url, headers["x-region"]) == (
+        "GET",
+        f"{API_URL}/jobs/existing-job",
+        "SR006",
+    )
+
+
+def test_gateway_attach_uses_saved_api_instead_of_environment(public_http):
+    reference = CloudJobReference("existing-job", "SR006", CloudApi.GATEWAY)
+
+    handle = CloudBackend.attach(reference)
+
+    assert handle == GatewayJobHandle("existing-job", "SR006")
+    assert public_http.calls == []

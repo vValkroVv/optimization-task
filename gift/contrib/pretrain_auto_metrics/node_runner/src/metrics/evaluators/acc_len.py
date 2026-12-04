@@ -14,7 +14,7 @@ from ...job_dispatcher import JD
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import EVALUATED, MetricsEvaluator, Stage
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 ACC_LEN_VERSION_FILE = "/home/user/sglang_version.txt"
 FLUSH_TIMEOUT_S = 300
@@ -115,6 +115,7 @@ class AccLenEvaluator(MetricsEvaluator):
             None,
             f"acc_len_{dataset.name}",
             env=self._build_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         subprocess_manager.start()
         subprocess_manager.wait_for_completion()

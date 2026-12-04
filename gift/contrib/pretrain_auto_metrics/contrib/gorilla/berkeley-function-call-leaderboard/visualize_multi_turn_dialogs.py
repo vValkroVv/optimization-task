@@ -137,21 +137,21 @@ def load_score_by_id(score_path: Path) -> dict[str, dict]:
     Returns id -> { 'correct': bool, 'reason': str | None }.
     """
     out: dict[str, dict] = {}
-    text = score_path.read_text(encoding="utf-8")
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        o = json.loads(line)
-        tid = o.get("id")
-        if not tid:
-            continue
-        valid = o.get("valid")
-        is_correct = valid is True
-        reason: str | None = None
-        if not is_correct:
-            reason = format_score_error(o.get("error"))
-        out[str(tid)] = {"correct": is_correct, "reason": reason}
+    with score_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            tid = o.get("id")
+            if not tid:
+                continue
+            valid = o.get("valid")
+            is_correct = valid is True
+            reason: str | None = None
+            if not is_correct:
+                reason = format_score_error(o.get("error"))
+            out[str(tid)] = {"correct": is_correct, "reason": reason}
     return out
 
 
@@ -560,18 +560,18 @@ def main() -> None:
         score_by_id = load_score_by_id(score_path)
 
     rows: list[dict] = []
-    text = src.read_text(encoding="utf-8")
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        o = json.loads(line)
-        rows.append(
-            {
-                "id": o.get("id", "?"),
-                "messages": extract_dialog_messages(o.get("inference_log")),
-            }
-        )
+    with src.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            rows.append(
+                {
+                    "id": o.get("id", "?"),
+                    "messages": extract_dialog_messages(o.get("inference_log")),
+                }
+            )
 
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(build_html(src, rows, score_by_id, score_path), encoding="utf-8")

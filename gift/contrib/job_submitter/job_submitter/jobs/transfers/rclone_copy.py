@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from job_submitter.core.job_config import JobTemplate
 from job_submitter.jobs.slurm_cpu import SlurmCpuJob
@@ -20,7 +20,9 @@ class RcloneCopyJob(SlurmCpuJob):
 
     source_path: str
     destination_path: str
+    rclone_config: str | None = None
     delete_on_success: bool = False
+    exclude: list[str] = field(default_factory=list)
     on_success_callback: str | None = None
     script: str = ""
     cpus_per_task: int = 4
@@ -29,11 +31,17 @@ class RcloneCopyJob(SlurmCpuJob):
 
     def to_config(self) -> JobTemplate:
         if not self.script:
+            rclone_config = (
+                (self.rclone_config or "").strip()
+                or self.extra_env.get("RCLONE_CONFIG", "").strip()
+                or resolve_rclone_config(self.region)
+            )
             self.script = build_copy_script(
                 self.source_path,
                 self.destination_path,
-                resolve_rclone_config(self.region),
+                rclone_config,
                 delete_on_success=self.delete_on_success,
+                exclude=self.exclude,
             )
             if self.on_success_callback:
                 self.script += f" && {self.on_success_callback}"

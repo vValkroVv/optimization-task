@@ -19,7 +19,6 @@ servers: list["_Server"] = []
 
 
 class _Server:
-
     def __init__(self, config):
         self.config = config
         self.should_exit = False

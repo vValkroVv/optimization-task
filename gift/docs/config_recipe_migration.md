@@ -178,7 +178,7 @@ pre-submit validation because their gradient path is unsupported.
 | `llama3_8b` | Experiment: `llama3_8b.yaml` |
 | `llama3_70b` | Model preset only: `llama3/70b.yaml`; training recipe not migrated. |
 | `llama3_405b` | Model preset only: `llama3/405b.yaml`; training recipe not migrated. |
-| `sft_debugmodel` | Experiment: `sft_llama3_debug.yaml` |
+| `sft_debugmodel` | HF chat SFT experiment removed. For supported streaming SFT, see [SFT](sft.md). |
 
 ## models/llama4
 
@@ -205,7 +205,7 @@ pre-submit validation because their gradient path is unsupported.
 | `qwen3_debugmodel_fused_qkv` | Experiment: `qwen3_debug_fused_qkv.yaml` |
 | `qwen3_moe_debug` | Experiment: `qwen3_moe_debug.yaml` |
 | `qwen3_moe_debug_ep` | No corresponding YAML experiment migrated. |
-| `sft_qwen3_8b_math` | Experiment: `sft_qwen3_8b_math.yaml` |
+| `sft_qwen3_8b_math` | HF chat SFT experiment removed. For supported streaming SFT, see [SFT](sft.md). |
 
 ## models/qwen3_vl
 

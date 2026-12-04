@@ -2,35 +2,41 @@ task: gigalegal_qa_consistency
 dataset_path: ai-sage/gigalegal
 dataset_kwargs:
   data_files:
-    train: QA_consistency.json
+    train: QA_consistency.fit_4k.json
 
-validation_split: train
+test_split: train
+process_docs: !function utils.process_qa_consistency
 
 output_type: generate_until
-  
-doc_to_text: "Ты — эксперт по юриспруденции.\nЗадача: определить, ОТВЕЧАЕТ ли данный \"Ответ\" на данный \"Вопрос\".\n\nКритерии:\n- \"Да\": ответ содержит информацию, которая по сути отвечает на вопрос (полностью или частично, по теме).\n- \"Нет\": ответ не отвечает на вопрос (нерелевантен, уходит от вопроса, отвечает на другое, или не содержит нужной информации).\n\nВопрос:\n{{question}}\n\nОтвет:\n{{response}}\n\nОтветь СТРОГО одним словом: Да или Нет.\nНе добавляй никаких пояснений, знаков, пробелов или переводов строки."
 
+description: "Ты — эксперт по юриспруденции. Определи, отвечает ли данный ответ на данный вопрос.\n- \"Да\": ответ содержит информацию, которая по сути отвечает на вопрос (полностью или частично, по теме).\n- \"Нет\": ответ не отвечает на вопрос (нерелевантен, уходит от вопроса, отвечает на другое или не содержит нужной информации).\n\n"
+doc_to_text: "Вопрос:\n{{question}}\n\nОтвет на вопрос:\n{{response}}\n\nОтвечает ли ответ на вопрос?\nОтвет:"
 doc_to_target: "{{answer}}"
 repeats: 1
-num_fewshot: 0
+
+num_fewshot: 4
+fewshot_config:
+  sampler: first_n
+  samples: !function utils.qa_consistency_fewshot
+
 generation_kwargs:
   until:
+    - "\n"
     - "</s>"
     - "<|im_end|>"
     - "<|eot_id|>"
-  max_gen_toks: 10
+  max_gen_toks: 5
   do_sample: false
   temperature: 0
   top_p: 0.95
 
 filter_list:
-  - name: extract_yes_no_k
+  - name: extract
     filter:
       - function: regex
         regex_pattern: '(?is)\b(Да|Нет)\b'
       - function: take_first_k
         k: 1
-
 
 process_results: !function utils.process_results_passk
 metric_list:
@@ -38,7 +44,5 @@ metric_list:
     aggregation: mean
     higher_is_better: true
 
-    
-
 metadata:
-  version: 1.0
+  version: 2.0

@@ -5,7 +5,10 @@ The decode checks each such reset against the class at the reset's parent path.
 
 import pytest
 
-from tests.unit_tests.config_helpers import decode_document
+from tests.unit_tests.config_helpers import (
+    decode_document,
+    write_chat_schema_experiment,
+)
 from tests.unit_tests.torch_free import REPO_ROOT
 from torchtitan.config import ConfigSchemaError, load_document, TrainingConfig
 from torchtitan.config.build import load_model_spec
@@ -17,7 +20,6 @@ EXPERIMENTS = REPO_ROOT / "configs" / "experiments"
 FLUX_DEBUG = EXPERIMENTS / "flux_debug.yaml"
 LLAMA3_DEBUG = EXPERIMENTS / "llama3_debug.yaml"
 QWEN3_MOE_DEBUG = EXPERIMENTS / "qwen3_moe_debug.yaml"
-SFT_LLAMA3_DEBUG = EXPERIMENTS / "sft_llama3_debug.yaml"
 
 
 def _experiment(tmp_path, body: str, base=LLAMA3_DEBUG) -> str:
@@ -145,11 +147,9 @@ def test_reset_of_a_field_nothing_set_pins_the_default(tmp_path):
     assert "max_norm" not in data["training"]
 
 
-def test_sft_reset_of_the_previous_dataloaders_key_passes():
-    """``dataset: null`` after ``type: hf_chat`` pops the ``hf_text`` key the
-    debug preset set; ``hf_chat`` has no ``dataset`` field, but nothing is
-    left to check, so no type-switch rule is needed."""
-    data = decode_document(SFT_LLAMA3_DEBUG)
+def test_sft_reset_of_the_previous_dataloaders_key_passes(tmp_path):
+    """The schema fixture resets the inherited HF text ``dataset`` key."""
+    data = decode_document(write_chat_schema_experiment(tmp_path))
     assert data["dataloader"]["type"] == "hf_chat"
     assert "dataset" not in data["dataloader"]
 
@@ -158,7 +158,7 @@ def test_reset_inside_an_open_mapping_passes(tmp_path):
     path = _experiment(
         tmp_path,
         "dataloader: {load_dataset_kwargs: {anything: null}}\n",
-        base=SFT_LLAMA3_DEBUG,
+        base=write_chat_schema_experiment(tmp_path),
     )
     data = decode_document(path)
     assert "anything" not in data["dataloader"]["load_dataset_kwargs"]

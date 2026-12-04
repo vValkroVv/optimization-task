@@ -7,9 +7,8 @@
 
 from __future__ import annotations
 
-from typing import TypeAlias
-
 import functools
+from typing import TypeAlias
 
 import torch
 from torch import nn
@@ -18,6 +17,11 @@ from torch.distributed.tensor import DTensor
 from torchtitan.config.schema.models.gpt_oss.moe import GptOssGroupedExpertsConfig
 from torchtitan.models.common.moe.dispatch import dispatcher_for
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    DeclarativeOptimSpec,
+    MatrixSplitSpec,
+    OptimParamSpec,
+)
 from torchtitan.tools.logging import logger
 
 
@@ -63,7 +67,14 @@ def _warn_mlp1_seam_is_sharded() -> None:
     )
 
 
-class GptOssGroupedExperts(Module):
+class GptOssGroupedExperts(Module, DeclarativeOptimSpec):
+    optim_policies = (
+        OptimParamSpec("mlp1_weight_EGD", "muon", MatrixSplitSpec(1, batch_ndim=1)),
+        OptimParamSpec("mlp2_weight_EDF", "muon", MatrixSplitSpec(1, batch_ndim=1)),
+        OptimParamSpec("mlp1_bias_EG", "adam"),
+        OptimParamSpec("mlp2_bias_ED", "adam"),
+    )
+
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = GptOssGroupedExpertsConfig
 
@@ -200,6 +211,7 @@ class GptOssGroupedExperts(Module):
         topk_scores_BLK: torch.Tensor,
         topk_expert_ids_BLK: torch.Tensor,
         num_local_tokens_per_expert_E: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dispatch tokens to experts, compute, combine, and scatter_add."""
         B, L, D = x_BLD.shape

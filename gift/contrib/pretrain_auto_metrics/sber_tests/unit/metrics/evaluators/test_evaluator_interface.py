@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 import pytest
 
+from node_runner.src.config_model import MetricsEvaluatorConfig
 from node_runner.src.job_dispatcher import JD
 from node_runner.src.job_dispatcher.measurement import MeasurementFiles
 from node_runner.src.metrics.evaluators.interface import EVALUATED, MetricsEvaluator
@@ -40,7 +41,9 @@ class _DummyEvaluator(MetricsEvaluator):
 
 @pytest.fixture
 def dummy_evaluator() -> _DummyEvaluator:
-    return _DummyEvaluator()
+    evaluator = _DummyEvaluator()
+    evaluator.autometric_runs_config = MetricsEvaluatorConfig()
+    return evaluator
 
 
 class TestRliUrl:
@@ -51,20 +54,25 @@ class TestRliUrl:
             (False, "https://gym.static.space"),
         ],
     )
-    def test_get_rli_url_depends_on_internet(
+    def test_the_rli_behind_the_egress_depends_on_internet(
         self,
         monkeypatch: pytest.MonkeyPatch,
         dummy_evaluator: _DummyEvaluator,
         internet_available: bool,
         expected: str,
     ):
-        monkeypatch.setattr(
-            JD,
-            "internet_is_available",
-            lambda: internet_available,
-        )
+        monkeypatch.setattr(JD, "internet_is_available", lambda: internet_available)
 
-        assert dummy_evaluator.get_rli_url() == expected
+        assert dummy_evaluator.egress_targets() == {"rli": expected}
+
+    def test_get_rli_url_goes_through_the_obm_proxy_egress(
+        self, dummy_evaluator: _DummyEvaluator
+    ):
+        dummy_evaluator.autometric_runs_config.egress_root_urls = {
+            "rli": "http://127.0.0.2:29999"
+        }
+
+        assert dummy_evaluator.get_rli_url() == "http://127.0.0.2:29999"
 
 
 class TestYtUrl:

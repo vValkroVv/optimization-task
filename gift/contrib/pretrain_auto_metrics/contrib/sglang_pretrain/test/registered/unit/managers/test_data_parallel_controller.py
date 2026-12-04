@@ -12,8 +12,9 @@ is exercised as the real method, no mock.
 """
 
 import unittest
+import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import msgspec.structs
 
@@ -27,6 +28,7 @@ from sglang.srt.managers.data_parallel_controller import (
     DPBudget,
     LoadBalanceMethod,
 )
+from sglang.srt.managers.io_struct import TokenizedEmbeddingReqInput
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 
 register_cpu_ci(est_time=14, suite="base-a-test-cpu")
@@ -43,13 +45,25 @@ def _load(**overrides) -> LoadSnapshot:
     return msgspec.structs.replace(_BASE_LOAD, **overrides)
 
 
+def _fresh_budget(dp_size):
+    budget = DPBudget(dp_size)
+    budget.last_timestamp = [0.0] * dp_size
+    budget.last_update = [time.monotonic()] * dp_size
+    return budget
+
+
 def _make_controller(dp_size: int) -> DataParallelController:
     """Bypass __init__; inject only the attrs dispatch methods read."""
     ctl = DataParallelController.__new__(DataParallelController)
     ctl.workers = [MagicMock(name=f"worker_{i}") for i in range(dp_size)]
     ctl.status = [True] * dp_size
     ctl.round_robin_counter = 0
-    ctl.dp_budget = DPBudget(dp_size=dp_size)
+    ctl.dp_budget = _fresh_budget(dp_size=dp_size)
+    ctl._sticky_dp_ranks = {}
+    ctl._last_refresh_time = 0.0
+    ctl.load_snapshot_reader = MagicMock()
+    ctl.load_snapshot_reader.read_all.return_value = []
+    ctl.dispatching = ctl.total_tokens_scheduler
     return ctl
 
 
@@ -63,8 +77,50 @@ def _req(routed_dp_rank=None, bootstrap_room=None, input_ids=None):
 
 
 class TestDPBudgetUpdateBudget(CustomTestCase):
+    def test_dispatch_preserves_minimum_tie_rotation_and_stale_fallback(self):
+        for method in (
+            LoadBalanceMethod.TOTAL_REQUESTS,
+            LoadBalanceMethod.TOTAL_TOKENS,
+        ):
+            for active in (None, [True] * 4, [False] * 4, [True, False, True, True]):
+                for stale in (None, 0, 1, 3):
+                    for cursor in range(4):
+                        with self.subTest(
+                            method=method, active=active, stale=stale, cursor=cursor
+                        ):
+                            budget = _fresh_budget(4)
+                            budget.total_tokens = [2, 0, 2, 2]
+                            budget.total_requests = [1, 0, 2, 1]
+                            budget.next_rank = cursor
+                            if stale is not None:
+                                budget.last_update[stale] = 0
+                            enabled = active if active and any(active) else [True] * 4
+                            order = [
+                                rank
+                                for rank in list(range(cursor, 4)) + list(range(cursor))
+                                if enabled[rank]
+                            ]
+                            if stale in order:
+                                expected = order[0]
+                            else:
+                                expected = min(
+                                    order,
+                                    key=lambda rank: (
+                                        budget.total_tokens[rank]
+                                        if method == LoadBalanceMethod.TOTAL_TOKENS
+                                        else budget.total_requests[rank],
+                                        budget.total_requests[rank],
+                                    ),
+                                )
+                            self.assertEqual(
+                                budget.dispatch(method, 7, active), expected
+                            )
+                            self.assertEqual(budget.next_rank, (expected + 1) % 4)
+                            self.assertEqual(budget.sent_tokens[expected], 7)
+                            self.assertEqual(budget.sent_requests[expected], 1)
+
     def test_maps_running_plus_waiting_to_total_requests(self):
-        budget = DPBudget(dp_size=2)
+        budget = _fresh_budget(dp_size=2)
         budget.update_budget(
             [
                 _load(dp_rank=0, timestamp=1.0, num_running_reqs=3, num_waiting_reqs=2),
@@ -74,7 +130,7 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
         self.assertEqual(budget.total_requests, [5, 6])
 
     def test_maps_num_total_tokens_not_num_used_tokens(self):
-        budget = DPBudget(dp_size=2)
+        budget = _fresh_budget(dp_size=2)
         budget.update_budget(
             [
                 _load(
@@ -88,7 +144,7 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
         self.assertEqual(budget.total_tokens, [150, 80])
 
     def test_partial_update_only_affects_reported_rank(self):
-        budget = DPBudget(dp_size=3)
+        budget = _fresh_budget(dp_size=3)
         budget.update_budget(
             [
                 _load(
@@ -121,7 +177,7 @@ class TestDPBudgetDispatch(CustomTestCase):
     """DPBudget.dispatch picks a rank from current state and updates counters."""
 
     def test_total_requests_dispatch_picks_min_and_increments(self):
-        budget = DPBudget(dp_size=3)
+        budget = _fresh_budget(dp_size=3)
         budget.total_requests = [4, 2, 7]
         rank = budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
         self.assertEqual(rank, 1)
@@ -132,7 +188,7 @@ class TestDPBudgetDispatch(CustomTestCase):
         )
 
     def test_total_tokens_dispatch_applies_estimated_tokens(self):
-        budget = DPBudget(dp_size=3)
+        budget = _fresh_budget(dp_size=3)
         budget.total_tokens = [100, 50, 200]
         budget.total_requests = [0, 0, 0]
         rank = budget.dispatch(LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=30)
@@ -149,7 +205,7 @@ class TestDPBudgetDispatch(CustomTestCase):
         )
 
     def test_total_tokens_tie_breaks_on_total_requests(self):
-        budget = DPBudget(dp_size=3)
+        budget = _fresh_budget(dp_size=3)
         budget.total_tokens = [50, 50, 50]
         budget.total_requests = [4, 2, 7]
         rank = budget.dispatch(LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=10)
@@ -160,7 +216,7 @@ class TestDPBudgetDispatch(CustomTestCase):
     def test_dispatch_returns_none_for_methods_not_handled(self):
         """Round-robin and follow_bootstrap_room dispatch elsewhere; DPBudget
         only handles the load-aware variants."""
-        budget = DPBudget(dp_size=3)
+        budget = _fresh_budget(dp_size=3)
         self.assertIsNone(budget.dispatch(LoadBalanceMethod.ROUND_ROBIN))
         self.assertIsNone(budget.dispatch(LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM))
 
@@ -248,34 +304,395 @@ class TestTotalRequestsScheduler(CustomTestCase):
             "DPBudget must record the dispatch by incrementing the counter",
         )
 
-    def test_routed_dp_rank_bypasses_budget(self):
+    def test_routed_dp_rank_keeps_destination_and_reserves_load(self):
         ctl = _make_controller(dp_size=4)
         ctl.dp_budget.total_requests = [5, 3, 1, 4]
         ctl.total_requests_scheduler(_req(routed_dp_rank=0))
         ctl.workers[0].send_pyobj.assert_called_once()
-        # DPBudget must not be touched when bypassed
+        # Explicit destinations must still be visible to subsequent automatic selections.
         self.assertEqual(
             ctl.dp_budget.total_requests,
-            [5, 3, 1, 4],
-            "external routing must not mutate DPBudget state",
+            [6, 3, 1, 4],
+            "external routing must reserve DPBudget load",
         )
 
 
-class TestStatusAwarenessInconsistency(CustomTestCase):
-    """Document a divergence: ``round_robin_scheduler`` skips workers whose
-    ``status`` is False, but ``total_requests_scheduler`` /
-    ``total_tokens_scheduler`` route purely by DPBudget — they do NOT
-    consult ``self.status``. If a future change unifies this behaviour,
-    this test will fail and force a reviewer to confirm intent."""
+class TestLoadAwareRoutingRegressions(CustomTestCase):
+    def test_idle_controller_refreshes_load_without_generation_requests(self):
+        import zmq
 
-    def test_total_requests_ignores_status(self):
-        ctl = _make_controller(dp_size=4)
-        # Worker 2 is the global minimum AND marked inactive.
-        ctl.dp_budget.total_requests = [5, 3, 1, 4]
-        ctl.status[2] = False
-        ctl.total_requests_scheduler(_req())
-        # Current behaviour: still dispatches to the inactive worker.
-        ctl.workers[2].send_pyobj.assert_called_once()
+        ctl = _make_controller(2)
+        ctl.poll_loads_on_idle = True
+        ctl.soft_watchdog = MagicMock()
+        ctl.recv_from_tokenizer = MagicMock()
+        ctl.recv_from_tokenizer.recv_pyobj.side_effect = [
+            zmq.Again(),
+            zmq.Again(),
+            RuntimeError("stop loop"),
+        ]
+        ctl.recv_from_tokenizer.poll.side_effect = [None, RuntimeError("stop loop")]
+        ctl._request_dispatcher = MagicMock()
+        ctl.load_snapshot_reader.read_all.side_effect = [
+            [_load(timestamp=1.0, num_total_tokens=100000)],
+            [_load(timestamp=2.0, num_total_tokens=0)],
+        ]
+        with patch(
+            "sglang.srt.managers.data_parallel_controller.time.perf_counter",
+            side_effect=[1.0, 1.03],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop loop"):
+                ctl.event_loop()
+        self.assertEqual(ctl.dp_budget.total_tokens[0], 0)
+        self.assertEqual(ctl.load_snapshot_reader.read_all.call_count, 2)
+        ctl._request_dispatcher.assert_not_called()
+        ctl.recv_from_tokenizer.poll.assert_called_with(timeout=20)
+
+    def test_excludes_inactive_rank_for_both_load_policies(self):
+        for method in ("total_requests_scheduler", "total_tokens_scheduler"):
+            ctl = _make_controller(4)
+            ctl.dp_budget.total_requests = [5, 3, 1, 4]
+            ctl.dp_budget.total_tokens = [50, 30, 0, 40]
+            ctl.status[2] = False
+            getattr(ctl, method)(_req(input_ids=[1, 2]))
+            ctl.workers[1].send_pyobj.assert_called_once()
+            ctl.workers[2].send_pyobj.assert_not_called()
+
+    def test_all_inactive_preserves_existing_all_rank_fallback(self):
+        ctl = _make_controller(2)
+        ctl.status = [False, False]
+        for _ in range(4):
+            ctl.total_tokens_scheduler(_req(input_ids=[1, 2]))
+        self.assertEqual([w.send_pyobj.call_count for w in ctl.workers], [2, 2])
+
+    def test_input_embeds_only_reserves_embedding_length(self):
+        ctl = _make_controller(2)
+        req = SimpleNamespace(
+            routed_dp_rank=None, input_ids=None, input_embeds=[[1.0]] * 3
+        )
+        ctl.total_tokens_scheduler(req)
+        self.assertEqual(ctl.dp_budget.total_tokens, [3, 0])
+        self.assertEqual(req.dp_budget_tokens, 3)
+
+    def test_snapshot_preserves_unacknowledged_reservations(self):
+        b = DPBudget(2)
+        with patch(
+            "sglang.srt.managers.data_parallel_controller.time.monotonic",
+            return_value=100.0,
+        ):
+            b.update_budget(
+                [
+                    _load(dp_rank=0, timestamp=99.0),
+                    _load(dp_rank=1, timestamp=99.0, num_total_tokens=50),
+                ]
+            )
+            self.assertEqual(b.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 100), 0)
+            b.update_budget([_load(dp_rank=0, timestamp=99.5)])
+            self.assertEqual(b.total_tokens, [100, 50])
+            self.assertEqual(b.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 100), 1)
+            b.update_budget(
+                [
+                    _load(
+                        dp_rank=0,
+                        timestamp=100.0,
+                        num_total_tokens=100,
+                        num_running_reqs=1,
+                        dp_received_requests=1,
+                        dp_received_tokens=100,
+                    )
+                ]
+            )
+            self.assertEqual(b.total_tokens, [100, 150])
+            self.assertEqual(b.total_requests, [1, 1])
+
+    def test_out_of_order_admission_and_completed_requests(self):
+        b = DPBudget(1)
+        b.reserve(0, 100)
+        b.reserve(0, 20)
+        b.update_budget(
+            [
+                _load(
+                    timestamp=1.0,
+                    num_total_tokens=20,
+                    num_running_reqs=1,
+                    dp_received_requests=1,
+                    dp_received_tokens=20,
+                )
+            ]
+        )
+        self.assertEqual((b.total_requests, b.total_tokens), ([2], [120]))
+        b.update_budget(
+            [_load(timestamp=2.0, dp_received_requests=2, dp_received_tokens=120)]
+        )
+        self.assertEqual((b.total_requests, b.total_tokens), ([0], [0]))
+        b.update_budget([_load(timestamp=1.5, num_total_tokens=999)])
+        self.assertEqual(b.total_tokens, [0])
+
+    def test_missing_and_stale_reports_round_robin_over_active_ranks(self):
+        for timestamps in ([0, 0, 0], [1, 100, 100]):
+            b = DPBudget(3)
+            b.total_tokens = [0, 100, 500]
+            b.last_update = list(timestamps)
+            with patch(
+                "sglang.srt.managers.data_parallel_controller.time.monotonic",
+                return_value=100.0,
+            ):
+                ranks = [
+                    b.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 10, [True, False, True])
+                    for _ in range(6)
+                ]
+            self.assertEqual(ranks, [0, 2, 0, 2, 0, 2])
+
+    def test_fresh_ties_rotate_and_bursts_reserve(self):
+        b = DPBudget(4)
+        with patch(
+            "sglang.srt.managers.data_parallel_controller.time.monotonic",
+            return_value=100.0,
+        ):
+            b.update_budget([_load(dp_rank=i, timestamp=100.0) for i in range(4)])
+            ranks = [b.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 100) for _ in range(80)]
+        self.assertEqual([ranks.count(i) for i in range(4)], [20] * 4)
+        self.assertEqual(b.total_tokens, [2000] * 4)
+
+    def test_remote_clock_ahead_does_not_force_round_robin(self):
+        b = DPBudget(2)
+        with patch(
+            "sglang.srt.managers.data_parallel_controller.time.monotonic",
+            return_value=100.0,
+        ):
+            b.update_budget(
+                [
+                    _load(dp_rank=0, timestamp=1e12, num_total_tokens=100),
+                    _load(dp_rank=1, timestamp=1e12, num_total_tokens=0),
+                ]
+            )
+            self.assertEqual(b.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 10), 1)
+
+    def test_delayed_retired_generation_cannot_reset_new_reservations(self):
+        b = DPBudget(1)
+        b.update_budget([_load(timestamp=1.0, dp_receiver_id="old")])
+        b.update_budget([_load(timestamp=2.0, dp_receiver_id="new")])
+        b.reserve(0, 100)
+        b.update_budget([_load(timestamp=3.0, dp_receiver_id="old")])
+        self.assertEqual(b.receiver_id, ["new"])
+        self.assertEqual(b.total_tokens, [100])
+        b.update_budget([_load(timestamp=4.0, dp_receiver_id="new")])
+        self.assertEqual(b.total_tokens, [100])
+        b.update_budget(
+            [
+                _load(
+                    timestamp=5.0,
+                    dp_receiver_id="new",
+                    dp_received_requests=1,
+                    dp_received_tokens=100,
+                )
+            ]
+        )
+        self.assertEqual(b.total_tokens, [0])
+
+    def test_pending_grammar_and_chunked_tokens_affect_selection(self):
+        b = DPBudget(2)
+        b.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=1.0,
+                    dp_pending_tokens=1000,
+                    dp_pending_requests=2,
+                ),
+                _load(dp_rank=1, timestamp=1.0, num_total_tokens=20),
+            ]
+        )
+        self.assertEqual(b.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 10), 1)
+        self.assertEqual(b.total_requests, [2, 1])
+
+    def test_report_sequence_survives_clock_rollback(self):
+        b = DPBudget(1)
+        b.update_budget([_load(timestamp=100.0, dp_report_seq=1, num_total_tokens=100)])
+        b.update_budget([_load(timestamp=90.0, dp_report_seq=2, num_total_tokens=20)])
+        self.assertEqual(b.total_tokens, [20])
+        b.update_budget([_load(timestamp=101.0, dp_report_seq=1, num_total_tokens=200)])
+        self.assertEqual(b.total_tokens, [20])
+
+    def test_scheduler_restart_discards_old_reservations(self):
+        b = DPBudget(1)
+        b.update_budget([_load(timestamp=1.0, dp_receiver_id="old")])
+        b.reserve(0, 100)
+        b.update_budget([_load(timestamp=2.0, dp_receiver_id="new")])
+        self.assertEqual((b.total_requests, b.total_tokens), ([0], [0]))
+        b.reserve(0, 20)
+        b.update_budget(
+            [
+                _load(
+                    timestamp=3.0,
+                    dp_receiver_id="new",
+                    dp_received_requests=1,
+                    dp_received_tokens=20,
+                )
+            ]
+        )
+        self.assertEqual((b.total_requests, b.total_tokens), ([0], [0]))
+
+
+class TestSchedulerLoadAcknowledgements(CustomTestCase):
+    def _scheduler(self):
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.load_snapshot import CORE_METRIC_FIELDS
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.load_snapshot_writer = MagicMock(
+            publish_counter=0, publish_interval=15
+        )
+        scheduler.dp_receiver_id = "test-receiver"
+        scheduler.dp_received_requests = 0
+        scheduler.dp_received_tokens = 0
+        scheduler._last_load_publish_time = 0.0
+        scheduler._load_report_seq = 0
+        scheduler._load_publish_retry_at = 0.0
+        scheduler._last_load_was_idle = False
+        scheduler.chunked_req = None
+        scheduler.ps = SimpleNamespace(pp_size=1)
+        scheduler.enable_hisparse = True
+        scheduler.invariant_checker = MagicMock()
+        scheduler.metrics_reporter = MagicMock()
+        scheduler.kv_events_publisher = MagicMock()
+        scheduler.new_token_ratio_tracker = MagicMock()
+        scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
+        scheduler.load_inquirer = MagicMock()
+        scheduler.load_inquirer.get_loads.return_value = SimpleNamespace(
+            **{name: getattr(_BASE_LOAD, name) for name in CORE_METRIC_FIELDS}
+        )
+        return scheduler
+
+    def test_slow_decode_publishes_before_snapshot_ttl(self):
+        scheduler = self._scheduler()
+        scheduler._last_load_publish_time = 100.0
+        with patch("sglang.srt.managers.scheduler.time.monotonic", return_value=104.99):
+            scheduler.publish_load_snapshot()
+        scheduler.load_snapshot_writer.write.assert_not_called()
+        with patch("sglang.srt.managers.scheduler.time.monotonic", return_value=105.0):
+            self.assertTrue(scheduler.publish_load_snapshot())
+        scheduler.load_snapshot_writer.write.assert_called_once()
+
+    def test_acknowledges_zero_token_and_original_estimate(self):
+        scheduler = self._scheduler()
+        for tokens in (0, 100):
+            req = TokenizedEmbeddingReqInput(
+                input_text="",
+                input_ids=[1],
+                image_inputs={},
+                token_type_ids=[],
+                sampling_params=None,
+                dp_budget_tokens=tokens,
+                dp_budget_receiver_id="test-receiver",
+            )
+            scheduler.acknowledge_dp_request(req)
+        scheduler.acknowledge_dp_request(SimpleNamespace())
+        scheduler.publish_load_snapshot(force=True)
+        snapshot = scheduler.load_snapshot_writer.write.call_args.args[0]
+        self.assertEqual(
+            (snapshot.dp_received_requests, snapshot.dp_received_tokens), (2, 100)
+        )
+        self.assertEqual(snapshot.dp_receiver_id, "test-receiver")
+
+    def test_grammar_queue_remains_in_report_after_admission(self):
+        scheduler = self._scheduler()
+        scheduler.grammar_manager.grammar_queue = [
+            SimpleNamespace(seqlen=30),
+            SimpleNamespace(seqlen=70),
+        ]
+        scheduler.publish_load_snapshot(force=True)
+        snapshot = scheduler.load_snapshot_writer.write.call_args.args[0]
+        self.assertEqual(
+            (snapshot.dp_pending_requests, snapshot.dp_pending_tokens), (2, 100)
+        )
+
+    def test_old_generation_ack_does_not_cancel_new_reservations(self):
+        scheduler = self._scheduler()
+        req = TokenizedEmbeddingReqInput(
+            input_text="",
+            input_ids=[1],
+            image_inputs={},
+            token_type_ids=[],
+            sampling_params=None,
+            dp_budget_tokens=100,
+            dp_budget_receiver_id="old-receiver",
+        )
+        scheduler.acknowledge_dp_request(req)
+        self.assertEqual(
+            (scheduler.dp_received_requests, scheduler.dp_received_tokens), (0, 0)
+        )
+        req.dp_budget_receiver_id = "test-receiver"
+        scheduler.acknowledge_dp_request(req)
+        self.assertEqual(
+            (scheduler.dp_received_requests, scheduler.dp_received_tokens), (1, 100)
+        )
+
+    def test_other_pp_microbatches_remain_in_request_count(self):
+        scheduler = self._scheduler()
+        scheduler.ps.pp_size = 2
+        scheduler.running_batch = SimpleNamespace(reqs=[object()])
+        scheduler.running_mbs = [
+            scheduler.running_batch,
+            SimpleNamespace(reqs=[object(), object()]),
+        ]
+        scheduler.publish_load_snapshot(force=True)
+        snapshot = scheduler.load_snapshot_writer.write.call_args.args[0]
+        self.assertEqual(snapshot.dp_pending_requests, 2)
+
+    def test_chunked_tail_stays_in_internal_load(self):
+        scheduler = self._scheduler()
+        scheduler.chunked_req = SimpleNamespace(seqlen=64000, fill_len=4000)
+        scheduler.publish_load_snapshot(force=True)
+        snapshot = scheduler.load_snapshot_writer.write.call_args.args[0]
+        self.assertEqual(snapshot.dp_pending_tokens, 60000)
+        self.assertEqual(snapshot.num_total_tokens, 0)
+
+    def test_first_fully_idle_snapshot_bypasses_throttle(self):
+        scheduler = self._scheduler()
+        scheduler._last_load_publish_time = 100.0
+        scheduler.is_fully_idle = lambda: True
+        scheduler.enable_hisparse = True
+        scheduler.invariant_checker = MagicMock()
+        scheduler.metrics_reporter = MagicMock()
+        scheduler.kv_events_publisher = MagicMock()
+        scheduler.new_token_ratio_tracker = MagicMock()
+        scheduler.maybe_sleep_on_idle = MagicMock()
+        with patch(
+            "sglang.srt.managers.scheduler.time.monotonic", return_value=100.001
+        ):
+            scheduler.on_idle()
+            scheduler.on_idle()
+        self.assertEqual(scheduler.load_snapshot_writer.write.call_count, 1)
+
+    def test_failed_first_idle_write_retries_before_long_sleep(self):
+        scheduler = self._scheduler()
+        scheduler.is_fully_idle = lambda: True
+        scheduler.load_snapshot_writer.write.return_value = False
+        scheduler.maybe_sleep_on_idle = MagicMock()
+        with patch(
+            "sglang.srt.managers.scheduler.time.monotonic",
+            side_effect=[100.0, 100.001, 100.021],
+        ):
+            scheduler.on_idle()
+            scheduler.on_idle()
+            scheduler.on_idle()
+        scheduler.maybe_sleep_on_idle.assert_called_with(timeout_ms=20)
+        self.assertEqual(scheduler.load_snapshot_writer.write.call_count, 2)
+        self.assertEqual(scheduler.kv_events_publisher.publish_kv_events.call_count, 3)
+        self.assertFalse(scheduler._last_load_was_idle)
+        self.assertEqual(scheduler._last_load_publish_time, 0.0)
+
+    def test_no_batch_pending_queue_publishes_at_most_every_20ms(self):
+        scheduler = self._scheduler()
+        scheduler.is_fully_idle = lambda: False
+        with patch(
+            "sglang.srt.managers.scheduler.time.monotonic",
+            side_effect=[100.0, 100.001, 100.025],
+        ):
+            scheduler.on_idle()
+            scheduler.on_idle()
+            scheduler.on_idle()
+        self.assertEqual(scheduler.load_snapshot_writer.write.call_count, 2)
 
 
 # ==== prefix_affinity tests (feat/dp-prefix-affinity) ====
@@ -316,6 +733,105 @@ def _dispatched_rank(ctl) -> int:
     called = [i for i, w in enumerate(ctl.workers) if w.send_pyobj.call_count == 1]
     assert len(called) == 1, f"expected exactly one dispatch, got {called}"
     return called[0]
+
+
+class TestStickyLeastLoaded(CustomTestCase):
+    def test_new_key_chooses_least_loaded_active_rank(self):
+        ctl = _make_controller(3)
+        ctl.status = [True, False, True]
+        ctl.dp_budget.total_requests = [5, 0, 2]
+        req = _areq(routing_key="session", input_ids=[1, 2])
+
+        ctl.sticky_least_loaded_scheduler(req)
+
+        ctl.workers[2].send_pyobj.assert_called_once_with(req)
+        self.assertEqual(ctl.dp_budget.total_requests, [5, 0, 3])
+        self.assertEqual(ctl.dp_budget.total_tokens, [0, 0, 2])
+
+    def test_followup_stays_when_another_rank_becomes_less_loaded(self):
+        ctl = _make_controller(2)
+        ctl.dp_budget.total_requests = [0, 2]
+        ctl.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        ctl.dp_budget.total_requests = [100, 0]
+        followup = _areq(routing_key="session", input_ids=[1, 2, 3])
+
+        ctl.sticky_least_loaded_scheduler(followup)
+
+        self.assertEqual(ctl.workers[0].send_pyobj.call_count, 2)
+        ctl.workers[0].send_pyobj.assert_called_with(followup)
+        ctl.workers[1].send_pyobj.assert_not_called()
+
+    def test_failover_does_not_return_to_recovered_rank(self):
+        ctl = _make_controller(3)
+        ctl.dp_budget.total_requests = [5, 0, 1]
+        ctl.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        ctl.status[1] = False
+        ctl.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        ctl.status[1] = True
+        ctl.dp_budget.total_requests = [0, 0, 100]
+        followup = _areq(routing_key="session")
+
+        ctl.sticky_least_loaded_scheduler(followup)
+
+        ctl.workers[0].send_pyobj.assert_not_called()
+        self.assertEqual(ctl.workers[1].send_pyobj.call_count, 1)
+        self.assertEqual(ctl.workers[2].send_pyobj.call_count, 2)
+        ctl.workers[2].send_pyobj.assert_called_with(followup)
+
+    def test_new_sessions_spread_before_next_load_snapshot(self):
+        ctl = _make_controller(2)
+        for key in ("a", "b", "c", "d"):
+            ctl.sticky_least_loaded_scheduler(_areq(routing_key=key))
+        self.assertEqual(ctl.dp_budget.total_requests, [2, 2])
+        for worker in ctl.workers:
+            self.assertEqual(worker.send_pyobj.call_count, 2)
+
+    def test_equal_request_counts_use_token_load(self):
+        ctl = _make_controller(2)
+        ctl.dp_budget.total_tokens = [100, 10]
+        ctl.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        self.assertEqual(_dispatched_rank(ctl), 1)
+
+    def test_keyless_requests_do_not_pin_identical_prefixes(self):
+        ctl = _make_controller(2)
+        for _ in range(2):
+            ctl.sticky_least_loaded_scheduler(_areq(input_ids=[1, 2, 3]))
+        for worker in ctl.workers:
+            self.assertEqual(worker.send_pyobj.call_count, 1)
+        self.assertEqual(ctl._sticky_dp_ranks, {})
+
+    def test_embeddings_without_routing_key_use_least_load(self):
+        ctl = _make_controller(2)
+        ctl.dp_budget.total_requests = [3, 0]
+        req = TokenizedEmbeddingReqInput(
+            input_text="text",
+            input_ids=[1, 2],
+            image_inputs={},
+            token_type_ids=[],
+            sampling_params=None,
+        )
+        ctl.sticky_least_loaded_scheduler(req)
+        ctl.workers[1].send_pyobj.assert_called_once_with(req)
+        self.assertEqual(ctl._sticky_dp_ranks, {})
+
+    def test_external_rank_overrides_saved_assignment_for_one_request(self):
+        ctl = _make_controller(2)
+        ctl.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        ctl.sticky_least_loaded_scheduler(
+            _areq(routing_key="session", routed_dp_rank=1)
+        )
+        ctl.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        self.assertEqual(ctl.workers[0].send_pyobj.call_count, 2)
+        self.assertEqual(ctl.workers[1].send_pyobj.call_count, 1)
+
+    def test_assignments_are_local_to_controller_lifetime(self):
+        previous = _make_controller(2)
+        previous.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        restarted = _make_controller(2)
+        restarted.dp_budget.total_requests = [10, 0]
+        restarted.sticky_least_loaded_scheduler(_areq(routing_key="session"))
+        self.assertEqual(_dispatched_rank(previous), 0)
+        self.assertEqual(_dispatched_rank(restarted), 1)
 
 
 class TestPrefixAffinityRoutingKey(CustomTestCase):

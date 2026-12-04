@@ -54,6 +54,7 @@ class ParamGroupConfig:
 class OptimizersContainerConfig(Configurable.Config):
     _owner_spec: ClassVar[str] = "torchtitan.components.optimizer:OptimizersContainer"
 
+    supported_names: ClassVar[tuple[str, ...]] = ("Adam", "AdamW")
     name: str = "AdamW"
 
     lr: float = 8e-4
@@ -86,7 +87,10 @@ class OptimizersContainerConfig(Configurable.Config):
     unmatched parameters use the global values."""
 
     def __post_init__(self) -> None:
-        OptimizerName(self.name)
+        if self.name not in self.supported_names:
+            raise ValueError(
+                f"Unsupported optimizer name {self.name!r}; expected one of {self.supported_names}"
+            )
         for name in ("lr", "eps", "weight_decay"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:

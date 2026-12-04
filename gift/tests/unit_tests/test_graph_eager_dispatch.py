@@ -40,7 +40,6 @@ def test_disabled_compilation_uses_base_forward_backward(monkeypatch, mode):
     arguments = dict(
         input_dict={"tokens": torch.ones(2, dtype=torch.long)},
         labels=torch.zeros(2, dtype=torch.long),
-        global_valid_tokens=torch.tensor(2),
     )
     assert trainer.forward_backward_step(**arguments) is expected
     eager.assert_called_once_with(**arguments)
@@ -55,9 +54,7 @@ def test_enabled_jit_still_uses_base_forward_backward(monkeypatch):
     trainer.config = config
     eager = Mock(return_value=torch.tensor(2.0))
     monkeypatch.setattr(Trainer, "forward_backward_step", eager)
-    trainer.forward_backward_step(
-        input_dict={}, labels=torch.tensor(0), global_valid_tokens=torch.tensor(1)
-    )
+    trainer.forward_backward_step(input_dict={}, labels=torch.tensor(0))
     eager.assert_called_once()
 
 
@@ -68,17 +65,12 @@ def test_enabled_aot_keeps_traced_dispatch(monkeypatch):
     trainer.config = config
     model = torch.nn.Linear(2, 2)
     trainer.model_parts = [model]
-    labels, valid = torch.tensor(0), torch.tensor(1)
+    labels = torch.tensor(0)
     processed = (torch.ones(2), labels, {}, {})
     trainer.post_dataloading_process = Mock(return_value=processed)
     trace = Mock(return_value=torch.tensor(4.0))
     trainer._make_fx_forward_backward_step = trace
-    assert (
-        trainer.forward_backward_step(
-            input_dict={}, labels=labels, global_valid_tokens=valid
-        ).item()
-        == 4.0
-    )
+    assert trainer.forward_backward_step(input_dict={}, labels=labels).item() == 4.0
     trace.assert_called_once()
     assert trace.call_args.args[0] is model
 
@@ -104,51 +96,23 @@ def test_pipeline_restriction_applies_only_to_enabled_aot(monkeypatch, enabled):
         GraphTrainer(config)
 
 
-def test_disabled_graph_matches_actual_eager_cpu_loss_and_gradients():
-    class Loss:
-        def pack_targets(self, labels, extra_kwargs):
-            return labels
-
-        def __call__(self, prediction, labels, valid):
-            return (
-                torch.nn.functional.cross_entropy(prediction, labels, reduction="sum")
-                / valid
-            )
-
-    inputs = torch.tensor([[0.2, -0.4], [0.3, 0.1]])
-    labels = torch.tensor([0, 1])
-    valid = torch.tensor(2)
-    trainers = []
-    for _ in range(2):
-        trainer = GraphTrainer.__new__(GraphTrainer)
-        trainer.config = _config()
-        trainer.config.compile.enable = False
-        model = torch.nn.Linear(2, 2)
-        with torch.no_grad():
-            model.weight.copy_(torch.tensor([[0.1, 0.2], [-0.1, 0.3]]))
-            model.bias.zero_()
-        trainer.model_parts = [model]
-        trainer.parallel_dims = SimpleNamespace(pp_enabled=False)
-        trainer.post_dataloading_process = lambda data, target: (
-            data["tokens"],
-            target,
-            {},
-            {},
-        )
-        trainer.aux_loss = SimpleNamespace(weigh=lambda **kwargs: None)
-        trainer.loss_fn = Loss()
-        trainer.train_context = nullcontext
-        trainers.append(trainer)
-    arguments = dict(
-        input_dict={"tokens": inputs}, labels=labels, global_valid_tokens=valid
+def test_aot_trace_replay_preserves_language_loss_and_gradients():
+    from torchtitan.components.loss import CrossEntropyLoss
+    from torchtitan.experiments.graph_trainer.make_fx_tracer import (
+        minimal_fx_tracer,
+        run_traced,
     )
-    graph_loss = trainers[0].forward_backward_step(**arguments)
-    eager_loss = Trainer.forward_backward_step(trainers[1], **arguments)
-    assert torch.equal(graph_loss, eager_loss)
-    for actual, expected in zip(
-        trainers[0].model_parts[0].parameters(),
-        trainers[1].model_parts[0].parameters(),
-        strict=True,
-    ):
-        assert actual.grad is not None and expected.grad is not None
-        assert torch.equal(actual.grad, expected.grad)
+
+    torch.manual_seed(42)
+    model = torch.nn.Linear(3, 5)
+    loss_fn = CrossEntropyLoss.Config().build()
+    inputs = torch.randn(2, 4, 3)
+    labels = torch.tensor([[1, 2, -100, 3], [4, -100, -100, 0]])
+    expected_loss = loss_fn(model(inputs), labels)
+    expected_grads = torch.autograd.grad(expected_loss, tuple(model.parameters()))
+    step = graph_module.make_fwd_bwd_step(model, loss_fn)
+    traced = minimal_fx_tracer(step, module=model)(inputs, labels, {}, {})
+    outputs = run_traced(traced, module=model)(inputs, labels, {}, {})
+    torch.testing.assert_close(outputs[0], expected_loss, rtol=0, atol=0)
+    for actual, expected in zip(outputs[1:], expected_grads, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

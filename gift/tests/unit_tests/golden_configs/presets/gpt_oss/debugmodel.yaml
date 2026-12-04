@@ -1,6 +1,6 @@
 materialized_model:
   __type__: model:gpt_oss
-  blocks: &mapping_cb53d86aaa748b39
+  blocks: &mapping_5b915943d92cd8df
     gpt_oss_sink_moe:
       __type__: transformer_block:gpt_oss_sliding
       attention: &attention_gpt_oss_sink_fe17d8a91e7eb8e5
@@ -43,7 +43,7 @@ materialized_model:
       hidden_z_loss: null
       init_role: null
       layer_id: null
-      moe: &moe_gpt_oss_biased_0b36ea1adffe17ac
+      moe: &moe_gpt_oss_biased_c1fe9c795e86409a
         __type__: moe:gpt_oss_biased
         experts:
           __type__: torchtitan.config.schema.models.gpt_oss.moe.GptOssGroupedExpertsConfig
@@ -85,6 +85,7 @@ materialized_model:
           sharding_config: null
           top_k: 4
         router_aux_loss_coef: 0.0
+        router_balance_without_prefix: false
         router_z_loss_coef: 0.0
         sharding_config: null
         shared_experts: null
@@ -105,7 +106,7 @@ materialized_model:
       hidden_z_loss: null
       init_role: null
       layer_id: null
-      moe: *moe_gpt_oss_biased_0b36ea1adffe17ac
+      moe: *moe_gpt_oss_biased_c1fe9c795e86409a
       param_init: null
       post_attn_norm: null
       post_ffn_norm: null
@@ -114,6 +115,7 @@ materialized_model:
   converters: []
   dim: 256
   hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
   hidden_z_loss_patterns: {}
   init: &InitPolicy_ada4b06f311106a8
     __type__: torchtitan.config.schema.models.common.init_policy.InitPolicy
@@ -364,6 +366,7 @@ materialized_model:
         sharding_config: null
         top_k: 4
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts: null
@@ -542,6 +545,7 @@ materialized_model:
         sharding_config: null
         top_k: 4
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts: null
@@ -696,6 +700,7 @@ materialized_model:
         sharding_config: null
         top_k: 4
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts: null
@@ -850,6 +855,7 @@ materialized_model:
         sharding_config: null
         top_k: 4
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts: null
@@ -901,21 +907,24 @@ materialized_model:
     hidden_z_loss: null
     init_role: embedding
     num_embeddings: 2048
+    padding_idx: null
     param_init:
       weight:
         __type__: param_init:normal
         mean: 0.0
         std: 0.02
     sharding_config: null
+    zero_padded_inputs: false
   vocab_size: 2048
 model:
   __type__: torchtitan.config.sections.ModelSection
   config:
     __type__: model:gpt_oss
-    blocks: *mapping_cb53d86aaa748b39
+    blocks: *mapping_5b915943d92cd8df
     converters: []
     dim: 256
     hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
     hidden_z_loss_patterns: {}
     init: *InitPolicy_ada4b06f311106a8
     init_role: null

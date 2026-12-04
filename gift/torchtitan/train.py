@@ -18,7 +18,7 @@ import os
 import torch
 
 from torchtitan.config.cli import get_argv, load_trainer_config
-from torchtitan.config.save import save_loaded_run_bundle
+from torchtitan.config.save import get_typed_document, save_loaded_run_bundle
 from torchtitan.observability import structured_logger as sl
 from torchtitan.tools.logging import init_logger, logger
 
@@ -45,6 +45,12 @@ def main(argv: list[str] | None = None) -> None:
     sl.log_trace_instant("structured_logger_started")
 
     save_loaded_run_bundle(loaded, logger=logger)
+    # Capture written model blocks before runtime owners mutate nested configs.
+    resolved_config = (
+        get_typed_document(config, loaded.source_document["model"])
+        if config.metrics.enable_tensorboard
+        else None
+    )
 
     # TODO(local_tensor): Remove this special case once LocalTensor supports
     # init_states() and foreach_allgather. In local tensor mode, skip
@@ -56,6 +62,8 @@ def main(argv: list[str] | None = None) -> None:
     trainer = None
     try:
         trainer = config.build()
+        if resolved_config is not None:
+            trainer.metrics_processor.log_config(resolved_config)
 
         if config.comm.mode == "fake_backend":
             logger.info(

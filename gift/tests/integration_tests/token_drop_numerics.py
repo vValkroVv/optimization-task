@@ -114,8 +114,14 @@ def _check_case(mesh, policy, *, backend, non_blocking, empty_receiver, name):
     dispatcher.wire_meshes(ep_mesh=mesh)
     observations = []
     dispatcher.dispatch_monitor = observations.append
+    # Every source row is physical; this fixture has no input padding.
     routed, sizes, metadata = dispatcher.dispatch(
-        x, scores, ids, counts, score_before_experts=False
+        x,
+        scores,
+        ids,
+        counts,
+        score_before_experts=False,
+        capacity_mask_T=torch.ones(num_tokens, dtype=torch.bool, device=x.device),
     )
     actual_keep = observations[-1].capacity_keep_mask
     torch.testing.assert_close(

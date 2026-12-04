@@ -390,6 +390,9 @@ class DeepseekSparseAttnBackend(
             model_runner.server_args.speculative_num_draft_tokens
         )
         self.speculative_step_id = speculative_step_id
+        self.draft_decode_len = (
+            speculative_step_id + 1 if speculative_num_steps and self.topk <= 1 else 0
+        )
 
         self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
@@ -624,6 +627,8 @@ class DeepseekSparseAttnBackend(
 
         if forward_batch.forward_mode.is_target_verify():
             draft_token_num = self.speculative_num_draft_tokens
+        elif forward_batch.forward_mode.is_decode_or_idle():
+            draft_token_num = self.draft_decode_len
         else:
             draft_token_num = 0
 
@@ -1028,7 +1033,7 @@ class DeepseekSparseAttnBackend(
         if forward_mode.is_decode_or_idle():
             # Normal Decode
             # Get sequence information
-            cache_seqlens_int32 = seq_lens.to(torch.int32)
+            cache_seqlens_int32 = (seq_lens + self.draft_decode_len).to(torch.int32)
             cu_seqlens_k = compute_cu_seqlens(cache_seqlens_int32)
 
             # Use max context length for seq_len_k
@@ -1200,9 +1205,9 @@ class DeepseekSparseAttnBackend(
         metadata: DSAMetadata = self.decode_cuda_graph_metadata[bs]
         if forward_mode.is_decode_or_idle():
             # Normal Decode
-            max_len = int(seq_lens_cpu.max().item())
+            max_len = int(seq_lens_cpu.max().item()) + self.draft_decode_len
 
-            cache_seqlens = seq_lens.to(torch.int32)
+            cache_seqlens = (seq_lens + self.draft_decode_len).to(torch.int32)
             metadata.cache_seqlens_int32.copy_(cache_seqlens)
             metadata.cu_seqlens_k[1:].copy_(
                 torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32)
@@ -2627,160 +2632,20 @@ class DeepseekSparseAttnMultiStepBackend:
 
         bs = forward_batch.batch_size
         if envs.SGLANG_DSA_ENABLE_MTP_PRECOMPUTE_METADATA.get():
-            # Precompute metadata once (shared across all backends)
-            precomputed = self.attn_backends[0]._precompute_replay_metadata(
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                seq_lens_cpu=forward_batch.seq_lens_cpu,
-                forward_mode=ForwardMode.DECODE,
-            )
-
-            # Use multi-backend fused copy when we have 3 or more backends
-            # This is 3x faster than calling the single-backend copy 3 times
-            if self.speculative_num_steps > 3:
-                try:
-                    from sglang.jit_kernel.fused_metadata_copy import (
-                        fused_metadata_copy_multi_cuda,
-                    )
-
-                    metadata0 = self.attn_backends[0].decode_cuda_graph_metadata[bs]
-                    metadata1 = self.attn_backends[1].decode_cuda_graph_metadata[bs]
-                    metadata2 = self.attn_backends[2].decode_cuda_graph_metadata[bs]
-
-                    # Set dsa_prefill_impl for first 3 backends (required by the method)
-                    for i in range(3):
-                        self.attn_backends[i].set_dsa_prefill_impl(forward_batch=None)
-
-                    # Prepare FlashMLA tensors if needed
-                    flashmla_num_splits_src = None
-                    flashmla_metadata_src = None
-                    flashmla_num_splits_dst0 = None
-                    flashmla_num_splits_dst1 = None
-                    flashmla_num_splits_dst2 = None
-                    flashmla_metadata_dst0 = None
-                    flashmla_metadata_dst1 = None
-                    flashmla_metadata_dst2 = None
-
-                    if precomputed.flashmla_metadata is not None:
-                        flashmla_num_splits_src = (
-                            precomputed.flashmla_metadata.num_splits
-                        )
-                        flashmla_metadata_src = (
-                            precomputed.flashmla_metadata.flashmla_metadata
-                        )
-                        flashmla_num_splits_dst0 = (
-                            metadata0.flashmla_metadata.num_splits
-                        )
-                        flashmla_num_splits_dst1 = (
-                            metadata1.flashmla_metadata.num_splits
-                        )
-                        flashmla_num_splits_dst2 = (
-                            metadata2.flashmla_metadata.num_splits
-                        )
-                        flashmla_metadata_dst0 = (
-                            metadata0.flashmla_metadata.flashmla_metadata
-                        )
-                        flashmla_metadata_dst1 = (
-                            metadata1.flashmla_metadata.flashmla_metadata
-                        )
-                        flashmla_metadata_dst2 = (
-                            metadata2.flashmla_metadata.flashmla_metadata
-                        )
-
-                    # Call the multi-backend fused kernel for first 3 backends
-                    fused_metadata_copy_multi_cuda(
-                        # Source tensors
-                        precomputed.cache_seqlens,
-                        precomputed.cu_seqlens_k,
-                        precomputed.page_indices,
-                        precomputed.dsa_cache_seqlens,
-                        precomputed.dsa_cu_seqlens_k,
-                        precomputed.real_page_table,
-                        flashmla_num_splits_src,
-                        flashmla_metadata_src,
-                        # Destination tensors for backend 0
-                        metadata0.cache_seqlens_int32,
-                        metadata0.cu_seqlens_k,
-                        metadata0.page_table_1,
-                        metadata0.dsa_cache_seqlens_int32,
-                        metadata0.dsa_cu_seqlens_k,
-                        (
-                            metadata0.real_page_table
-                            if precomputed.real_page_table is not None
-                            else None
-                        ),
-                        flashmla_num_splits_dst0,
-                        flashmla_metadata_dst0,
-                        # Destination tensors for backend 1
-                        metadata1.cache_seqlens_int32,
-                        metadata1.cu_seqlens_k,
-                        metadata1.page_table_1,
-                        metadata1.dsa_cache_seqlens_int32,
-                        metadata1.dsa_cu_seqlens_k,
-                        (
-                            metadata1.real_page_table
-                            if precomputed.real_page_table is not None
-                            else None
-                        ),
-                        flashmla_num_splits_dst1,
-                        flashmla_metadata_dst1,
-                        # Destination tensors for backend 2
-                        metadata2.cache_seqlens_int32,
-                        metadata2.cu_seqlens_k,
-                        metadata2.page_table_1,
-                        metadata2.dsa_cache_seqlens_int32,
-                        metadata2.dsa_cu_seqlens_k,
-                        (
-                            metadata2.real_page_table
-                            if precomputed.real_page_table is not None
-                            else None
-                        ),
-                        flashmla_num_splits_dst2,
-                        flashmla_metadata_dst2,
-                        # Parameters
-                        bs,
-                        precomputed.max_len,
-                        precomputed.seqlens_expanded_size,
-                    )
-
-                    # Copy remaining backends one by one (if > 3 backends)
-                    for i in range(3, self.speculative_num_steps - 1):
-                        self.attn_backends[
-                            i
-                        ].init_forward_metadata_replay_cuda_graph_from_precomputed(
-                            bs=bs,
-                            precomputed=precomputed,
-                            forward_mode=ForwardMode.DECODE,
-                        )
-                except (ImportError, Exception) as e:
-                    # Fallback to loop if multi-backend kernel not available or fails
-                    if isinstance(e, ImportError):
-                        print(
-                            "Warning: Multi-backend fused metadata copy kernel not available, falling back to loop."
-                        )
-                    else:
-                        print(
-                            f"Warning: Multi-backend fused metadata copy kernel failed with error: {e}, falling back to loop."
-                        )
-                    for i in range(self.speculative_num_steps - 1):
-                        self.attn_backends[
-                            i
-                        ].init_forward_metadata_replay_cuda_graph_from_precomputed(
-                            bs=bs,
-                            precomputed=precomputed,
-                            forward_mode=ForwardMode.DECODE,
-                        )
-            else:
-                # Less than 3 backends: copy to each backend individually
-                for i in range(self.speculative_num_steps - 1):
-                    self.attn_backends[
-                        i
-                    ].init_forward_metadata_replay_cuda_graph_from_precomputed(
-                        bs=bs,
-                        precomputed=precomputed,
-                        forward_mode=ForwardMode.DECODE,
-                    )
+            # Each step attends its own chain length, so each precomputes its own.
+            for backend in self.attn_backends:
+                precomputed = backend._precompute_replay_metadata(
+                    bs=bs,
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    seq_lens=forward_batch.seq_lens,
+                    seq_lens_cpu=forward_batch.seq_lens_cpu,
+                    forward_mode=ForwardMode.DECODE,
+                )
+                backend.init_forward_metadata_replay_cuda_graph_from_precomputed(
+                    bs=bs,
+                    precomputed=precomputed,
+                    forward_mode=ForwardMode.DECODE,
+                )
         else:
             for i in range(self.speculative_num_steps - 1):
                 self.attn_backends[i]._apply_cuda_graph_metadata(

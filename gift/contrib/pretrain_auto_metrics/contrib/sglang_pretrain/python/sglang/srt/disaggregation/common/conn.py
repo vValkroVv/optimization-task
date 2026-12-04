@@ -49,6 +49,23 @@ from sglang.srt.utils.network import (
 logger = logging.getLogger(__name__)
 
 
+def _register_prefill_dp_rank(bootstrap_addr: str, bootstrap_room: int, dp_rank: int):
+    try:
+        response = requests.post(
+            f"http://{bootstrap_addr}/register_dp_rank",
+            json={"bootstrap_room": bootstrap_room, "dp_rank": dp_rank},
+            timeout=5,
+        )
+        if response.status_code == 200:
+            return True
+        logger.error(
+            f"Failed to register prefill dp_rank: {response.status_code}, {response.text}"
+        )
+    except Exception as e:
+        logger.error(f"Failed to register prefill dp_rank: {e}")
+    return False
+
+
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -186,6 +203,11 @@ class CommonKVManager(BaseKVManager):
             # fail to receive the KV indices from the decode instance of this request.
             # These timeout requests should be aborted to release the tree cache.
             self.bootstrap_timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+            self._bootstrap_failures = {}
+            self._bootstrap_failure_condition = threading.Condition()
+            threading.Thread(
+                target=self._bootstrap_failure_retry_loop, daemon=True
+            ).start()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.enable_staging: bool = False
             self.connection_pool: Dict[str, Dict[str, Union[str, int]]] = {}
@@ -214,6 +236,33 @@ class CommonKVManager(BaseKVManager):
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
 
+    def notify_bootstrap_failure(self, bootstrap_addr: str, bootstrap_room: int):
+        with self._bootstrap_failure_condition:
+            self._bootstrap_failures.setdefault(
+                (bootstrap_addr, bootstrap_room), time.monotonic() + self.max_wait
+            )
+            self._bootstrap_failure_condition.notify()
+
+    def _retry_bootstrap_failures(self):
+        with self._bootstrap_failure_condition:
+            pending = list(self._bootstrap_failures.items())
+        for (addr, room), deadline in pending:
+            expired = time.monotonic() >= deadline
+            if expired or _register_prefill_dp_rank(addr, room, -1):
+                with self._bootstrap_failure_condition:
+                    self._bootstrap_failures.pop((addr, room), None)
+                if expired:
+                    logger.error(f"Expired bootstrap failure notification for {room=}")
+
+    def _bootstrap_failure_retry_loop(self):
+        while True:
+            with self._bootstrap_failure_condition:
+                self._bootstrap_failure_condition.wait_for(
+                    lambda: bool(self._bootstrap_failures)
+                )
+            self._retry_bootstrap_failures()
+            time.sleep(1)
+
     def check_status(self, bootstrap_room: int) -> KVPoll:
         return self.request_status[bootstrap_room]
 
@@ -229,7 +278,7 @@ class CommonKVManager(BaseKVManager):
         else:
             if status == KVPoll.Failed:
                 self.request_status[bootstrap_room] = KVPoll.Failed
-            else:
+            elif self.request_status[bootstrap_room] != KVPoll.Failed:
                 self.request_status[bootstrap_room] = max(
                     self.request_status[bootstrap_room], status
                 )
@@ -821,19 +870,9 @@ class CommonKVSender(BaseKVSender):
 
     def _register_prefill_dp_rank(self):
         """Register this request's prefill dp_rank to the bootstrap server."""
-        url = f"http://{self.bootstrap_server_url}/register_dp_rank"
-        payload = {
-            "bootstrap_room": self.bootstrap_room,
-            "dp_rank": self.kv_mgr.attn_dp_rank,
-        }
-        try:
-            response = requests.post(url, json=payload, timeout=5)
-            if response.status_code != 200:
-                logger.error(
-                    f"Failed to register prefill dp_rank: {response.status_code}, {response.text}"
-                )
-        except Exception as e:
-            logger.error(f"Failed to register prefill dp_rank: {e}")
+        _register_prefill_dp_rank(
+            self.bootstrap_server_url, self.bootstrap_room, self.kv_mgr.attn_dp_rank
+        )
 
     def init(self, num_kv_indices: int, aux_index: Optional[int] = None):
         self.num_kv_indices = num_kv_indices
@@ -927,6 +966,11 @@ class CommonKVSender(BaseKVSender):
             f"in KVPoll.Bootstrapping",
         )
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        self.conclude_state = KVPoll.Failed
+        # Decode may still be waiting for allocation, without a transfer address.
+        self.kv_mgr.notify_bootstrap_failure(
+            self.bootstrap_server_url, self.bootstrap_room
+        )
         return KVPoll.Failed
 
     def poll(self) -> KVPoll:
@@ -1430,10 +1474,13 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         bootstrap_room = int(data["bootstrap_room"])
         dp_rank = int(data["dp_rank"])
         async with self.lock:
-            self.room_to_dp_rank[bootstrap_room] = {
-                "dp_rank": dp_rank,
-                "timestamp": time.time(),
-            }
+            previous = self.room_to_dp_rank.get(bootstrap_room)
+            # A late registration from another TP/PP rank cannot undo failure.
+            if previous is None or previous["dp_rank"] != -1:
+                self.room_to_dp_rank[bootstrap_room] = {
+                    "dp_rank": dp_rank,
+                    "timestamp": time.time(),
+                }
         logger.debug(f"Registered dp_rank={dp_rank} for {bootstrap_room=}")
         return web.Response(text="OK", status=200)
 
@@ -1457,7 +1504,15 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 expired_keys = [
                     key
                     for key, value in self.room_to_dp_rank.items()
-                    if current_time - value["timestamp"] > self.entry_cleanup_interval
+                    if current_time - value["timestamp"]
+                    > (
+                        max(
+                            self.entry_cleanup_interval,
+                            envs.SGLANG_DISAGGREGATION_MAX_WAIT.get(),
+                        )
+                        if value["dp_rank"] == -1
+                        else self.entry_cleanup_interval
+                    )
                 ]
                 for key in expired_keys:
                     del self.room_to_dp_rank[key]

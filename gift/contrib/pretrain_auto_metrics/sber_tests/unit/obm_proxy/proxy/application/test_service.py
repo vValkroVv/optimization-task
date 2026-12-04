@@ -3,10 +3,11 @@ import json
 import logging
 import sys
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.responses import Response
 
 sys.modules.setdefault("transformers", MagicMock())
@@ -60,6 +61,18 @@ class _FailingTokenizerGateway(_DummyTokenizerGateway):
         self, messages, tools, add_generation_prompt, tokenize, **kwargs
     ):
         raise RuntimeError("template error")
+
+
+class _StringTokenizerGateway(_DummyTokenizerGateway):
+    def apply_chat_template(
+        self, messages, tools, add_generation_prompt, tokenize, **kwargs
+    ):
+        super().apply_chat_template(
+            messages, tools, add_generation_prompt, tokenize, **kwargs
+        )
+        if tokenize:
+            return [1, 2, 3]
+        return "<|user|>video prompt"
 
 
 class _DummyResponse:
@@ -262,7 +275,7 @@ class TestDialogAffinity:
             ),
         ],
     )
-    def test_json_routing_keys_are_safe_as_http_headers_without_rewriting_body(
+    def test_json_routing_key_matches_header_without_mutating_request(
         self, key, header
     ):
         seen = []
@@ -287,7 +300,8 @@ class TestDialogAffinity:
                 request.app.state.http_client = client
                 response = await service.handle_generate(request)
                 assert response.status_code == 200
-                assert seen == [(header, body)]
+                assert seen == [(header, {"input_ids": [1, 2], "routing_key": header})]
+                assert body == {"input_ids": [1, 2], "routing_key": key}
 
         asyncio.run(send())
 
@@ -934,6 +948,47 @@ class TestProxyServiceEdgeCases:
                 )
             )
 
+    @pytest.mark.parametrize(
+        "timeout_type",
+        [
+            httpx.ConnectTimeout,
+            httpx.ReadTimeout,
+            httpx.WriteTimeout,
+            httpx.PoolTimeout,
+        ],
+    )
+    def test_request_sglang_exhausts_timeout_retries_once_and_returns_502(
+        self, monkeypatch, timeout_type
+    ):
+        post = AsyncMock(side_effect=timeout_type("upstream timed out"))
+        request = _DummyRequest()
+        request.app.state.http_client = types.SimpleNamespace(post=post)
+        service = _service(sglang_gateway=SGLangGateway())
+        body = SGLangChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}], max_tokens=10
+        )
+        monkeypatch.setattr(
+            service._request_sglang.retry, "stop", stop_after_attempt(3)
+        )
+        monkeypatch.setattr(service._request_sglang.retry, "wait", wait_fixed(0))
+        monkeypatch.setattr(SGLangGateway.proxy_to_sglang.retry, "wait", wait_fixed(0))
+
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(
+                service._request_sglang(
+                    request=request,
+                    incoming_body=body,
+                    input_ids=[1, 2, 3],
+                    sampling_params=service._build_sampling_params(body=body),
+                )
+            )
+
+        assert post.await_count == 11
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.detail == (
+            "Failed to reach sglang server on port 30000: upstream timed out"
+        )
+
     @pytest.mark.parametrize("status_code", [429, 500])
     def test_request_sglang_raises_retryable_status_for_429_and_5xx(
         self, status_code: int
@@ -967,7 +1022,7 @@ class TestProxyServiceEdgeCases:
                 )
             )
 
-    @pytest.mark.parametrize("media_field", ["image_data", "audio_data"])
+    @pytest.mark.parametrize("media_field", ["image_data", "audio_data", "video_data"])
     def test_request_sglang_includes_media_data_in_payload_when_provided(
         self, media_field
     ):
@@ -1012,6 +1067,166 @@ class TestProxyServiceEdgeCases:
         assert len(gateway.generate_calls) == 1
         sent = gateway.generate_calls[0]["payload"]
         assert sent[media_field] == media_data
+
+    def test_request_sglang_sends_prompt_text_when_provided(self):
+        gateway = _DummySGLangGateway(
+            generate_response=_DummyResponse(
+                status_code=200,
+                content=_generate_payload(text="ok"),
+            )
+        )
+        service = _service(sglang_gateway=gateway)
+        params = service._build_sampling_params(
+            body=SGLangChatCompletionRequest(
+                model="custom-model",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=10,
+            )
+        )
+        service._request_sglang.retry.stop = stop_after_attempt(1)
+        service._request_sglang.retry.wait = wait_fixed(0)
+
+        asyncio.run(
+            service._request_sglang(
+                request=_DummyRequest(),
+                incoming_body=SGLangChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}]
+                ),
+                prompt_text="chat template string",
+                sampling_params=params,
+            )
+        )
+
+        sent = gateway.generate_calls[0]["payload"]
+        assert sent["text"] == "chat template string"
+        assert "input_ids" not in sent
+
+    def test_request_sglang_raises_retryable_when_no_input_ids_or_prompt_text(self):
+        service = _service()
+        params = service._build_sampling_params(
+            body=SGLangChatCompletionRequest(
+                model="custom-model",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=10,
+            )
+        )
+        service._request_sglang.retry.stop = stop_after_attempt(1)
+        service._request_sglang.retry.wait = wait_fixed(0)
+
+        with pytest.raises(SGLangRetryableRequestError):
+            asyncio.run(
+                service._request_sglang(
+                    request=_DummyRequest(),
+                    incoming_body=SGLangChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}]
+                    ),
+                    sampling_params=params,
+                )
+            )
+
+    def test_request_sglang_forwards_use_audio_in_video_with_video_data(self):
+        gateway = _DummySGLangGateway(
+            generate_response=_DummyResponse(
+                status_code=200,
+                content=_generate_payload(text="ok"),
+            )
+        )
+        service = _service(sglang_gateway=gateway)
+        params = service._build_sampling_params(
+            body=SGLangChatCompletionRequest(
+                model="custom-model",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=10,
+            )
+        )
+        service._request_sglang.retry.stop = stop_after_attempt(1)
+        service._request_sglang.retry.wait = wait_fixed(0)
+
+        asyncio.run(
+            service._request_sglang(
+                request=_DummyRequest(),
+                incoming_body=SGLangChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}]
+                ),
+                prompt_text="vid",
+                video_data={"url": "file.mp4"},
+                use_audio_in_video=False,
+                sampling_params=params,
+            )
+        )
+
+        sent = gateway.generate_calls[0]["payload"]
+        assert sent["video_data"] == {"url": "file.mp4"}
+        assert sent["use_audio_in_video"] is False
+
+    @pytest.mark.parametrize(
+        "body_kwargs,video_data,expected",
+        [
+            ({}, None, False),
+            ({"use_audio_in_video": False}, "clip", False),
+            ({"use_audio_in_video": True}, "clip", True),
+            (
+                {"chat_template_kwargs": {"video_no_audio": True}},
+                "clip",
+                False,
+            ),
+            ({}, "clip", True),
+        ],
+    )
+    def test_resolve_use_audio_in_video(self, body_kwargs, video_data, expected):
+        body = SGLangChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            **body_kwargs,
+        )
+        assert (
+            ProxyService._resolve_use_audio_in_video(body, video_data=video_data)
+            is expected
+        )
+
+    def test_custom_video_request_uses_string_template_as_sglang_text(self):
+        tokenizer_gateway = _StringTokenizerGateway()
+        gateway = _DummySGLangGateway(
+            generate_response=_DummyResponse(
+                status_code=200,
+                content=_generate_payload(text="answer"),
+            )
+        )
+        service = _service(tokenizer_gateway=tokenizer_gateway, sglang_gateway=gateway)
+        body = SGLangChatCompletionRequest(
+            model="custom-model",
+            messages=[{"role": "user", "content": "describe video"}],
+            video_data="base64video",
+            use_audio_in_video=False,
+            max_tokens=5,
+        )
+
+        response = asyncio.run(
+            service.handle_chat_completions_custom(_DummyRequest(), body)
+        )
+        assert response.status_code == 200
+
+        assert tokenizer_gateway.calls[0]["tokenize"] is False
+        sent = gateway.generate_calls[0]["payload"]
+        assert sent["text"] == "<|user|>video prompt"
+        assert "input_ids" not in sent
+        assert sent["video_data"] == "base64video"
+        assert sent["use_audio_in_video"] is False
+
+    def test_custom_video_request_rejects_non_string_template_output(self):
+        service = _service(tokenizer_gateway=_DummyTokenizerGateway())
+        body = SGLangChatCompletionRequest(
+            model="custom-model",
+            messages=[{"role": "user", "content": "describe video"}],
+            video_data="base64video",
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(service.handle_chat_completions_custom(_DummyRequest(), body))
+
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.detail == (
+            "Video requests require string chat template output"
+        )
 
     def test_build_sampling_params_copies_optional_sampling_fields(self):
         service = _service()
@@ -1162,6 +1377,69 @@ class TestNormalizeAssistantMessageForTemplate:
 
 
 class TestSamplingOverrides:
+    @pytest.mark.parametrize("enabled", [True, False])
+    @pytest.mark.parametrize("batched", [True, False])
+    def test_generate_drops_sampling_params_and_preserves_generation_controls(
+        self, enabled, batched
+    ):
+        sampling = {
+            "temperature": 0.0,
+            "top_p": 0.1,
+            "top_k": 1,
+            "min_p": 0.2,
+            "frequency_penalty": 0.5,
+            "presence_penalty": 0.5,
+            "repetition_penalty": 1.5,
+            "seed": 42,
+            "sampling_seed": 43,
+            "logit_bias": {"1": 2},
+        }
+        controls = {
+            "max_new_tokens": 64,
+            "stop": ["END"],
+            "stop_token_ids": [2],
+            "n": 2,
+            "json_schema": '{"type":"object"}',
+        }
+        sample = {**sampling, **controls}
+        body = {
+            "input_ids": [1, 2],
+            "sampling_params": [sample, sample] if batched else sample,
+        }
+        original = json.loads(json.dumps(body))
+        model_defaults = {"temperature": 0.8, "top_p": 0.95}
+        gateway = _DummySGLangGateway(proxy_response=_DummyResponse())
+        service = _service(
+            settings=_settings(
+                use_default_sampling_params=enabled, sampling_params=model_defaults
+            ),
+            sglang_gateway=gateway,
+        )
+
+        asyncio.run(service.handle_generate(_DummyRequest(body=body)))
+
+        expected = controls if enabled else {**sample, **model_defaults}
+        assert gateway.proxy_calls[0]["body"] == {
+            "input_ids": [1, 2],
+            "sampling_params": [expected, expected] if batched else expected,
+        }
+        assert body == original
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_completions_without_model_config_uses_backend_defaults(self, enabled):
+        controls = {"prompt": "hello", "max_tokens": 64, "stop": ["END"], "n": 2}
+        body = {**controls, "temperature": 0.0, "top_k": 1, "seed": 42}
+        gateway = _DummySGLangGateway(proxy_response=_DummyResponse())
+        service = _service(
+            settings=_settings(use_default_sampling_params=enabled),
+            sglang_gateway=gateway,
+        )
+
+        asyncio.run(service.handle_completions(_DummyRequest(body=body)))
+
+        assert gateway.proxy_calls[0]["body"] == (controls if enabled else body)
+        assert body == {**controls, "temperature": 0.0, "top_k": 1, "seed": 42}
+
     @pytest.mark.parametrize(
         "params",
         [
@@ -1185,7 +1463,10 @@ class TestSamplingOverrides:
         original = json.loads(json.dumps(body))
         gateway = _DummySGLangGateway(proxy_response=_DummyResponse())
         service = _service(
-            settings=_settings(sampling_params=overrides), sglang_gateway=gateway
+            settings=_settings(
+                use_default_sampling_params=False, sampling_params=overrides
+            ),
+            sglang_gateway=gateway,
         )
 
         response = asyncio.run(service.handle_generate(_DummyRequest(body=body)))
@@ -1208,7 +1489,10 @@ class TestSamplingOverrides:
         body = {"prompt": "hi", "temperature": 0.9, "max_tokens": 12}
         gateway = _DummySGLangGateway(proxy_response=_DummyResponse())
         service = _service(
-            settings=_settings(sampling_params={"temperature": 0.3, "top_k": 40}),
+            settings=_settings(
+                use_default_sampling_params=False,
+                sampling_params={"temperature": 0.3, "top_k": 40},
+            ),
             sglang_gateway=gateway,
         )
 

@@ -5,7 +5,7 @@ import shutil
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from omegaconf import OmegaConf
 
@@ -14,6 +14,7 @@ from ...anonymizer import Anonymizer
 from ...config_model import (
     GigaMetricEvaluatorConfig,
     GigaMetricJudgedEvaluatorConfig,
+    MetricsEvaluatorConfig,
     ModelInfoConfig,
 )
 from ...job_dispatcher.measurement import MeasurementUpload
@@ -22,11 +23,14 @@ from ...metrics.evaluators.interface import (
     MetricsEvaluator,
     ParallelInferenceEvaluator,
 )
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 
 class GigaMetricEvaluator(MetricsEvaluator):
     SHOOTER_NAME = "gigametric"
+    autometric_runs_config: GigaMetricEvaluatorConfig
+    artifacts_path: Path
+    metrics_dir: Path
     # Benchmarks not listed here keep all their exported metrics.
     _METRICS_ALLOWLIST: dict[str, set[str]] = {
         "bank_agents__ai_mentor_factology": {"mean_factology_pass"},
@@ -69,11 +73,12 @@ class GigaMetricEvaluator(MetricsEvaluator):
 
     def setup(
         self,
-        autometric_runs_config: GigaMetricEvaluatorConfig,
+        autometric_runs_config: MetricsEvaluatorConfig,
         artifacts_path: Path,
         hf_checkpoint_path: Path,
         model_info: ModelInfoConfig,
     ) -> None:
+        autometric_runs_config = cast(GigaMetricEvaluatorConfig, autometric_runs_config)
         self.autometric_runs_config = autometric_runs_config
         self.artifacts_path = Path(artifacts_path)
         self.hf_checkpoint_path = Path(hf_checkpoint_path)
@@ -131,11 +136,15 @@ class GigaMetricEvaluator(MetricsEvaluator):
                 successful = self._run_validation_process(cmd, env, validation_id)
             finally:
                 for suffix in (".tar.gz", ".tar.gz.enc"):
+                    run_archive = self.base_dir / f"{validation_id}{suffix}"
+                    if run_archive.exists():
+                        run_archive.chmod(run_archive.stat().st_mode | 0o044)
                     archive = scoring_base.with_name(f"{validation_id}{suffix}")
                     if archive.exists():
                         target = archives_dir / archive.name
                         temporary = target.with_name(target.name + ".tmp")
                         shutil.copyfile(archive, temporary)
+                        temporary.chmod(temporary.stat().st_mode | 0o044)
                         temporary.replace(target)
                         alternate_suffix = (
                             ".tar.gz" if suffix == ".tar.gz.enc" else ".tar.gz.enc"
@@ -158,6 +167,7 @@ class GigaMetricEvaluator(MetricsEvaluator):
             cwd=str(self._papayametric_root()),
             env=env,
             run_name=f"GigaMetric {validation_id}",
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         try:
             sm.start()
@@ -418,7 +428,7 @@ class GigaMetricEvaluator(MetricsEvaluator):
                 "ARTIFACTS_ARCHIVE_ENABLED": "1",
             }
         )
-        env.setdefault("RLI_API_BASE", self.get_rli_url())
+        env.update(self.rli_env(env=env))
         return env
 
     def _gigametric_version(self) -> str:
@@ -452,7 +462,7 @@ class GigaMetricEvaluator(MetricsEvaluator):
         JD.send_evaluator_metrics(
             hf_checkpoint_path=self.hf_checkpoint_path,
             metrics_dir=self.metrics_dir,
-            jd_metrics=processed_metrics,
+            jd_metrics=dict(processed_metrics),
             shooter_name=GigaMetricEvaluator.SHOOTER_NAME,
             shooter_version=shooter_version,
             model_info=self.model_info,
@@ -466,14 +476,18 @@ class GigaMetricEvaluator(MetricsEvaluator):
 
 class GigaMetricJudgedEvaluator(GigaMetricEvaluator, ParallelInferenceEvaluator):
     SHOOTER_NAME = "gigametric_judged"
+    autometric_runs_config: GigaMetricJudgedEvaluatorConfig
 
     def setup(
         self,
-        autometric_runs_config: GigaMetricJudgedEvaluatorConfig,
+        autometric_runs_config: MetricsEvaluatorConfig,
         artifacts_path: Path,
         hf_checkpoint_path: Path,
         model_info: ModelInfoConfig,
     ) -> None:
+        autometric_runs_config = cast(
+            GigaMetricJudgedEvaluatorConfig, autometric_runs_config
+        )
         super().setup(
             autometric_runs_config=autometric_runs_config,
             artifacts_path=artifacts_path,
@@ -521,7 +535,10 @@ class GigaMetricJudgedEvaluator(GigaMetricEvaluator, ParallelInferenceEvaluator)
         cfg = self.autometric_runs_config
         if cfg.validation_config is not None:
             return copy.deepcopy(cfg.validation_config)
-        return OmegaConf.to_container(OmegaConf.load(self.config_path), resolve=False)
+        return cast(
+            dict[str, Any],
+            OmegaConf.to_container(OmegaConf.load(self.config_path), resolve=False),
+        )
 
     def _judge_validation_id(self, judge_model_name: str) -> str:
         return f"{self.validation_id}_{self._model_slug(judge_model_name)}"

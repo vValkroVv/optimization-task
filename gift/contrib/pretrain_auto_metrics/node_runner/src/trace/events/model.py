@@ -28,12 +28,14 @@ class TraceEvent(BaseModel):
     error: Optional[str] = None
 
     run_name: Optional[str] = None
+    mode: Optional[str] = None
     checkpoint_path: Optional[str] = None
     model_class: Optional[str] = None
     model_size: Optional[str] = None
     model_username: Optional[str] = None
     global_nnodes: Optional[int] = None
     tz_offset_seconds: Optional[float] = None
+    inference_args: Optional[dict[str, str]] = None
 
     @model_validator(mode="after")
     def _check_shape(self) -> "TraceEvent":
@@ -45,7 +47,7 @@ class TraceEvent(BaseModel):
             raise ValueError("end event requires status")
         return self
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def event_id(self) -> str:
         if self.kind == "barrier":

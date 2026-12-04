@@ -561,15 +561,16 @@ def move_accept_tokens_to_target_kvcache(
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
 
-    Spec batches skip the refresh in prepare_for_decode, and filter/merge
-    null these fields, so they must be rebuilt right before verify. Clearing
-    the mask also keeps a stale extend-time mask from triggering in-forward
-    tracking during TARGET_VERIFY; tracking is done in
-    commit_mamba_states_after_verify instead.
+    Spec batches snapshot the destinations in prepare_for_decode.  Keep that
+    snapshot through TARGET_VERIFY because overlap result processing can
+    mutate the request objects before this helper runs.  Clearing the mask
+    keeps a stale decode-time mask from triggering in-forward tracking during
+    TARGET_VERIFY; tracking is done in commit_mamba_states_after_verify.
     """
     if not get_global_server_args().enable_mamba_extra_buffer():
         return
-    set_mamba_track_indices_from_reqs(batch)
+    if batch.mamba_track_indices is None:
+        set_mamba_track_indices_from_reqs(batch)
     batch.mamba_track_mask = None
     batch.mamba_track_seqlens = None
 

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from node_runner.src.config_model import (
     SglangPdInferenceConfig,
 )
 from node_runner.src.config_model import ModelInfoConfig as ModelInfo
+from node_runner.src.job_dispatcher.cache_scores import LmmsEvalMetricsDirCacheBuilder
 from node_runner.src.metrics.evaluators.lmms_eval import LmmsEvalEvaluator
 
 pytestmark = pytest.mark.unit
@@ -275,7 +277,7 @@ class TestLmmsEvalEvaluatorSetup:
             chartqa_config["model"]["api"]["obm_proxy"]["api"]["base_url"]
             == LOCAL_OBM_PROXY_BASE_URL
         )
-        assert chartqa_config["model"]["api"]["obm_proxy"]["api"]["timeout"] == 21600
+        assert chartqa_config["model"]["api"]["obm_proxy"]["api"]["timeout"] == 7200
         assert (
             chartqa_config["model"]["api"]["obm_proxy"]["parallel"]
             == OBM_PROXY_PARALLEL
@@ -591,6 +593,7 @@ class TestLmmsEvalEnvironment:
         monkeypatch.setenv(ENV_GIGAVISION_JOB_RUN_ID, ENV_STABLE_RUN_VALUE)
         monkeypatch.setenv(ENV_GIGAVISION_JOB_MODE, JOB_MODE_AUTO)
         monkeypatch.setenv(ENV_OTHER, ENV_KEEP_VALUE)
+        monkeypatch.setenv("PYTHONPATH", ENV_KEEP_VALUE)
 
         env = LmmsEvalEvaluator._build_subprocess_env()
 
@@ -599,9 +602,33 @@ class TestLmmsEvalEnvironment:
         assert env[ENV_GIGAVISION_JOB_RUN_ID] == ENV_STABLE_RUN_VALUE
         assert env[ENV_GIGAVISION_JOB_MODE] == JOB_MODE_AUTO
         assert env[ENV_OTHER] == ENV_KEEP_VALUE
+        submodule = lmms_eval_module._LMMS_EVAL_SUBMODULE
+        assert env["LMMS_EVAL_VERSION_FILE"] == str(
+            lmms_eval_module._LMMS_EVAL_VERSION_FILE
+        )
+        assert env["PYTHONPATH"] == os.pathsep.join(
+            [
+                str(submodule),
+                str(submodule / "packages" / "gigavision-eval" / "src"),
+                ENV_KEEP_VALUE,
+            ]
+        )
 
 
 class TestLmmsEvalRun:
+    def test_make_cache_scores_builder_returns_metrics_dir_builder(
+        self, tmp_path: Path
+    ) -> None:
+        evaluator = LmmsEvalEvaluator()
+        evaluator.metrics_dir = tmp_path / METRICS_DIRNAME
+        run_files = {tmp_path / "results.json"}
+
+        builder = evaluator.make_cache_scores_builder(run_files=run_files)
+
+        assert isinstance(builder, LmmsEvalMetricsDirCacheBuilder)
+        assert builder.metrics_dir == evaluator.metrics_dir
+        assert builder.run_files == run_files
+
     def test_after_run_sends_and_links_metrics(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ):
@@ -612,6 +639,11 @@ class TestLmmsEvalRun:
         metrics_tar = tmp_path / METRICS_TAR_FILENAME
         calls = []
 
+        monkeypatch.setattr(
+            JD,
+            "upload_metrics_and_cache_scores",
+            lambda **kwargs: calls.append(("upload", kwargs.get("shooter_name"))),
+        )
         monkeypatch.setattr(
             evaluator,
             "_send_metrics_to_jd",
@@ -634,7 +666,9 @@ class TestLmmsEvalRun:
 
         evaluator.after_run({METRIC_GENERIC: VALUE_1_0})
 
+        assert calls[0] == ("upload", "lmms_eval")
         assert calls == [
+            ("upload", "lmms_eval"),
             ("send", {METRIC_GENERIC: VALUE_1_0}),
             (
                 "tar",
@@ -661,6 +695,7 @@ class TestLmmsEvalRun:
             "_run_command",
             lambda command, run_name: commands.append((command, run_name)),
         )
+        monkeypatch.setattr(evaluator, "_record_lmms_eval_version", lambda: None)
 
         evaluator.run()
 
@@ -679,9 +714,53 @@ class TestLmmsEvalRun:
             commands.append((command, run_name))
 
         monkeypatch.setattr(evaluator, "_run_command", fake_run_command)
+        monkeypatch.setattr(evaluator, "_record_lmms_eval_version", lambda: None)
         evaluator.run()
 
         assert commands == [([COMMAND_CMD], RUN_TASK)]
+
+    def test_record_lmms_eval_version(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        evaluator = LmmsEvalEvaluator()
+        evaluator.lmms_eval_venv_python = LMMS_EVAL_VENV_PYTHON
+        evaluator.metrics_dir = tmp_path
+        submodule = tmp_path / "lmms-eval"
+        (submodule / "lmms_eval").mkdir(parents=True)
+        monkeypatch.setattr(lmms_eval_module, "_LMMS_EVAL_SUBMODULE", submodule)
+        commands = []
+
+        def fake_run_command(command: list[str], run_name: str) -> None:
+            commands.append(command)
+            Path(command[-1]).write_text("0.7.1+gv.0.3.5-3-g0123456789ab\n")
+
+        monkeypatch.setattr(evaluator, "_run_command", fake_run_command)
+
+        evaluator._record_lmms_eval_version()
+
+        assert commands == [
+            [
+                LMMS_EVAL_VENV_PYTHON,
+                "-m",
+                "gigavision_eval.cli.main",
+                "jd",
+                "version",
+                "--output",
+                str(tmp_path / "lmms_eval_version.txt"),
+            ]
+        ]
+        assert evaluator.shooter_version == "0.7.1+gv.0.3.5-3-g0123456789ab"
+
+    def test_record_lmms_eval_version_requires_submodule(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        evaluator = LmmsEvalEvaluator()
+        submodule = tmp_path / "lmms-eval"
+        submodule.mkdir()
+        monkeypatch.setattr(lmms_eval_module, "_LMMS_EVAL_SUBMODULE", submodule)
+
+        with pytest.raises(RuntimeError, match="git submodule update --init"):
+            evaluator._record_lmms_eval_version()
 
     def test_run_command_uses_subprocess_manager(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -696,6 +775,7 @@ class TestLmmsEvalRun:
                 stdout_file,
                 name: str,
                 env: dict[str, str],
+                timeout=None,
             ) -> None:
                 events.append(("init", command, log_file, stdout_file, name, env))
 
@@ -1132,8 +1212,7 @@ class TestLmmsEvalAfterRun:
         evaluator.metrics_dir = tmp_path / "metrics"
         evaluator.metrics_dir.mkdir()
         evaluator.model_info = _model_info()
-        evaluator.lmms_eval_version_file = str(tmp_path / "version.txt")
-        Path(evaluator.lmms_eval_version_file).write_text("0.5.0", encoding="utf-8")
+        evaluator.shooter_version = "0.5.0"
         evaluator.lmms_eval_venv_python = "/home/user/lmms_eval/bin/python"
         evaluator.run_env = {"ENV": "1"}
         evaluator._jd_metrics = {"AI2D_acc": 0.8}
@@ -1156,6 +1235,10 @@ class TestLmmsEvalAfterRun:
             ),
             ("metrics_dir", "metrics_dir is not set, skipping JD metrics send"),
             ("model_info", "model_info is not set, skipping JD metrics send"),
+            (
+                "shooter_version",
+                "shooter_version is not set, skipping JD metrics send",
+            ),
         ],
     )
     def test_send_metrics_to_jd_skips_when_context_is_missing(
@@ -1869,3 +1952,31 @@ class TestLmmsEvalAfterRun:
             "No lmms-eval run config found, skipping JD metric mapping sync",
             "Skipping lmms-eval latest-merged publication: CI cache is unavailable or incomplete",
         ]
+
+    def test_send_metrics_to_jd_sets_cache_dir_s3_path_when_raw_upload_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        evaluator, _ = self._prepared_evaluator(tmp_path)
+        cache_dir_url = "gigaeye-s3:gigaeye-pretrain-checkpoints/test/cache_dir"
+        evaluator.cache_s3_paths = {"cache_dir_s3_path": cache_dir_url}
+        monkeypatch.setattr(
+            evaluator,
+            "_upload_jd_cache",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr(
+            evaluator,
+            "_sync_jd_dataset_mapping",
+            lambda _config: None,
+        )
+        captured = {}
+
+        def fake_send_metrics(body: dict, _artifacts: Path) -> bool:
+            captured.update(body=body)
+            return True
+
+        monkeypatch.setattr(JD, "send_metrics", fake_send_metrics)
+
+        evaluator._send_metrics_to_jd({"AI2D_acc": 0.8})
+
+        assert captured["body"]["cache_dir_s3_path"] == cache_dir_url

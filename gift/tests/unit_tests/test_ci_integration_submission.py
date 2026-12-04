@@ -336,6 +336,13 @@ def test_torchcomms_preflight_parses_each_tests_overrides(monkeypatch, tmp_path)
         (Path(case[2]).name, 8) for case in submit_integration_job.TORCHCOMMS_TESTS
     ]
     assert ("parallelism.context_parallel_degree", "2") in seen[0][1]
+    assert ("parallelism.pipeline_parallel_degree", "2") in seen[0][1]
+    assert ("parallelism.full_dtensor", "true") not in seen[0][1]
+    assert Path(seen[0][0]).stem == "llama3_debug_flex_attn"
+    assert ("comm.mode", "torchcomms") in seen[1][1]
+    assert ("parallelism.tensor_parallel_degree", "1") in seen[1][1]
+    assert ("parallelism.pipeline_parallel_degree", "2") in seen[1][1]
+    assert ("parallelism.full_dtensor", "true") not in seen[1][1]
     assert ("compile.enable", "true") in seen[1][1]
 
 

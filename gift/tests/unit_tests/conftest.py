@@ -18,8 +18,8 @@ import pytest
 # A meta-path finder, not fixed sys.modules entries: once ``import triton``
 # succeeds, torch imports arbitrary ``triton.*`` submodules and uses some
 # attributes as types in isinstance checks (e.g. flop_counter's ``JITFunction``).
-# So any ``triton.*`` name gets a module, CamelCase attributes get empty classes
-# and the rest get pass-through decorators.
+# So any ``triton.*`` name gets a module, CamelCase attributes and the lowercase
+# scalar types get empty classes, and the rest get pass-through decorators.
 
 
 class _TritonStub(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -33,6 +33,10 @@ class _TritonStub(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         module.__path__ = []
         module.__version__ = "0.0.0"  # pyrefly: ignore [missing-attribute]
         module.__getattr__ = self._make_attr  # PEP 562, per-module
+        if spec.name == "triton.backends":
+            # Import-only stubs provide no executable Triton backend. PyTorch's
+            # CPU compiler probes this registry before choosing its backend.
+            module.backends = {}  # pyrefly: ignore [missing-attribute]
         return module
 
     def exec_module(self, module):
@@ -42,14 +46,14 @@ class _TritonStub(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def _make_attr(name):
         if name.startswith("__"):
             raise AttributeError(name)
-        if name[0].isupper():
+        if name[0].isupper() or name in {"constexpr", "dtype"}:
             # Used in isinstance checks and constructed with arbitrary args.
             return type(name, (), {"__init__": lambda self, *a, **k: None})
         return _AnyStub()
 
 
 class _AnyStub:
-    """Stand-in for lowercase triton attributes: pass-through decorator, callable,
+    """Stand-in for other lowercase triton attributes: pass-through decorator, callable,
     and every attribute is another stub."""
 
     def __call__(self, *args, **kwargs):
@@ -65,6 +69,20 @@ class _AnyStub:
 
 if importlib.util.find_spec("triton") is None and "triton" not in sys.modules:
     sys.meta_path.append(_TritonStub())
+
+
+@pytest.fixture
+def gated_rmsnorm_build(monkeypatch):
+    """Allow CPU/meta model construction without the optional FLA package."""
+    if importlib.util.find_spec("fla") is not None:
+        return
+
+    from tests.unit_tests.norm_helpers import CPUReferenceGatedRMSNorm
+    from torchtitan.config.schema.models.common.norms.fused_gated_rmsnorm import (
+        FusedRMSNormGatedConfig,
+    )
+
+    monkeypatch.setattr(FusedRMSNormGatedConfig, "_owner", CPUReferenceGatedRMSNorm)
 
 
 @pytest.fixture(autouse=True)

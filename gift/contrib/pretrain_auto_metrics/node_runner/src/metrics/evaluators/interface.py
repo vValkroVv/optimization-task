@@ -4,10 +4,12 @@ import json
 import os
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, ClassVar, Optional
+from urllib.parse import urlsplit
 
 from ...job_dispatcher import JD
 from ...job_dispatcher.cache_scores import CacheScoresBuilder
@@ -16,6 +18,7 @@ from ...config_model import (
     MetricsEvaluatorConfig,
     ModelInfoConfig,
 )
+from ...obm_proxy.obm_proxy_manager import ObmProxyManager
 from ...trace.events.model import PhaseName
 
 EVALUATED = "evaluated"
@@ -47,13 +50,34 @@ class Stage:
 
 class MetricsEvaluator(ABC):
     LATENCY = False
+    PUBLISH_PARTIAL_METRICS = False
+    METRICS_DIR_NAME: ClassVar[str]
+    hf_checkpoint_path: Path
+    run: Callable[[], None]
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.autometric_runs_config: MetricsEvaluatorConfig | None = None
-        self.artifacts_path = None
-        self.metrics_dir = None
+        self.artifacts_path: Path | None = None
+        self.metrics_dir: Path | None = None
         self.measurement_files: MeasurementFiles | None = None
         self.cmds_to_run = None
+
+    @property
+    def egress_root_urls(self) -> dict[str, str]:
+        assert self.autometric_runs_config is not None
+        return self.autometric_runs_config.egress_root_urls
+
+    @property
+    def internet(self) -> bool:
+        return JD.internet_is_available()
+
+    @staticmethod
+    def _pythonpath_without_contrib_lm_eval(pythonpath: str) -> str:
+        return ":".join(
+            p
+            for p in pythonpath.split(":")
+            if p and "contrib/lm_evaluation_harness" not in p
+        )
 
     @staticmethod
     def _load_json_file(file_path: Path) -> dict:
@@ -67,6 +91,7 @@ class MetricsEvaluator(ABC):
     def _create_measurement_files(
         self, hf_checkpoint_path: Path, evaluator_name: str
     ) -> None:
+        assert self.metrics_dir is not None
         self.measurement_files = MeasurementFiles(
             self.metrics_dir,
             JD.read_metrics_files_mtime_ns(
@@ -79,12 +104,45 @@ class MetricsEvaluator(ABC):
 
     @property
     def log_file(self) -> Path:
+        assert self.metrics_dir is not None
         return self.metrics_dir / "autometrics.log"
 
     def get_rli_url(self) -> str:
-        if JD.internet_is_available():
-            return "https://rli.sberdevices.ru"
-        return "https://gym.static.space"
+        return self.egress_root_urls["rli"]
+
+    def rli_env(
+        self, variable: str = "RLI_API_BASE", *, env: Mapping[str, str] | None = None
+    ) -> dict[str, str]:
+        url = self.get_rli_url()
+        env = os.environ if env is None else env
+        no_proxy = ",".join(
+            filter(
+                None,
+                (
+                    env.get("NO_PROXY"),
+                    env.get("no_proxy"),
+                    *(
+                        urlsplit(root).hostname
+                        for root in self.egress_root_urls.values()
+                    ),
+                ),
+            )
+        )
+        return {variable: url, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
+
+    def egress_targets(self) -> dict[str, str]:
+        if self.internet:
+            return {"rli": "https://rli.sberdevices.ru"}
+        return {"rli": "https://gym.static.space"}
+
+    def register_egress(self, shooter: str, proxy: ObmProxyManager) -> None:
+        config = self.autometric_runs_config
+        assert config is not None
+        config.egress_root_urls = proxy.add_egress_targets(
+            shooter,
+            {**self.egress_targets(), **config.egress_overrides()},
+            config.egress_verify_ssl,
+        )
 
     def get_yt_url(self) -> str:
         if JD.internet_is_available():
@@ -170,6 +228,7 @@ class ScoringMetricsEvaluator(MetricsEvaluator):
     SCORING_PHASE = "evaluation"
 
     def stages(self) -> list[Stage]:
+        assert self.autometric_runs_config is not None
         (judge,) = self.autometric_runs_config.secondary_model_names
         generation = partial(self.run_phase, "generation")
         scoring = partial(self.run_phase, self.SCORING_PHASE)
@@ -184,6 +243,7 @@ class ScoringMetricsEvaluator(MetricsEvaluator):
 
 class ParallelInferenceEvaluator(MetricsEvaluator):
     def stages(self) -> list[Stage]:
+        assert self.autometric_runs_config is not None
         stages = []
         for judge in self.autometric_runs_config.secondary_model_names:
             run_with_judge = partial(self.run_on_model_name, judge)

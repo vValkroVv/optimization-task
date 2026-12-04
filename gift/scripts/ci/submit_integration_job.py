@@ -24,7 +24,7 @@ FEATURES_EXCLUDED_TESTS = (
     "cpu_offload+opt_in_bwd+TP+DP+CP",
     # torchcomms sees the outer Cloud MPI job as a single-rank world here.
     "torchcomms_3d_dp+cp+pp+compile",
-    "torchcomms_3d_dp+tp+pp+compile",
+    "torchcomms_2d_dp+pp+compile",
 )
 # (test name, description, experiment YAML, dot-path overrides). One job each:
 # torchcomms needs the Cloud pytorch2 launcher rather than torchrun.
@@ -39,12 +39,11 @@ TORCHCOMMS_TESTS = (
         "--compile.enable",
     ),
     (
-        "torchcomms_3d_dp+tp+pp+compile",
-        "FSDP+TP+PP+compile with torchcomms",
+        "torchcomms_2d_dp+pp+compile",
+        "FSDP+PP+compile with torchcomms",
         "configs/experiments/llama3_debug_ce_loss.yaml",
-        "--parallelism.full_dtensor "
         "--comm.mode torchcomms "
-        "--parallelism.tensor_parallel_degree 2 "
+        "--parallelism.tensor_parallel_degree 1 "
         "--parallelism.pipeline_parallel_degree 2 "
         "--compile.enable",
     ),
@@ -360,7 +359,13 @@ def _submit_and_monitor(
 
     job = test_job_cls(**job_kwargs)
     try:
-        job.submit()
+        should_monitor = True
+        if os.environ.get("MLSPACE_CI_PHASE"):
+            from job_submitter.integrations.gitlab import GitLabPipeline
+
+            should_monitor = GitLabPipeline().submit_or_attach(job, key=metadata_name)
+        else:
+            job.submit()
     except TypeError as exc:
         print(f"Cloud job submission failed: {exc}", file=sys.stderr)
         raise
@@ -379,6 +384,9 @@ def _submit_and_monitor(
         ngpu=ngpu,
         script=script,
     )
+
+    if not should_monitor:
+        return "Submitted"
 
     result = job.monitor(
         # Public API registration can lag behind successful submission.
@@ -407,6 +415,9 @@ def _submit_and_monitor(
 
 def main() -> int:
     args = _parser().parse_args()
+    success_status = (
+        "Submitted" if os.environ.get("MLSPACE_CI_PHASE") == "submit" else "Completed"
+    )
     _load_cloud_env()
 
     sys.path.insert(0, str(REPO_ROOT / "contrib" / "job_submitter"))
@@ -508,7 +519,7 @@ def main() -> int:
                 return 1
 
             print(f"\nFinal status for {test_name}: {final_status}")
-            if final_status != "Completed":
+            if final_status != success_status:
                 failed = True
 
         return 1 if failed else 0
@@ -560,7 +571,7 @@ def main() -> int:
         return 1
 
     print(f"\nFinal status: {final_status}")
-    return 0 if final_status == "Completed" else 1
+    return 0 if final_status == success_status else 1
 
 
 if __name__ == "__main__":

@@ -257,7 +257,14 @@ def test_dispatch_masks_before_transport_and_preserves_router_demand(
     demand = torch.tensor([4, 0])
     received = torch.tensor([1 if enabled else 4])
     dispatcher._dispatch_tokens = Mock(return_value=(x, received, object()))
-    dispatcher.dispatch(x, scores, ids, demand, score_before_experts=False)
+    dispatcher.dispatch(
+        x,
+        scores,
+        ids,
+        demand,
+        score_before_experts=False,
+        capacity_mask_T=torch.ones(x.shape[0], dtype=torch.bool, device=x.device),
+    )
     args = dispatcher._dispatch_tokens.call_args.args
     if enabled:
         torch.testing.assert_close(args[1], torch.tensor([[0], [-1], [-1], [-1]]))

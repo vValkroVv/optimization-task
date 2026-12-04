@@ -1,0 +1,35 @@
+task: legal_ru
+dataset_path: ai-sage/legal-ru
+dataset_kwargs:
+  data_files:
+    test: legal_ru.json
+test_split: test
+process_docs: !function utils.process_docs
+output_type: generate_until
+
+description: "Ниже экзаменационные задачи по российскому праву. Правильных вариантов может быть несколько. Ответ — буквы всех правильных вариантов в алфавитном порядке через запятую.\n\n"
+doc_to_text: "{{question.strip()}}"
+doc_to_target: "{{answer}}"
+process_results: !function utils.process_results
+
+num_fewshot: 5
+fewshot_config:
+  sampler: first_n
+  samples: !function utils.fewshot
+
+generation_kwargs:
+  until:
+    - "\n"
+    - "</s>"
+    - "<|im_end|>"
+  do_sample: false
+  temperature: 0.0
+  max_gen_toks: 16
+
+metric_list:
+  - metric: exact_match
+    aggregation: mean
+    higher_is_better: true
+
+metadata:
+  version: 1.0

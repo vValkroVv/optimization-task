@@ -89,7 +89,7 @@ def forward_tt(config_file, checkpoint_path, test_set):
             input_ids = input_ids.unsqueeze(0)
 
         # obtains the logits of only the last token in the predictions
-        predictions = model(input_ids)[:, -1, :].unsqueeze(1)
+        predictions = model(input_ids, token_mask=None)[:, -1, :].unsqueeze(1)
         output_list.append(predictions)
 
     del model

@@ -40,6 +40,12 @@ class _Engine:
     def stop(self):
         self._call("down")
 
+    def prepare_stop(self):
+        pass
+
+    def is_stopped(self):
+        return False
+
     def _call(self, action):
         self.calls.append((self.rank, self.key, action))
         if self.on_call:
@@ -179,6 +185,71 @@ def _outcomes(op_log: EngineOpLog, action, units_by_engine) -> dict[str, list[bo
     for op in pending:
         outcomes[op.engine_key].append(op.succeeded)
     return outcomes
+
+
+@pytest.mark.parametrize("shutdown_fails", [False, True])
+def test_release_waits_for_both_pd_leaders_before_cleaning_any_rank(
+    make_cluster, shutdown_fails
+):
+    cluster = make_cluster(4)
+    decode_shutting_down = threading.Event()
+    release_decode = threading.Event()
+    anchor = _unit(0, 1, 2, 3)
+
+    class Engine(_Engine):
+        def __init__(self, rank):
+            super().__init__(rank, EVALUATED, cluster.calls, units=[anchor])
+
+        def prepare_stop(self):
+            if self.rank not in (0, 2):
+                return
+            self._call("prepare_stop")
+            if self.rank == 2:
+                decode_shutting_down.set()
+                assert release_decode.wait(JOIN_SECONDS)
+                if shutdown_fails:
+                    raise TimeoutError("native shutdown timed out")
+
+    engines = [Engine(rank) for rank in range(4)]
+    logs = [EngineOpLog(cluster.oms[r], {EVALUATED: engines[r]}) for r in range(4)]
+    for op_log in logs[1:]:
+        thread = threading.Thread(target=op_log.follow, daemon=True)
+        thread.start()
+        cluster.followers.append(thread)
+    scheduler = DynamicScheduler(logs[0], {EVALUATED: engines[0]}, [])
+    scheduler._slots[EVALUATED].up = [anchor]
+
+    thread, result = _in_thread(scheduler._release, {EVALUATED: [anchor]})
+    try:
+        assert decode_shutting_down.wait(JOIN_SECONDS)
+        assert not any(action == "down" for _, _, action in cluster.calls)
+    finally:
+        release_decode.set()
+    _joined(thread, result)
+    cluster.finish_and_join()
+
+    assert sorted(cluster.calls) == [
+        (0, EVALUATED, "down"),
+        (0, EVALUATED, "prepare_stop"),
+        (1, EVALUATED, "down"),
+        (2, EVALUATED, "down"),
+        (2, EVALUATED, "prepare_stop"),
+        (3, EVALUATED, "down"),
+    ]
+
+
+def test_one_worker_still_running_prevents_group_release(make_cluster, monkeypatch):
+    def is_stopped(engine):
+        return engine.rank != 2
+
+    monkeypatch.setattr(_Engine, "is_stopped", is_stopped)
+    cluster = make_cluster(4)
+    cluster.follow(1, 2, 3)
+
+    assert _outcomes(
+        cluster.op_log(0), "is_stopped", {"judge": [_unit(0, 1, 2, 3)]}
+    ) == {"judge": [False]}
+    cluster.finish_and_join()
 
 
 @pytest.mark.parametrize("action", ["up", "down"])

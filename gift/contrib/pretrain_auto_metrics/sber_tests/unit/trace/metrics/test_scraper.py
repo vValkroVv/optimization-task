@@ -12,6 +12,9 @@ pytestmark = pytest.mark.unit
 
 ENGINE = ScrapeTarget(source="engine", endpoint=":30001", url="http://engine/metrics")
 ROUTER = ScrapeTarget(source="router", endpoint=":29000", url="http://router/metrics")
+OBM_PROXY = ScrapeTarget(
+    source="obm_proxy", endpoint=":29999", url="http://proxy/metrics/egress"
+)
 
 
 class _FakeResponse:
@@ -144,6 +147,28 @@ class TestSamples:
             "sglang:e2e_request_latency_seconds_count",
         }
 
+    def test_obm_proxy_egress_keeps_the_service_shooter_and_status_class(self):
+        scraper = _scraper(OBM_PROXY)
+        parser = MetricsParser(
+            "pam_egress_request_duration_seconds_count"
+            '{shooter="bfcl",status_class="5xx",target="search"} 2.0\n'
+            'smg_worker_health{worker="a"} 1.0'
+        )
+
+        samples = scraper._samples(OBM_PROXY, parser)
+
+        assert [
+            (sample.source, sample.metric, sample.labels, sample.value)
+            for sample in samples
+        ] == [
+            (
+                "obm_proxy",
+                "pam_egress_request_duration_seconds_count",
+                {"shooter": "bfcl", "status_class": "5xx", "target": "search"},
+                2.0,
+            )
+        ]
+
     def test_every_sample_of_one_scrape_shares_a_timestamp(self):
         scraper = _scraper(ENGINE)
         parser = MetricsParser(
@@ -207,6 +232,30 @@ class TestThreadLifecycle:
         scraper.stop()
 
         assert scraper._thread.is_alive() is False
+
+    @pytest.mark.parametrize("stop_during", ["sleep", "tick"])
+    def test_the_last_scrape_starts_after_stop_so_the_last_interval_is_kept(
+        self, monkeypatch: pytest.MonkeyPatch, stop_during: str
+    ):
+        scraper = _scraper(OBM_PROXY)
+        ticks: list[bool] = []
+
+        def _tick() -> None:
+            ticks.append(scraper._stop_event.is_set())
+            if stop_during == "tick":
+                scraper._stop_event.set()
+
+        def _sleep(timeout: float) -> bool:
+            scraper._stop_event.set()
+            return True
+
+        monkeypatch.setattr(scraper, "_tick", _tick)
+        if stop_during == "sleep":
+            monkeypatch.setattr(scraper._stop_event, "wait", _sleep)
+
+        scraper._loop()
+
+        assert ticks == [False, True]
 
     def test_a_failing_tick_does_not_kill_the_loop(
         self, monkeypatch: pytest.MonkeyPatch, logged: dict[str, list[str]]

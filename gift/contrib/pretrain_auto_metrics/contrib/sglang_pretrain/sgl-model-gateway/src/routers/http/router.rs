@@ -135,8 +135,9 @@ impl Router {
         &self,
         model_id: Option<&str>,
         text: Option<&str>,
+        estimated_tokens: Option<usize>,
         headers: Option<&HeaderMap>,
-    ) -> Option<Arc<dyn Worker>> {
+    ) -> Option<(Arc<dyn Worker>, Option<WorkerLoadGuard>)> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
         // Get workers for the specified model O(1), filtered by connection mode
@@ -168,17 +169,21 @@ impl Router {
             .worker_registry
             .get_hash_ring(effective_model_id.unwrap_or(UNKNOWN_MODEL_ID));
 
-        let idx = policy
-            .select_worker(
-                &available,
-                &SelectWorkerInfo {
-                    request_text: text,
-                    tokens: None, // HTTP doesn't have tokens, use gRPC for PrefixHash
-                    headers,
-                    hash_ring,
-                },
-            )
-            .await?;
+        let info = SelectWorkerInfo {
+            estimated_tokens,
+            request_text: text,
+            tokens: None,
+            headers,
+            hash_ring,
+        };
+        let (idx, guard) = if ["cache_aware", "manual", "least_tokens"].contains(&policy.name()) {
+            let (idx, guard) = policy
+                .select_worker_with_load_guard(&available, &info)
+                .await?;
+            (idx, Some(guard))
+        } else {
+            (policy.select_worker(&available, &info).await?, None)
+        };
 
         // Record worker selection metric (Layer 3)
         Metrics::record_worker_selection(
@@ -188,7 +193,7 @@ impl Router {
             policy.name(),
         );
 
-        Some(available[idx].clone())
+        Some((available[idx].clone(), guard))
     }
 
     pub async fn route_typed_request<T: GenerationRequest + serde::Serialize + Clone>(
@@ -198,9 +203,25 @@ impl Router {
         route: &'static str,
         model_id: Option<&str>,
     ) -> Response {
+        self.route_typed_request_with_estimate(headers, typed_req, route, model_id, None)
+            .await
+    }
+
+    async fn route_typed_request_with_estimate<T: GenerationRequest + serde::Serialize + Clone>(
+        &self,
+        headers: Option<&HeaderMap>,
+        typed_req: &T,
+        route: &'static str,
+        model_id: Option<&str>,
+        estimated_tokens: Option<usize>,
+    ) -> Response {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
-        let text = typed_req.extract_text_for_routing();
+        let text = if estimated_tokens.is_some() {
+            String::new()
+        } else {
+            typed_req.extract_text_for_routing()
+        };
         let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
         let endpoint = route_to_endpoint(route);
 
@@ -219,7 +240,14 @@ impl Router {
             // operation per attempt
             |_: u32| async {
                 let res = self
-                    .route_typed_request_once(headers, typed_req, route, model_id, is_stream, &text)
+                    .route_typed_request_once(
+                        headers,
+                        typed_req,
+                        route,
+                        model_id,
+                        &text,
+                        estimated_tokens,
+                    )
                     .await;
 
                 // Need to be outside `route_typed_request_once` because that function has multiple return paths
@@ -276,11 +304,12 @@ impl Router {
         typed_req: &T,
         route: &'static str,
         model_id: Option<&str>,
-        is_stream: bool,
         text: &str,
+        estimated_tokens: Option<usize>,
     ) -> Response {
-        let worker = match self
-            .select_worker_for_model(model_id, Some(text), headers)
+        let is_stream = typed_req.is_stream();
+        let (worker, load_guard) = match self
+            .select_worker_for_model(model_id, Some(text), estimated_tokens, headers)
             .await
         {
             Some(w) => w,
@@ -291,15 +320,6 @@ impl Router {
                 );
             }
         };
-
-        let policy = match model_id {
-            Some(model) => self.policy_registry.get_policy_or_default(model),
-            None => self.policy_registry.get_default_policy(),
-        };
-
-        let load_guard = ["cache_aware", "manual"]
-            .contains(&policy.name())
-            .then(|| WorkerLoadGuard::new(worker.clone(), headers));
 
         // Note: Using borrowed reference avoids heap allocation
         events::RequestSentEvent { url: worker.url() }.emit();
@@ -643,8 +663,10 @@ impl Router {
 
             // Attach load guard to response body for proper RAII lifecycle
             // Guard is dropped when response body is consumed or client disconnects
-            if let Some(guard) = load_guard {
-                response = AttachedBody::wrap_response(response, guard);
+            if status.is_success() {
+                if let Some(guard) = load_guard {
+                    response = AttachedBody::wrap_response(response, guard);
+                }
             }
             response
         }
@@ -752,8 +774,31 @@ impl RouterTrait for Router {
         body: &GenerateRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_typed_request(headers, body, "/generate", model_id)
-            .await
+        let policy = match model_id {
+            Some(model) => self.policy_registry.get_policy_or_default(model),
+            None => self.policy_registry.get_default_policy(),
+        };
+        let estimated_tokens = if policy.name() == "least_tokens" {
+            body.input_ids
+                .as_ref()
+                .map(|ids| match ids {
+                    crate::protocols::common::InputIds::Single(ids) => ids.len(),
+                    crate::protocols::common::InputIds::Batch(batch) => {
+                        batch.iter().map(Vec::len).sum()
+                    }
+                })
+                .or_else(|| body.text.as_ref().map(|text| text.len().div_ceil(4)))
+        } else {
+            None
+        };
+        self.route_typed_request_with_estimate(
+            headers,
+            body,
+            "/generate",
+            model_id,
+            estimated_tokens,
+        )
+        .await
     }
 
     async fn route_chat(
@@ -888,6 +933,56 @@ mod tests {
         let workers = router.worker_registry.get_all();
         workers[0].set_healthy(false);
         router
+    }
+
+    #[tokio::test]
+    async fn least_tokens_streaming_error_releases_load_before_body_drop() {
+        use axum::routing::post;
+        for status in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    axum::Router::new().route(
+                        "/generate",
+                        post(move || async move { (status, "data: payload\n\n") }),
+                    ),
+                )
+                .await
+                .unwrap();
+            });
+            let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+            let registry = Arc::new(WorkerRegistry::new());
+            registry.register(worker.clone());
+            let router = Router {
+                worker_registry: registry,
+                policy_registry: Arc::new(PolicyRegistry::new(
+                    crate::config::PolicyConfig::LeastTokens,
+                )),
+                client: Client::new(),
+                dp_aware: false,
+                enable_igw: false,
+                retry_config: RetryConfig {
+                    max_retries: 1,
+                    ..Default::default()
+                },
+            };
+            let request: GenerateRequest =
+                serde_json::from_value(serde_json::json!({"input_ids": [1, 2], "stream": true}))
+                    .unwrap();
+            let response = router.route_generate(None, &request, None).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                worker.load(),
+                usize::from(status.is_success()),
+                "an error response must not retain active load"
+            );
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(body.as_ref(), b"data: payload\n\n");
+            assert_eq!(worker.load(), 0);
+            server.abort();
+        }
     }
 
     #[test]

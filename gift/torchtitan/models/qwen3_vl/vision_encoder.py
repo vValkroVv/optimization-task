@@ -5,12 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 
+from typing import TypeAlias
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
-
-from typing import TypeAlias
 
 from torchtitan.config.schema.models.common.validation import require_completed
 from torchtitan.config.schema.models.qwen3_vl.vision_encoder import (
@@ -25,6 +25,14 @@ from torchtitan.config.schema.models.qwen3_vl.vision_encoder import (
 from torchtitan.models.common.embeddings.rope import apply_rotary_emb_cos_sin
 from torchtitan.protocols.blocks import Block
 from torchtitan.protocols.module import Module, ModuleDict, ModuleList
+from torchtitan.protocols.optim import (
+    DeclarativeOptimSpec,
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    MatrixSplitSpec,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 _compiled_create_block_mask = torch.compile(create_block_mask)
 
@@ -354,8 +362,29 @@ class PatchMerger(Module):
         return x
 
 
-class VisionAttention(Module):
+class VisionAttention(Module, IOptimSpecProvider):
     """Multi-head attention with FlexAttention for efficient batched processing."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        qkv_split = output_split = None
+        if options.head_split_grouping is not None:
+            if options.head_split_group_size != 1:
+                raise ValueError(
+                    "Packed vision QKV splitting requires head_split_group_size=1"
+                )
+            qkv_split = MatrixSplitSpec(
+                1, sub_splits=(self.head_dim,) * (3 * self.num_heads)
+            )
+            if options.head_split_output_projection:
+                output_split = MatrixSplitSpec(
+                    self.num_heads, dim=1, group_size=options.head_split_group_size
+                )
+        return ModuleOptimSpec(
+            policies=(
+                OptimParamSpec("qkv.weight", "muon", qkv_split),
+                OptimParamSpec("proj.weight", "muon", output_split),
+            )
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = VisionAttentionConfig
@@ -449,11 +478,13 @@ class VisionTransformerBlock(Block):
         return hidden_states
 
 
-class Qwen3VLVisionEncoder(Module):
+class Qwen3VLVisionEncoder(Module, DeclarativeOptimSpec):
     """Qwen3-VL Vision Encoder with FlexAttention.
 
     Uses padded batches (N, L, D) format for efficient processing.
     """
+
+    optim_policies = (OptimParamSpec("pos_embed", "adam"),)
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = Qwen3VLVisionEncoderConfig

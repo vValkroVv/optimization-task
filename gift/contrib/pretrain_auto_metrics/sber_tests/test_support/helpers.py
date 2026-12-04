@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -35,3 +36,30 @@ def judge_endpoints(
     for name, base_url in base_urls.items():
         endpoints[name] = JudgeEndpoint(base_url, (instances or {}).get(name, 1))
     return endpoints
+
+
+def compact_metrics(rows: list[dict]) -> str:
+    series: dict[tuple, int] = {}
+    points = []
+    for row in rows:
+        key = (
+            row.get("log_profile", ""),
+            row.get("model_name"),
+            row.get("source", ""),
+            row.get("endpoint", ""),
+            row["metric"],
+            row.get("kind", "gauge"),
+            tuple(sorted(row.get("labels", {}).items())),
+        )
+        points.append([series.setdefault(key, len(series)), row["ts"], row["value"]])
+    return (
+        json.dumps(
+            {
+                "format": "pam-metrics-v2",
+                "reset": True,
+                "series": list(series),
+                "points": points,
+            }
+        )
+        + "\n"
+    )

@@ -59,9 +59,6 @@ from torchtitan.config.schema.models.common.init_policy import (
     InitPolicy,
     tied_embedding_init,
 )
-from torchtitan.config.schema.models.common.moe.dispatch.hybridep import (
-    HybridEPTokenDispatcherConfig,
-)
 from torchtitan.config.schema.models.common.nn_modules import LinearConfig
 from torchtitan.config.schema.models.common.norms.types import NormConfig
 from torchtitan.config.schema.models.common.regularization import HiddenZLoss
@@ -113,6 +110,7 @@ class DecoderConfig(BaseModelConfig):
     mtp: MTPConfig | None = None
     hidden_z_loss_patterns: dict[str, float | HiddenZLoss] = field(default_factory=dict)
     """FQN glob -> coefficient or input/output loss spec, including MTP heads."""
+    hidden_z_loss_eps: float = 0.0
     converters: list[ModelConfigConverterConfig] = field(default_factory=list)
 
     # -- the written config ------------------------------------------------
@@ -125,6 +123,7 @@ class DecoderConfig(BaseModelConfig):
         return tuple(f for f in fields(self) if f.name not in skip)
 
     def __post_init__(self) -> None:
+        validate_z_loss_coef(self.hidden_z_loss_eps, "hidden_z_loss_eps")
         for pattern, spec in self.hidden_z_loss_patterns.items():
             coef = spec.coef if isinstance(spec, HiddenZLoss) else spec
             suffix = ".coef" if isinstance(spec, HiddenZLoss) else ""
@@ -484,18 +483,6 @@ class DecoderConfig(BaseModelConfig):
                 )
         return issues
 
-    def _validate_token_dispatch(self) -> None:
-        fqns = [fqn for fqn, *_ in self.traverse(HybridEPTokenDispatcherConfig)]
-        if not fqns or self.attention.attention_mask_kind != AttentionMaskKind.VARLEN:
-            return
-        raise ValueError(
-            f"{type(self).__qualname__} pairs HybridEP token dispatch with "
-            "varlen attention, which this tree has never been run: the "
-            "combination is unvalidated, not known-broken. Use the deepep or "
-            "all-to-all dispatcher for varlen, or a non-varlen attention "
-            f"kernel with HybridEP. HybridEP dispatchers at: {', '.join(fqns)}."
-        )
-
     def validate_hf_export(self, *, step: float | None = None):
         """What the runtime key/shape round-trip (``check_hf_export``) cannot see.
 
@@ -686,7 +673,6 @@ class DecoderConfig(BaseModelConfig):
         # Checks only: materialize() and the runtime constructor fill the rope
         # contract.
         _ = self.attention
-        self._validate_token_dispatch()
 
 
 @config

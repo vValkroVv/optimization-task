@@ -100,7 +100,15 @@ class TestTau2EvaluatorRun:
         captured: dict[str, dict[str, list[str]]] = {}
 
         class _FakePool:
-            def __init__(self, *, cmds_to_run, max_parallel, autometrics_log_file, cwd):
+            def __init__(
+                self,
+                *,
+                cmds_to_run,
+                max_parallel,
+                autometrics_log_file,
+                cwd,
+                timeout=None,
+            ):
                 captured["cmds"] = cmds_to_run
                 captured["max_parallel"] = max_parallel
                 captured["cwd"] = cwd

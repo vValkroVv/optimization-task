@@ -130,6 +130,7 @@ class TestGigafsdpToFsdpMoENormalization:
             "mapper_gigafsdp_to_monolith.unshard_gigafsdp_model",
             return_value={1: [unsharded_model]},
         ):
+            mock_args.merge_lora = False
             result = map_gigafsdp_to_fsdp("/tmp/fake.distcp", args=mock_args)
 
         model = result["state"]["model"]

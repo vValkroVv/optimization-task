@@ -14,7 +14,9 @@ autometrics:
 
   router:
     host: 0.0.0.0
-    prefill-policy: consistent_hashing
+    prefill-policy: manual
+    assignment-mode: min_load
+    max-idle-secs: 0
     decode-policy: round_robin
 
   convertation:
@@ -32,6 +34,7 @@ autometrics:
       disable-prefill-cuda-graph: true
     prefill_fraction: 0.5
     prefill:
+      load-balance-method: sticky_least_loaded
       tp: 2
       ep: 2
       dp: 2
@@ -49,7 +52,7 @@ autometrics:
       tp: 8
       ep: 8
       dp: 8
-      mem-fraction-static: 0.80
+      mem-fraction-static: 0.75
       max-running-requests: 1536
       max-mamba-cache-size: 3072
       auto-mtp: true
@@ -62,6 +65,7 @@ autometrics:
     username: ${user}
 
   obm_proxy:
+    use-default-sampling-params: true
     chat-template-kwargs:
       reasoning: true
     reasoning-token-budget: 32768
@@ -201,6 +205,9 @@ autometrics:
 
         ruscontext:
           num_fewshot: 5
+
+        sber_zeroshot:
+          num_fewshot: 0
 
         doom_32:
           num_fewshot: 3

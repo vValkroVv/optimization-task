@@ -23,6 +23,8 @@ class MetaInfoKeys:
     PARAM_NAME_TO_FSDP_GROUP = "param_name_to_fsdp_group"
     PARAMS_MAPPING = "params_mapping" # for legacy optimizer state dict
     CHECKPOINT_VERSION_FIELD = "checkpoint_version"
+    TIED_SECONDARY_LAYER_NAMES = "tied_secondary_layer_names"
+    TIED_PARAM_ALIASES = "tied_param_aliases"
 
 COLUMN_SPLIT_CLASS_NAMES = [ "ColumnParallelLinear", "VocabParallelEmbedding"]
 

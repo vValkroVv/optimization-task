@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -67,11 +68,15 @@ def _inference(**kwargs) -> SglangInference:
 
 @pytest.fixture(autouse=True)
 def _dg_cache_in_tmp(monkeypatch: MonkeyPatch, tmp_path: Path):
+    get_local_cache = SglangInference._get_dg_cache_dir_local
     monkeypatch.setenv("PAM_DG_CACHE_DIR", str(tmp_path / "dg_cache" / "nfs"))
     monkeypatch.setattr(
         SglangInference,
         "_get_dg_cache_dir_local",
-        lambda self: tmp_path / "dg_cache" / "local",
+        lambda self: tmp_path
+        / "dg_cache"
+        / "local"
+        / get_local_cache(self).relative_to("/home/user/dg_cache"),
     )
 
 
@@ -811,14 +816,14 @@ class TestSglangInferenceLifecycle:
         assert dst.read_text() == "payload"
         assert SglangInference._atomic_copy_no_overwrite(src, dst) is False
 
-    def test_stop_calls_graceful_stop(self):
+    def test_stop_cleans_up_the_whole_process_group(self):
         manager = _inference()
         called = {"stop": 0}
         manager.subprocess_manager = type(
             "_SP",
             (),
             {
-                "graceful_stop": lambda self: called.__setitem__(
+                "kill_process_group": lambda self: called.__setitem__(
                     "stop", called["stop"] + 1
                 )
             },
@@ -831,12 +836,22 @@ class TestSglangInferenceLifecycle:
         manager.subprocess_manager = None
         assert manager.stop() is None
 
-    def test_get_dg_cache_dirs_from_defaults_and_env(self, monkeypatch: MonkeyPatch):
-        manager = _inference()
+    @pytest.mark.parametrize(
+        "base_gpu_id,expected_local",
+        [
+            (None, "/home/user/dg_cache"),
+            (0, "/home/user/dg_cache/gpu0"),
+            (4, "/home/user/dg_cache/gpu4"),
+        ],
+    )
+    def test_get_dg_cache_dirs_from_defaults_and_env(
+        self, monkeypatch: MonkeyPatch, base_gpu_id, expected_local
+    ):
+        manager = _inference(base_gpu_id=base_gpu_id)
         monkeypatch.undo()
         monkeypatch.delenv("PAM_DG_CACHE_DIR", raising=False)
         assert manager._get_dg_cache_dir() == Path("/tmp/dg_cache")
-        assert manager._get_dg_cache_dir_local() == Path("/home/user/dg_cache")
+        assert manager._get_dg_cache_dir_local() == Path(expected_local)
 
         monkeypatch.setenv("PAM_DG_CACHE_DIR", "/custom/cache")
         assert manager._get_dg_cache_dir() == Path("/custom/cache")
@@ -927,3 +942,122 @@ class TestSglangInferenceLogProfiles:
         manager = _inference(log_profile="judge")
 
         assert manager.inference_log_file == tmp_path / "judge_inference.log"
+
+
+class TestSglangLocalReplicaIsolation:
+    @pytest.mark.parametrize(
+        "nnodes,node_rank,base_gpu_id,expected_dist",
+        [
+            (1, 0, None, False),
+            (1, 0, 0, True),
+            (1, 0, 4, True),
+            (2, 0, None, True),
+            (2, 1, None, True),
+        ],
+    )
+    def test_launch_keeps_local_replica_and_multinode_arguments_separate(
+        self, nnodes, node_rank, base_gpu_id, expected_dist
+    ):
+        manager = _inference(
+            nnodes=nnodes, node_rank=node_rank, base_gpu_id=base_gpu_id
+        )
+        args = manager.bash_cmd_list
+
+        assert ("--dist-init-addr" in args) is expected_dist
+        if expected_dist:
+            assert args[args.index("--dist-init-addr") + 1] == "x:2"
+        assert ("--nnodes" in args) is (nnodes > 1)
+        assert ("--node-rank" in args) is (nnodes > 1)
+        if nnodes > 1:
+            assert args[args.index("--nnodes") + 1] == str(nnodes)
+            assert args[args.index("--node-rank") + 1] == str(node_rank)
+        assert ("--base-gpu-id" in args) is (base_gpu_id is not None)
+        if base_gpu_id is not None:
+            assert args[args.index("--base-gpu-id") + 1] == str(base_gpu_id)
+
+    @pytest.mark.parametrize("profile", ["evaluated", "judge"])
+    def test_replicas_keep_separate_caches_logs_and_subprocesses(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, profile
+    ):
+        monkeypatch.setattr(Logger, "inference_log_file", tmp_path / "inference.log")
+        monkeypatch.setattr(Logger, "node_log_dir", tmp_path)
+        processes = [Mock(), Mock()]
+        process = Mock(side_effect=processes)
+        monkeypatch.setattr(
+            "node_runner.src.inference.sglang.sglang_inference.SubprocessManager",
+            process,
+        )
+        first = _inference(base_gpu_id=0, log_profile=profile)
+        first_cache = Path(first.inference_envs["SGLANG_DG_CACHE_DIR"])
+        _write_file(first_cache / "cache" / "first.bin", "first replica")
+        second = _inference(base_gpu_id=4, log_profile=profile)
+        second_cache = Path(second.inference_envs["SGLANG_DG_CACHE_DIR"])
+        _write_file(second_cache / "cache" / "second.bin", "second replica")
+
+        first.start_inference()
+        second.start_inference()
+
+        stem = "inference" if profile == "evaluated" else "judge_inference"
+        assert [call.args[1] for call in process.call_args_list] == [
+            tmp_path / f"{stem}_gpu0.log",
+            tmp_path / f"{stem}_gpu4.log",
+        ]
+        assert [
+            call.kwargs["env"]["SGLANG_DG_CACHE_DIR"] for call in process.call_args_list
+        ] == [str(first_cache), str(second_cache)]
+        assert first_cache == tmp_path / "dg_cache/local/gpu0"
+        assert second_cache == tmp_path / "dg_cache/local/gpu4"
+        assert (first_cache / "cache/first.bin").read_text() == "first replica"
+        assert not (second_cache / "cache/first.bin").exists()
+
+        first.copy_dg_cache_to_nfs()
+        second.copy_dg_cache_to_nfs()
+
+        assert _collect_files(tmp_path / "dg_cache/nfs/cache") == {
+            "first.bin": "first replica",
+            "second.bin": "second replica",
+        }
+        first.stop()
+        second.stop()
+        for worker_process in processes:
+            worker_process.start.assert_called_once_with()
+            worker_process.kill_process_group.assert_called_once_with()
+
+    def test_packed_launch_preserves_user_config_when_enabling_mtp(self, tmp_path):
+        checkpoint = tmp_path / "model"
+        _write_file(
+            checkpoint / "model.safetensors.index.json",
+            json.dumps({"weight_map": {"mtp.weight": "shard"}}),
+        )
+        config = SglangInferenceConfig.model_validate(
+            {
+                "tp": 4,
+                "dp": 4,
+                "enable-dp-attention": True,
+                "auto-mtp": True,
+                "sglang_communication_port": 51000,
+                "nccl-port": 52000,
+            }
+        )
+        original = config.model_dump()
+
+        engine = SglangEngine(
+            hf_checkpoint_path=checkpoint,
+            nodes={0: "h0"},
+            inference_config=config,
+            global_node_rank=0,
+            gpus_per_node=8,
+            router_config=RouterConfig(port=32000),
+        )
+
+        assert config.model_dump() == original
+        assert len(engine.inferences) == 2
+        for replica, worker in enumerate(engine.inferences):
+            args = worker.bash_cmd_list
+            assert args[args.index("--port") + 1] == str(32001 + replica)
+            assert (
+                args[args.index("--dist-init-addr") + 1] == f"h0:{51000 + replica * 16}"
+            )
+            assert args.count("--nccl-port") == 1
+            assert args[args.index("--nccl-port") + 1] == str(51015 + replica * 16)
+            assert args[args.index("--speculative-algorithm") + 1] == "EAGLE"

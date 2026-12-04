@@ -1,0 +1,28 @@
+autometrics:
+  evaluators:
+    swe_bench: &whitelist
+      backend: yt
+      agent: mini-swe-agent
+      max-tokens: 16384
+      pass-at-k: 1
+      n-concurrent: 8
+      allow-internet-access: false
+      use-pip-proxy: false
+      agent-kwargs:
+        enable_web_fetch: true
+        web_policy_path: /home/user/harbor_rli_env/harbor_rli/adapters/swe_bench/verified/policies/swe_verified.json
+    swe_bench_multilingual:
+      <<: *whitelist
+      agent-kwargs:
+        enable_web_fetch: true
+        web_policy_path: /home/user/harbor_rli_env/harbor_rli/adapters/swe_bench/multilang/policies/swe_multilingual.json
+    terminal_bench:
+      <<: *whitelist
+      agent-kwargs:
+        enable_web_fetch: true
+        web_policy_path: /home/user/harbor_rli_env/harbor_rli/adapters/terminal_bench/v2_0/policies/tb2.json
+    terminal_bench_2_1:
+      <<: *whitelist
+      agent-kwargs:
+        enable_web_fetch: true
+        web_policy_path: /home/user/harbor_rli_env/harbor_rli/adapters/terminal_bench/v2_1/policies/tb2.1.json

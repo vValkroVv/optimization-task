@@ -77,6 +77,8 @@ class Gigachat35Config(PretrainedConfig):
         index_head_dim: Optional[int] = None,
         index_topk: Optional[int] = None,
         indexer_rotate_activation_enabled: Optional[bool] = None,
+        branch_multiplier: float = 1.0,
+        linear_attn_output_mult: float = 1.0,
         **kwargs,
     ):
         if layernorm_type is None:
@@ -260,6 +262,8 @@ class Gigachat35Config(PretrainedConfig):
         self.index_head_dim = index_head_dim
         self.index_topk = index_topk
         self.indexer_rotate_activation_enabled = indexer_rotate_activation_enabled
+        self.branch_multiplier = branch_multiplier
+        self.linear_attn_output_mult = linear_attn_output_mult
 
         super().__init__(
             pad_token_id=pad_token_id,

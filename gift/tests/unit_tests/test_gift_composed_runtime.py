@@ -55,6 +55,7 @@ def test_plain_norm_parameter_and_activation_placements_stay_identical(sp):
 
 
 @pytest.mark.parametrize("variant", ["plain", "postnorm", "gated", "gdn"])
+@pytest.mark.usefixtures("gated_rmsnorm_build")
 def test_base_composition_prepare_build_and_hf_round_trip(variant):
     prepared = _prepared(variant)
     tree = prepared.model_config

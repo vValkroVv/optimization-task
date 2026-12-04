@@ -9,6 +9,8 @@ stack of blocks, the final norm, and the LM head, plus the shared
 from typing import TypeAlias, cast
 
 import torch
+
+from torchtitan.protocols.batch import BatchMetadata
 from torch.nn.attention.flex_attention import and_masks
 
 from torchtitan.config import ParallelismConfig
@@ -16,6 +18,8 @@ from torchtitan.config.schema.components.lora import unwrap_frozen
 from torchtitan.config.schema.models.common.cross_section import (
     model_fits_fp8,
     model_fits_parallelism,
+    packed_sft_matches_model,
+    sft_embedding_padding_matches_model,
     mtp_matches_loss,
     seq_len_fits_model,
 )
@@ -33,19 +37,39 @@ from torchtitan.models.common.attention import (
     get_causal_mask_mod,
     get_document_mask_mod,
 )
+from torchtitan.models.common.embeddings.token_embeddings import (
+    mask_embedding_output,
+    uses_physical_embedding_padding,
+)
 from torchtitan.protocols.model import (
     BaseModel,
     ModelRuntimeConfig,
     materialize_runtime_model_config,
 )
 from torchtitan.protocols.module import ModuleDict
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 from torchtitan.tools.logging import logger
 
 __all__ = ["Decoder"]
 
 
-class Decoder(BaseModel):
+class Decoder(BaseModel, IOptimSpecProvider):
     """Base class for autoregressive decoder-only language models."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        if self.lm_head is None:
+            return ModuleOptimSpec()
+        return ModuleOptimSpec(
+            policies=tuple(
+                OptimParamSpec(f"lm_head.{name}", "adam")
+                for name, _ in self.lm_head.named_parameters(recurse=False)
+            )
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = DecoderConfig
@@ -67,6 +91,9 @@ class Decoder(BaseModel):
 
         config._fill_rope_contract()
 
+        self._requires_embedding_token_mask = uses_physical_embedding_padding(
+            unwrap_frozen(config.tok_embeddings)
+        )
         self.tok_embeddings = config.tok_embeddings.build()
         self.rope = config.rope.build()
         self.register_buffer("freqs_cis", self.rope.cache, persistent=False)
@@ -76,9 +103,30 @@ class Decoder(BaseModel):
             self.layers[str(i)] = layer_config.build()
 
         self.norm = config.norm.build()
+        if config.hidden_z_loss_eps != 0.0:
+            from torchtitan.models.common.final_hidden_z_loss import (
+                attach_final_hidden_z_loss,
+            )
+
+            attach_final_hidden_z_loss(
+                self.norm,
+                coef=config.hidden_z_loss_eps,
+                use_forward_hook=False,
+            )
         self.lm_head = config.lm_head.build()
 
         self.mtp = config.mtp.build() if config.mtp is not None else None
+        self._num_mtp_heads = (
+            len(config.mtp.placed_layers()) if config.mtp is not None else 0
+        )
+        self._needs_mtp_horizons = self.mtp is not None and any(
+            hasattr(module, "router_balance_without_prefix")
+            for module in self.mtp.modules()
+        )
+        self._needs_token_labels_mask = any(
+            getattr(module, "router_balance_without_prefix", False)
+            for module in self.modules()
+        )
 
         # Resolved once at build: ``Config.attention`` walks the whole config
         # tree, which is milliseconds on a large model and must not run per step.
@@ -86,6 +134,10 @@ class Decoder(BaseModel):
         self._needs_varlen_masks = (
             self.attention_config.attention_mask_kind == AttentionMaskKind.VARLEN
         )
+
+        from torchtitan.models.common.regularization import bind_hidden_token_mask
+
+        bind_hidden_token_mask(self, own_spec=config.hidden_z_loss)
 
     def init_states(
         self,
@@ -112,14 +164,21 @@ class Decoder(BaseModel):
             rope._init_self_buffers(buffer_device=buffer_device)
             self.freqs_cis = rope.cache
 
+    @property
+    def _hidden_z_loss_output_num_leading_axes(self) -> int:
+        return int(self.training and self.mtp is not None)
+
     def forward(
         self,
         tokens: torch.Tensor,
         input_embeds: torch.Tensor | None = None,
         attention_masks: AttentionMasksType | None = None,
-        positions: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
+        *,
+        batch_metadata: BatchMetadata,
+        routed_experts: dict[str, torch.Tensor] | None = None,
     ):
+        positions = batch_metadata.positions
+        token_mask = batch_metadata.token_mask
         # cu_seqlens are being created here, to avoid bad slicing during PP
         if self._needs_varlen_masks and attention_masks is None:
             if positions is None:
@@ -132,22 +191,47 @@ class Decoder(BaseModel):
         mtp_carry_input_embs = self.config.mtp is not None and self.training
 
         # passthrough for nonexistent layers, allows easy configuration of pipeline parallel stages
-        h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
+        h = tokens
+        if self.tok_embeddings is not None:
+            h = mask_embedding_output(
+                self.tok_embeddings(tokens),
+                token_mask,
+                required=self._requires_embedding_token_mask,
+            )
         if mtp_carry_input_embs and self.tok_embeddings is not None:
             input_embeds = h
 
-        for layer in self.layers.values():
-            h = layer(h, self.freqs_cis, attention_masks, positions, token_mask)
+        if routed_experts is not None:
+            if self.mtp is not None:
+                raise ValueError("Router replay with MTP is not supported")
+            if routed_experts.keys() - self.layers.keys():
+                raise ValueError("Replay contains unknown decoder layers")
+        for layer_id, layer in self.layers.items():
+            replay = (
+                {"expert_indices": routed_experts[layer_id]}
+                if routed_experts is not None and layer_id in routed_experts
+                else {}
+            )
+            h = layer(
+                h,
+                self.freqs_cis,
+                attention_masks,
+                batch_metadata=batch_metadata,
+                **replay,
+            )
 
         if self.mtp is not None and self.training:
             return self._forward_mtp(
-                h, input_embeds, attention_masks, positions, token_mask
+                h,
+                input_embeds,
+                attention_masks,
+                batch_metadata=batch_metadata,
             )
 
         if mtp_carry_input_embs and self.norm is None and self.lm_head is None:
             return h, input_embeds
 
-        h = self.norm(h) if self.norm is not None else h
+        h = self._apply_final_norm(h, batch_metadata)
 
         # _skip_lm_head is an attribute rather than a forward kwarg because PP backward
         # calls .requires_grad on all stage inputs, which fails on bool kwargs.
@@ -162,8 +246,8 @@ class Decoder(BaseModel):
         h: torch.Tensor,
         input_embeds: torch.Tensor | None,
         attention_masks: AttentionMasksType | None,
-        positions: torch.Tensor | None,
-        token_mask: torch.Tensor | None = None,
+        *,
+        batch_metadata: BatchMetadata,
     ) -> torch.Tensor:
         """Training-only MTP path: stack the main next-token hidden state (post
         final norm) on top of the per-head MTP hidden states, giving
@@ -172,11 +256,33 @@ class Decoder(BaseModel):
         """
         assert input_embeds is not None, "MTP final stage requires input_embeds"
         assert self.mtp is not None, "MTP forward requires configured prediction heads"
-        main = self.norm(h) if self.norm is not None else h
+        main = self._apply_final_norm(h, batch_metadata)
+        assert self.config.mtp is not None
+        if self.config.mtp.draft_input_postnorm:
+            h = main
         mtp_out = self.mtp(
-            h, input_embeds, self.freqs_cis, attention_masks, positions, token_mask
+            h,
+            input_embeds,
+            self.freqs_cis,
+            attention_masks,
+            batch_metadata=batch_metadata,
         )
         return torch.cat([main.unsqueeze(0), mtp_out], dim=0)
+
+    def _apply_final_norm(
+        self, hidden: torch.Tensor, batch_metadata: BatchMetadata
+    ) -> torch.Tensor:
+        if self.norm is None:
+            return hidden
+        if self.config.hidden_z_loss_eps != 0.0:
+            from torchtitan.models.common.final_hidden_z_loss import (
+                capture_final_hidden_z_loss,
+            )
+
+            capture_final_hidden_z_loss(
+                self.norm, hidden, batch_metadata, coef=self.config.hidden_z_loss_eps
+            )
+        return self.norm(hidden)
 
     def _get_flex_attention_masks(
         self,
@@ -273,6 +379,12 @@ class Decoder(BaseModel):
         # pre-submit is not rejected here (and the reverse).
         issues = model_fits_parallelism(model_config, parallelism)
         if isinstance(config, TrainerConfig):
+            issues += packed_sft_matches_model(
+                model_config, config.dataloader, config.validator
+            )
+            issues += sft_embedding_padding_matches_model(
+                model_config, config.dataloader, config.validator
+            )
             issues += model_fits_fp8(model_config, config.fp8, parallelism)
             issues += seq_len_fits_model(
                 model_config, config.training.seq_len, parallelism
@@ -305,9 +417,8 @@ class Decoder(BaseModel):
             # positions it can index, but the declared context must not move.
             model_config.rope = model_config.rope._copy(cache_len=seq_len)
 
-            from torchtitan.config.schema.models.common.moe.moe import MoEConfig
-
             from torchtitan.config.moe import dispatcher_peak_tokens
+            from torchtitan.config.schema.models.common.moe.moe import MoEConfig
 
             for moe_name, moe_cfg, _, _ in model_config.traverse(MoEConfig):
                 dispatcher = moe_cfg.experts.token_dispatcher
@@ -366,9 +477,11 @@ class Decoder(BaseModel):
                         num_tokens * top_k / num_experts,
                         unsharded_tokens,
                         unsharded_tokens * top_k / num_experts,
-                        peak_quota
-                        if peak_quota is not None
-                        else "n/a (explicit quota)",
+                        (
+                            peak_quota
+                            if peak_quota is not None
+                            else "n/a (explicit quota)"
+                        ),
                         source_quota,
                         source_quota * ep_size,
                         ep_size,

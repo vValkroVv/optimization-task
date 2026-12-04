@@ -2,6 +2,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -28,6 +29,7 @@ def make_kv_mgr(**kwargs):
         bootstrap_timeout=300,
         waiting_timeout=300,
         max_wait=21600,
+        notify_bootstrap_failure=Mock(),
         **kwargs,
     )
     kv_mgr.record_failure = lambda room, reason: kv_mgr.failure_records.update(
@@ -61,6 +63,7 @@ class TestTimeoutsCountSilence(unittest.TestCase):
         sender.kv_mgr = kv_mgr
         sender.bootstrap_room = ROOM
         sender.init_time = time.time() - 1000  # waited longer than the timeout
+        sender.bootstrap_server_url = "prefill:8998"
         kv_mgr.request_status[ROOM] = KVPoll.Bootstrapping
         return sender
 
@@ -147,7 +150,9 @@ class TestKeepaliveTargets(unittest.TestCase):
             DisaggregationMode.DECODE,
             live_receivers={
                 1: SimpleNamespace(conclude_state=None, bootstrap_infos=infos),
-                2: SimpleNamespace(conclude_state=KVPoll.Success, bootstrap_infos=infos),
+                2: SimpleNamespace(
+                    conclude_state=KVPoll.Success, bootstrap_infos=infos
+                ),
                 3: SimpleNamespace(conclude_state=None),  # handshake not done yet
             },
         )

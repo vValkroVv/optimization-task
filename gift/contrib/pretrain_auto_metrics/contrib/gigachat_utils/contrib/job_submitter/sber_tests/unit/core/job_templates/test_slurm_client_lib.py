@@ -2,17 +2,138 @@ from pathlib import Path
 
 import pytest
 
+from job_submitter.core.backends import SlurmBackend
 from job_submitter.core.job_templates.slurm_client_lib import (
     _memory_to_mib,
     _submit_slurmrestd,
     _time_limit_to_minutes,
     submit_slurm_job,
 )
-from job_submitter.core.slurm_rest import SlurmRESTError
+from job_submitter.core.slurm_rest import SlurmRestClient, SlurmRESTError
+from job_submitter.jobs.slurm_cpu import SlurmCpuJob
+from sber_tests.factories import DummyJob
+
+
+@pytest.fixture
+def submitted_slurm_job(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    submitted: dict[str, object] = {}
+
+    def submit_sbatch(
+        script_path: Path, job_logdir: str | None, slurm_logdir: str | None
+    ) -> str:
+        path = Path(script_path)
+        submitted["script"] = path.read_text(encoding="utf-8")
+        path.unlink()
+        return "123"
+
+    def submit_api(client: SlurmRestClient, payload: dict[str, object]) -> str:
+        job = payload["job"]
+        assert isinstance(job, dict)
+        submitted.update(job)
+        return "123"
+
+    monkeypatch.setenv("SLURM_JWT_TOKEN", "test-jwt")
+    monkeypatch.setenv("SLURMRESTD_URLS", "http://slurm.invalid:6820")
+    monkeypatch.setattr(
+        "job_submitter.core.job_templates.slurm_client_lib._submit_sbatch",
+        submit_sbatch,
+    )
+    monkeypatch.setattr(
+        "job_submitter.core.slurm_rest.SlurmRestClient.submit", submit_api
+    )
+    return submitted
 
 
 @pytest.mark.unit
 class TestSubmitSlurmJob:
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
+    @pytest.mark.parametrize("submit_type", ["sbatch", "api"])
+    @pytest.mark.parametrize("qos", ["normal", "transfer_high"])
+    def test_cpu_submission_keeps_transfer_qos(
+        self,
+        submitted_slurm_job: dict[str, object],
+        region: str,
+        submit_type: str,
+        qos: str,
+    ) -> None:
+        job = SlurmCpuJob(
+            user_login="tester",
+            exp_name="cpu-qos",
+            region=region,
+            script="echo ok",
+            slurm_submit_type=submit_type,
+            slurm_jwt_token="test-jwt",
+            slurmrestd_urls=["http://slurm.invalid:6820"],
+            enable_auto_track=False,
+        )
+
+        if qos == "transfer_high":
+            job.qos = "transfer_high"
+
+        job.submit()
+
+        assert job.submitted_job_id == "123"
+        if submit_type == "api":
+            assert submitted_slurm_job["partition"] == "transfer"
+            assert submitted_slurm_job["qos"] == qos
+        else:
+            script = submitted_slurm_job["script"]
+            assert isinstance(script, str)
+            assert "#SBATCH --partition=transfer\n" in script
+            assert f"#SBATCH --qos={qos}\n" in script
+            assert "--gres" not in script
+
+    @pytest.mark.parametrize("region", ["o1", "o2", "o5"])
+    @pytest.mark.parametrize("team", ["pretrain", "safety", "evaluation"])
+    @pytest.mark.parametrize("submit_type", ["sbatch", "api"])
+    @pytest.mark.parametrize(
+        ("priority", "partition", "qos", "account"),
+        [
+            ("urgent", "{team}", "{team}_high", "{team}"),
+            ("high", "{team}", "{team}", "{team}"),
+            ("medium", "{team}", "{team}_low", "{team}"),
+            ("low", "main", "normal", "{team}"),
+            ("leads", "leads", "leads", "leads"),
+        ],
+    )
+    def test_gpu_submission_keeps_team_scheduling(
+        self,
+        submitted_slurm_job: dict[str, object],
+        region: str,
+        team: str,
+        submit_type: str,
+        priority: str,
+        partition: str,
+        qos: str,
+        account: str,
+    ) -> None:
+        job = DummyJob(
+            user_login="tester",
+            exp_name="gpu-qos",
+            region=region,
+            submission_type="slurm",
+            queue_name=team,
+            priority_class=priority,
+            slurm_submit_type=submit_type,
+        )
+        config = job.to_config()
+        job.assert_job(job, config)
+
+        SlurmBackend().submit(config)
+
+        expected = {
+            "partition": partition.format(team=team),
+            "qos": qos.format(team=team),
+            "account": account.format(team=team),
+        }
+        for key, value in expected.items():
+            if submit_type == "api":
+                assert submitted_slurm_job[key] == value
+            else:
+                script = submitted_slurm_job["script"]
+                assert isinstance(script, str)
+                assert f"#SBATCH --{key}={value}\n" in script
+
     def test_rejects_invalid_type(self) -> None:
         with pytest.raises(AssertionError):
             submit_slurm_job(

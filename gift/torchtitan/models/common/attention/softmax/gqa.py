@@ -1,13 +1,13 @@
 """Grouped-Query (softmax) Attention and its Q/K/V projection strategies."""
 
-import torch
-
 from typing import TypeAlias
 
+import torch
+
 from torchtitan.config.schema.models.common.attention.softmax.gqa import (
-    causal_softmax_core_flops,
     GQAttentionConfig,
     SoftmaxAttentionConfig,
+    causal_softmax_core_flops,
 )
 from torchtitan.models.common.attention.base import BaseAttention
 from torchtitan.models.common.attention.const import AttentionMasksType
@@ -16,6 +16,13 @@ from torchtitan.models.common.embeddings.rope import (
     apply_rotary_emb_cos_sin,
 )
 from torchtitan.models.common.norms import RMSNorm
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    MatrixSplitSpec,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = [
     "causal_softmax_core_flops",
@@ -36,9 +43,20 @@ class SoftmaxAttention(BaseAttention):
     Config: TypeAlias = SoftmaxAttentionConfig
 
 
-class GQAttention(SoftmaxAttention):
+class GQAttention(SoftmaxAttention, IOptimSpecProvider):
     """Grouped-Query Attention; the Q/K/V projection strategy is set by the
     ``qkv_linear`` config field (:class:`QKVLinear` or :class:`FusedQKVLinear`)."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        split = None
+        if (
+            options.head_split_grouping is not None
+            and options.head_split_output_projection
+        ):
+            split = MatrixSplitSpec(
+                self.n_heads, dim=1, group_size=options.head_split_group_size
+            )
+        return ModuleOptimSpec(policies=(OptimParamSpec("wo.weight", "muon", split),))
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = GQAttentionConfig

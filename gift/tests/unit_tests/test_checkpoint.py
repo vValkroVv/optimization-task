@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import pickle
 import shutil
 import tempfile
 import time
@@ -14,8 +15,10 @@ from unittest import mock
 
 import torch
 import torch.nn as nn
+import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, IterableDataset
+from torchtitan.components.dataloader import ParallelAwareDataloader
 from torchtitan.distributed.backends.fsdp2 import FSDP2Backend
 from torchtitan.components.checkpoint import CheckpointManager
 
@@ -61,6 +64,13 @@ class FakeDataLoader(DataLoader):
 
     def load_state_dict(self, sd: dict):
         pass
+
+
+class PretrainingCheckpointDataset(IterableDataset):
+    def __iter__(self):
+        for value in range(4):
+            tensor = torch.tensor([value], dtype=torch.int64)
+            yield {"input": tensor}, tensor.clone()
 
 
 class DummyFuture:
@@ -153,6 +163,9 @@ class TestCheckpointManager(unittest.TestCase):
             elif isinstance(val, torch.Tensor):
                 sd_to_save[key] = val
         torch.save(sd_to_save, os.path.join(checkpoint_id, "state_dict.pt"))
+        # Tensor I/O is mocked, but the manager still inspects native metadata.
+        with open(os.path.join(checkpoint_id, ".metadata"), "wb") as stream:
+            pickle.dump(dcp.Metadata(state_dict_metadata={}), stream)
 
     def fake_load(self, states: dict, checkpoint_id=None):
         path = os.path.join(checkpoint_id, "state_dict.pt")
@@ -195,6 +208,52 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertTrue(torch.equal(self.model_part.bias, b0))
         self.assertTrue(torch.equal(self.optimizers._fake_param, p0))
         manager.close()
+
+    def test_dcp_load_preserves_opaque_pretraining_dataloader_state(self):
+        def make_loader():
+            return ParallelAwareDataloader(
+                PretrainingCheckpointDataset(),
+                dp_rank=0,
+                dp_world_size=1,
+                batch_size=1,
+            )
+
+        source = make_loader()
+        source_iterator = iter(source)
+        next(source_iterator)
+        self.assertIsInstance(source.state_dict()["dp_rank_0"], bytes)
+
+        checkpoint = os.path.join(self.test_folder, "opaque-pretraining")
+        dcp.save({"dataloader": source}, checkpoint_id=checkpoint)
+
+        manager = CheckpointManager.__new__(CheckpointManager)
+        manager.states, manager.pg = {}, None
+        for use_adapter in (False, True):
+            with self.subTest(use_adapter=use_adapter):
+                resumed = make_loader()
+                adapter = mock.Mock()
+
+                def native_load(states, *, checkpoint_id, process_group, load_model):
+                    self.assertIs(states["dataloader"], resumed)
+                    self.assertIsNone(process_group)
+                    self.assertFalse(load_model)
+                    dcp.load(states, checkpoint_id=checkpoint_id)
+
+                adapter.load.side_effect = native_load
+                manager.checkpoint_adapter = adapter if use_adapter else None
+                manager.dcp_load(
+                    {"dataloader": resumed},
+                    checkpoint,
+                    False,
+                    False,
+                    is_model_part_of_load=False,
+                )
+                if use_adapter:
+                    adapter.load.assert_called_once()
+                resumed_iterator = iter(resumed)
+                inputs, labels = next(resumed_iterator)
+                self.assertEqual(inputs["input"].tolist(), [[1]])
+                self.assertEqual(labels.tolist(), [[1]])
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
     @mock.patch("torchtitan.components.checkpoint.dcp.save")
@@ -291,7 +350,8 @@ class TestCheckpointManager(unittest.TestCase):
         for s in (2, 5):
             d = os.path.join(ckpt_folder, f"step-{s}")
             os.makedirs(d, exist_ok=True)
-            open(os.path.join(d, ".metadata"), "w").close()
+            with open(os.path.join(d, ".metadata"), "wb") as stream:
+                pickle.dump(dcp.Metadata(state_dict_metadata={}), stream)
         cfg = self.trainer_config.checkpoint
         cfg.folder = "checkpoints"
         manager = CheckpointManager(

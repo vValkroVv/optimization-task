@@ -4,8 +4,8 @@ include:
     ref: main
     file:
       - 'components/build.yml'
-      - 'new_gen/release.yml'
-      - 'new_gen/papaya.yml'
+      - 'new_gen/hotfix.yml'
+      - 'new_gen/papaya_release.yml'
       - 'components/linters.yml'
       - 'pipelines/check_submodules.yml'
 
@@ -19,7 +19,7 @@ workflow:
 
 variables:
   REGISTRY_BASE: "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0"
-  PAM_IMAGE: "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_10_27_commit1676a481"
+  PAM_IMAGE: "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_11_24_commit17b920fa"
   GENERATIONS_S3: "gigaeye-s3:gigaeye-pretrain-checkpoints/pretrain-auto-metrics-e2e-generations"
   DOCKERFILE_PATH: "Dockerfile"
   MYPY_CONFIG_FILE: "mypy.ini"
@@ -30,7 +30,7 @@ variables:
 .build:pam_docker_base:
   extends: .build:docker_base
   tags:
-    - advanced
+    - advanced-heavy-6
   before_script:
     - git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ai.cloud.ru/gigallms/ci-cd.git
     - bash ci-cd/scripts/download_dependencies_s3.sh
@@ -96,6 +96,7 @@ variables:
           https://gitlab-ci-token:${CI_JOB_TOKEN}@${HARBOR_RLI_REPO_URL} \
           harbor-rli
       git -C harbor-rli checkout --detach "${HARBOR_RLI_REF}"
+      python3 harbor-rli/adapters/healthadminbench/prepare.py --output harbor-rli/third_party/healthadminbench
     - |
       git clone --no-checkout --depth 1 --filter=blob:none \
           https://gitlab-ci-token:${CI_JOB_TOKEN}@${HARBOR_RLI_COWORK_DATA_REPO_URL} \
@@ -104,9 +105,10 @@ variables:
       git -C harbor-rli-cowork-data checkout --detach FETCH_HEAD
     - |
       git clone --no-checkout \
-          https://gitlab-ci-token:${CI_JOB_TOKEN}@${GIGARLI_REPO_URL} \
-          harbor-gigarli
-      git -C harbor-gigarli checkout --detach "${GIGARLI_REF}"
+          https://gitlab-ci-token:${CI_JOB_TOKEN}@${RLI_SDK_REPO_URL} \
+          harbor-rli-sdk
+      git -C harbor-rli-sdk checkout --detach "${RLI_SDK_REF}"
+    - (cd harbor-rli/vendor/ytgym && sha256sum -c SHA256SUMS)
     - |
       python3 -m venv /tmp/jobbench-prepare-env
       /tmp/jobbench-prepare-env/bin/pip install 'huggingface-hub==1.33.0' 'pydantic==2.13.5' 'pyyaml==6.0.3' 'omegaconf==2.3.0'
@@ -146,9 +148,11 @@ variables:
       git -C harness-bench-018 checkout --detach "$HARBOR_RLI_HARNESS_018_REF"
       cat > harbor-rli/harbor_rli_version.txt <<EOF
       {
-        "rli": "$(git -C harbor-rli rev-parse HEAD)+$(git -C harbor-gigarli rev-parse HEAD)",
+        "rli": "$(git -C harbor-rli rev-parse HEAD)+$(git -C harbor-rli-sdk rev-parse HEAD)",
+        "yt": "${YTGYM_VERSION}",
         "benchmarks": {
           "jobbench": "jobbench.$(/tmp/jobbench-prepare-env/bin/python -c 'import json; p=json.load(open("jobbench-build/provenance.json")); print(p["upstream_commit"] + "." + p["dataset_revision"])')",
+          "healthadminbench": "healthadminbench.$(cat harbor-rli/adapters/healthadminbench/upstream_commit.txt)",
           "cowork-bench": "cowork.$(git -C harbor-rli-cowork-data rev-parse HEAD)",
           "harness-bench-lite": "harness018.$(git -C harness-bench-018 rev-parse HEAD)",
           "harness-bench-medium": "harness018.$(git -C harness-bench-018 rev-parse HEAD)",
@@ -186,11 +190,13 @@ variables:
           deep-swe
       git -C deep-swe fetch --depth 1 origin "${DEEPSWE_REF}"
       git -C deep-swe checkout --detach FETCH_HEAD
-      printf '%s+gigarli.%s+deepswe.%s\n' \
-          "$(git -C pier-rli rev-parse HEAD)" \
-          "$(git -C pier-gigarli rev-parse HEAD)" \
-          "$(git -C deep-swe rev-parse HEAD)" \
-          > pier-rli/pier_rli_version.txt
+      cat > pier-rli/pier_rli_version.txt <<EOF
+      {
+        "rli": "$(git -C pier-rli rev-parse HEAD)+gigarli.$(git -C pier-gigarli rev-parse HEAD)+harbor.${HARBOR_RLI_REF}",
+        "yt": "${YTGYM_VERSION}",
+        "benchmarks": {"deepswe": "$(git -C deep-swe rev-parse HEAD)"}
+      }
+      EOF
     - |
       git clone --no-checkout \
           https://gitlab-ci-token:${CI_JOB_TOKEN}@${AA_LCR_REPO_URL} \
@@ -261,6 +267,19 @@ variables:
           safety-unified
       git -C safety-unified checkout --detach "${SAFETY_UNIFIED_REF}"
       git -C safety-unified rev-parse HEAD > safety-unified/safety_unified_version.txt
+    - |
+      git clone --no-checkout \
+          https://gitlab-ci-token:${CI_JOB_TOKEN}@${WIDESEARCH_REPO_URL} \
+          widesearch-bench
+      git -C widesearch-bench fetch --depth 1 origin "${WIDESEARCH_REF}"
+      git -C widesearch-bench checkout --detach FETCH_HEAD
+      git -C widesearch-bench rev-parse HEAD > widesearch-bench/widesearch_version.txt
+      git clone --no-checkout \
+          https://huggingface.co/datasets/ByteDance-Seed/WideSearch \
+          widesearch-bench/dataset
+      git -C widesearch-bench/dataset fetch --depth 1 origin "${WIDESEARCH_DATA_REF}"
+      git -C widesearch-bench/dataset checkout --detach FETCH_HEAD
+      git -C widesearch-bench/dataset rev-parse HEAD > widesearch-bench/dataset_commit.txt
     - |
       docker build \
           --target ${SGLANG_TAG} \
@@ -343,7 +362,7 @@ build:custom_sglang:
 
 push:papaya_opensource:
   tags:
-    - advanced
+    - advanced-heavy-6
   extends:
     - .build:papaya_docker
   timeout: 8h
@@ -356,7 +375,7 @@ push:papaya_opensource:
 
 push:papaya_custom:
   tags:
-    - advanced
+    - advanced-heavy-6
   extends:
     - .build:papaya_docker
   timeout: 8h
@@ -407,21 +426,12 @@ check:submodules:
       allow_failure: true
 
 check:mr_target:
-  extends:
-    - .python_job
-  stage: validate
-  needs: []
-  variables:
-    GIT_STRATEGY: none
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
+      changes: *image_inputs
+      variables:
+        HOTFIX_CHANGES_IMAGE: "1"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - |
-      if [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" = "main" ]; then
-        echo "MR из ${CI_MERGE_REQUEST_SOURCE_BRANCH_NAME} открыт в main. main двигает только ночной релиз, пересоздайте MR в dev."
-        exit 1
-      fi
-    - echo "MR в ${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
 
 check:refs:
   extends:
@@ -439,11 +449,13 @@ check:refs:
 test:unit:
   extends:
     - .python_job
+  tags:
+    - advanced_light
   stage: unit
   variables:
     PIP_BREAK_SYSTEM_PACKAGES: 1
     GIT_SUBMODULE_STRATEGY: normal
-    GIT_SUBMODULE_PATHS: "contrib/terminal_bench contrib/gigarli"
+    GIT_SUBMODULE_PATHS: "contrib/terminal_bench contrib/gigarli contrib/job_submitter"
   needs:
     - job: lint:optional:ruff
       optional: true
@@ -462,7 +474,8 @@ test:unit:
     - check:mr_target
     - check:refs
   script:
-    - pytest -m unit
+    - python3 -m pip install -c requirements.txt numba orjson prometheus-client
+    - NUMBA_DISABLE_JIT=1 pytest -m unit
       --strict-markers
       --cov=node_runner
       --cov-report=
@@ -470,6 +483,9 @@ test:unit:
       --cov-branch
       sber_tests
     - coverage xml -o coverage.xml
+    - NUMBA_DISABLE_JIT=0 pytest -m "unit or perf" --strict-markers -q
+      sber_tests/unit/trace/report
+      sber_tests/unit/trace/test_trace.py
   artifacts:
     when: always
     reports:
@@ -582,10 +598,14 @@ test:integrational:
     PYTHONPATH: "$CI_PROJECT_DIR:$CI_PROJECT_DIR/contrib/gigafsdp:$CI_PROJECT_DIR/contrib/gigachat_utils/convertation:$CI_PROJECT_DIR/contrib/lm_evaluation_harness:$CI_PROJECT_DIR/contrib/sglang_pretrain/python"
   rules:
     - !reference [.rules:nightly, rules]
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^hotfix\//'
+      when: manual
+      allow_failure: false
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "dev"
       when: manual
       allow_failure: false
   before_script:
+    - python3 -m pip install -c requirements.txt numba orjson prometheus-client
     - |
       set -euo pipefail
       DIR=$(sed -n 's/^ *replay-generations-dir: *//p' "$PAM_E2E_OVERLAY")
@@ -594,7 +614,6 @@ test:integrational:
         rclone --config "$RCLONE_CONF_FILE" cat "$GENERATIONS_S3/$(basename "$DIR").tar.gz" | tar -xz -C "$TMP"
         mv -T "$TMP" "$DIR" || rm -rf "$TMP"
       fi
-      find "$(dirname "$DIR")" -mindepth 1 -maxdepth 1 -mtime +30 ! -path "$DIR" -exec rm -rf {} +
       mkdir -p "$PAM_E2E_CHECKPOINT/artifacts"
       cp -r "$DIR/tokenizer/." "$PAM_E2E_CHECKPOINT/artifacts/"
   script:
@@ -645,8 +664,11 @@ test:e2e:430b:
   variables:
     PAM_E2E_SUITE: "430b"
 
+.new_gen:release:serialized:
+  resource_group: pam-release
+
 release:nightly:
-  extends: .new_gen:release
+  extends: .new_gen:release:serialized
   needs:
     - job: test:integrational
     - job: test:e2e:text
@@ -671,6 +693,8 @@ release:nightly:
     - !reference [.new_gen:release:publish, script]
 
 release:images:
+  tags:
+    - advanced
   extends:
     - .docker_job
     - .base_job_with_retry
@@ -744,15 +768,3 @@ trigger:papaya:
     PARENT_PROJECT_PATH: $CI_PROJECT_PATH
     GIT_STRATEGY: none
     GIT_SUBMODULE_STRATEGY: none
-
-papaya:init:
-  extends: .new_gen:papaya:init
-
-papaya:to_o1:
-  extends: .new_gen:papaya:to_o1
-
-papaya:to_o2:
-  extends: .new_gen:papaya:to_o2
-
-papaya:to_o5:
-  extends: .new_gen:papaya:to_o5

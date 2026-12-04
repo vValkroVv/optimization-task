@@ -1,0 +1,32 @@
+dataset_path: ai-sage/finance-ru-bench
+test_split: test
+output_type: generate_until
+description: "Ниже вопросы с вариантами ответа по финансам. Ответ — буква правильного варианта.\n\n"
+doc_to_text: "Вопрос:\n{{question.strip()}}\nОтвет:"
+doc_to_target: "{{golden_answer}}"
+generation_kwargs:
+  until:
+    - "\n"
+    - "</s>"
+    - "<|im_end|>"
+    - "<|eot_id|>"
+  do_sample: false
+  temperature: 0.0
+  max_gen_toks: 8
+num_fewshot: 4
+fewshot_config:
+  sampler: first_n
+filter_list:
+  - name: extract_choice
+    filter:
+      - function: regex
+        regex_pattern: '\b([A-H])\b'
+      - function: take_first
+metric_list:
+  - metric: exact_match
+    aggregation: mean
+    higher_is_better: true
+    ignore_case: true
+    ignore_punctuation: true
+metadata:
+  version: 2.0

@@ -116,9 +116,10 @@ def test_loaded_bundle_decodes_source_and_checks_serialized_text_once(
     # needs materialization for the round-trip validation.
     assert preparation_calls["decode"] == 2
     assert preparation_calls["materialize"] == 1
-    assert path == str(tmp_path / "config/resolved_config.yaml")
-    assert (tmp_path / "config/source_config.yaml").is_file()
-    assert len(list((tmp_path / "config/launches").iterdir())) == 1
+    assert path == str(tmp_path / "profiling/config/resolved_config.yaml")
+    assert not (tmp_path / "profiling/config/source_config.yaml").exists()
+    assert not (tmp_path / "config").exists()
+    assert not (tmp_path / "profiling/config/launches").exists()
 
 
 def test_public_bundle_decodes_source_and_serialized_model_once_each(
@@ -166,18 +167,12 @@ def test_loaded_bundle_reads_current_source_model(tmp_path, monkeypatch):
     save.save_loaded_run_bundle(loaded, logger=Mock())
     from torchtitan.config.loader import parse_yaml_value
 
-    source = parse_yaml_value(
-        (tmp_path / "config/source_config.yaml").read_text(), source="source"
-    )
     resolved = parse_yaml_value(
-        (tmp_path / "config/resolved_config.yaml").read_text(), source="resolved"
+        (tmp_path / "profiling/config/resolved_config.yaml").read_text(),
+        source="resolved",
     )
-    assert source["model"]["config"]["dim"] == resolved["model"]["config"]["dim"] == 512
-    assert (
-        source["model"]["config"]["rope"]["dim"]
-        == resolved["model"]["config"]["rope"]["dim"]
-        == 32
-    )
+    assert resolved["model"]["config"]["dim"] == 512
+    assert resolved["model"]["config"]["rope"]["dim"] == 32
 
 
 def test_invalid_combined_print_modes_preserve_error_and_report(tmp_path, capsys):

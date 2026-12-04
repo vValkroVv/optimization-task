@@ -61,6 +61,7 @@ class SamplingParams(SGLBaseModel):
 
 ImageDataItem = Union[str, Dict[str, Any]]
 AudioDataItem = Union[str, Dict[str, Any]]
+VideoDataItem = Union[str, Dict[str, Any]]
 
 
 class SGLangGenerateRequest(SGLBaseModel):
@@ -78,6 +79,7 @@ class SGLangGenerateRequest(SGLBaseModel):
         ]
     ] = None
     audio_data: Optional[Union[AudioDataItem, List[AudioDataItem]]] = None
+    video_data: Optional[Union[VideoDataItem, List[VideoDataItem]]] = None
 
     # Generation config
     sampling_params: Optional[Union[SamplingParams, List[SamplingParams]]] = None

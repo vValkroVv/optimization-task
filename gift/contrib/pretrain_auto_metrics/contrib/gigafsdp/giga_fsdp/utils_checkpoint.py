@@ -122,11 +122,18 @@ def get_slice(weight: torch.Tensor,
               *,
               safe_mono_sd: SafeMonoSD,
               use_new_expert_weight_layout: bool = False,
+              expert_kernel_convert: tp.Optional[tp.Tuple[str, str]] = None,
               ) -> torch.Tensor:
     """ Dynamic split tp/ep layers and get nessesary part.
+    ``expert_kernel_convert=(src, dst)`` permutes the EP-local expert block between MoE kernel layouts.
     """
     ep_rank_eff = 0 if ep_rank is None else ep_rank
     ep_size_eff = 1 if ep_size is None else ep_size
+    if expert_kernel_convert is not None and "ggemm3d" in expert_kernel_convert and (
+        "block_sparse_moe.experts.weight1" in weight_key
+        or "block_sparse_moe.experts.weight2" in weight_key
+    ):
+        raise ValueError("get_slice expects a 2-D safetensors conversion plan; the 3-D transpose is applied here")
 
     if "block_sparse_moe.experts.weight1" in weight_key:
         mono_sd_meta = safe_mono_sd.load_mono_sd_meta()
@@ -144,6 +151,15 @@ def get_slice(weight: torch.Tensor,
         # num_routed_experts x hidden_size x (2 * intermediate_size)
         #      -> num_local_experts x hidden_size x (2 * intermediate_size)
         weight = torch.chunk(weight, ep_size_eff, dim=0)[ep_rank_eff]
+
+        if expert_kernel_convert is not None:
+            from .moe_expert_layout import convert_expert_weight1, expert_dims_from_config, language_model_config_content
+            num_local_experts = weight.shape[0]
+            weight = convert_expert_weight1(
+                weight.reshape(hidden_size, -1), *expert_kernel_convert,
+                hidden_size=hidden_size,
+                intermediate_size=expert_dims_from_config(language_model_config_content(content))[1],
+            ).reshape(num_local_experts, hidden_size, -1)
 
         if use_new_expert_weight_layout:
             # num_local_experts x hidden_size x (2 * intermediate_size)
@@ -174,9 +190,23 @@ def get_slice(weight: torch.Tensor,
 
             assert 0 <= ep_rank_eff < ep_size_eff, f"ep_rank={ep_rank_eff} is out of range [0, {ep_size_eff})"
             weight = torch.chunk(weight, ep_size_eff, dim=0)[ep_rank_eff]
+            if expert_kernel_convert is not None:
+                from .moe_expert_layout import convert_expert_weight2
+                num_local_experts = weight.shape[0]
+                weight = convert_expert_weight2(
+                    weight.reshape(-1, hidden_size), *expert_kernel_convert,
+                    hidden_size=hidden_size, intermediate_size=intermediate_size,
+                ).reshape(num_local_experts, intermediate_size, hidden_size)
             weight = weight.mT.contiguous()
         else:
             weight = torch.chunk(weight, ep_size_eff, dim=0)[ep_rank_eff]
+            if expert_kernel_convert is not None:
+                from .moe_expert_layout import convert_expert_weight2, expert_dims_from_config, language_model_config_content
+                content = language_model_config_content(
+                    safe_mono_sd.load_mono_sd_meta()['state']['integrations']['huggingface']['model']['config']["content"])
+                weight = convert_expert_weight2(
+                    weight, *expert_kernel_convert,
+                    hidden_size=weight.shape[-1], intermediate_size=expert_dims_from_config(content)[1])
 
     if tp_rank is not None:
         mono_sd_meta = safe_mono_sd.load_mono_sd_meta()
@@ -218,7 +248,8 @@ def make_shard_from_safetensors_mono_model_sd(*,
                                               shard_name_in_model: tp.Optional[str] = None,
                                               gigafsdp_model_normalize_fqns: tp.Optional[tp.Callable] = None,
                                               hybrid_group_size: tp.Optional[int] = 1,
-                                              use_new_expert_weight_layout: bool = False) -> OrderedDict:
+                                              use_new_expert_weight_layout: bool = False,
+                                              expert_kernel_convert: tp.Optional[tp.Tuple[str, str]] = None) -> OrderedDict:
     """ Process single shard. We iterate through the shard weights, reading only the portion that
         belongs to this shard.
     """
@@ -303,7 +334,8 @@ def make_shard_from_safetensors_mono_model_sd(*,
                                         tp_size=tp_size,
                                         parallel_type=parallel_type,
                                         safe_mono_sd=safe_mono_sd,
-                                        use_new_expert_weight_layout=use_new_expert_weight_layout)
+                                        use_new_expert_weight_layout=use_new_expert_weight_layout,
+                                        expert_kernel_convert=expert_kernel_convert)
                 weight_slice = weight_slice[weight_start: weight_end]
 
             else:
@@ -402,7 +434,8 @@ def make_local_flat_gigafsdp_sd(safe_mono_sd: SafeMonoSD,
                                 local_gigafsdp_model_state_dict: tp.Dict,
                                 load_strict: bool = False,
                                 gigafsdp_model_normalize_fqns: tp.Optional[tp.Callable] = None,
-                                use_new_expert_weight_layout: bool = False) -> OrderedDict:
+                                use_new_expert_weight_layout: bool = False,
+                                expert_kernel_convert: tp.Optional[tp.Tuple[str, str]] = None) -> OrderedDict:
     """ Make local fsdp shards from mono safetensors checkpoint.
     """
     local_flat_gigafsdp_sd = OrderedDict()
@@ -424,7 +457,8 @@ def make_local_flat_gigafsdp_sd(safe_mono_sd: SafeMonoSD,
                                                                load_strict=load_strict,
                                                                gigafsdp_model_normalize_fqns=gigafsdp_model_normalize_fqns,
                                                                hybrid_group_size=hybrid_group_size,
-                                                               use_new_expert_weight_layout=use_new_expert_weight_layout)
+                                                               use_new_expert_weight_layout=use_new_expert_weight_layout,
+                                                               expert_kernel_convert=expert_kernel_convert)
         local_flat_gigafsdp_sd[shard_name_in_model] = flat_shard
         gc.collect()
 
@@ -440,7 +474,8 @@ def make_local_flat_gigafsdp_sd(safe_mono_sd: SafeMonoSD,
                                                                    load_strict=load_strict,
                                                                    gigafsdp_model_normalize_fqns=gigafsdp_model_normalize_fqns,
                                                                    hybrid_group_size=hybrid_group_size,
-                                                                   use_new_expert_weight_layout=use_new_expert_weight_layout)
+                                                                   use_new_expert_weight_layout=use_new_expert_weight_layout,
+                                                                   expert_kernel_convert=expert_kernel_convert)
             local_flat_gigafsdp_sd[shard_name_in_model] = flat_shard
             gc.collect()
 
@@ -474,6 +509,38 @@ def shard_checkpoint_experimental(*,
     use_new_expert_weight_layout = _model_config_get(
         model_config, "use_new_expert_weight_layout", False)
 
+    # safetensors are always 2-D: convert between the 2-D layouts, get_slice applies the 3-D transpose after
+    from .moe_expert_layout import (GGEMM, GGEMM3D, LAYOUT_KEY, declared_expert_weight_layout, language_model_config_content,
+                                    plan_expert_kernel_conversion, resolve_expert_weight_layout)
+    mono_sd = safe_mono_sd.load_mono_sd_meta()
+    lm_content = language_model_config_content(
+        mono_sd['state']['integrations']['huggingface']['model']['config']['content'])
+    ckpt_moe_impl = lm_content.get("moe_impl") if lm_content is not None else None
+    model_moe_impl = _model_config_get(model_config, "moe_impl", None)
+    model_native_sonic = bool(_model_config_get(model_config, "use_native_sonic_layout", False))
+    model_declared_layout = _model_config_get(model_config, LAYOUT_KEY, None)
+    layout_plan = plan_expert_kernel_conversion(
+        ckpt_moe_impl, model_moe_impl,
+        ckpt_use_new_expert_weight_layout=bool(lm_content.get("use_new_expert_weight_layout", False)) if lm_content else False,
+        model_use_new_expert_weight_layout=bool(use_new_expert_weight_layout),
+        ckpt_use_native_sonic_layout=bool(lm_content.get("use_native_sonic_layout", False)) if lm_content else False,
+        model_use_native_sonic_layout=model_native_sonic,
+        ckpt_declared_layout=declared_expert_weight_layout(lm_content),
+        model_declared_layout=model_declared_layout)
+    model_layout = resolve_expert_weight_layout(
+        model_moe_impl, use_new_expert_weight_layout=bool(use_new_expert_weight_layout),
+        use_native_sonic_layout=model_native_sonic, declared_layout=model_declared_layout,
+        what="model config")
+    expert_kernel_convert = None
+    if layout_plan is not None:
+        src_2d = GGEMM if layout_plan[0] == GGEMM3D else layout_plan[0]
+        dst_2d = GGEMM if layout_plan[1] == GGEMM3D else layout_plan[1]
+        if src_2d != dst_2d:
+            expert_kernel_convert = (src_2d, dst_2d)
+    if expert_kernel_convert is not None:
+        logger.info(f"GigaFSDP safetensors: checkpoint moe_impl={ckpt_moe_impl}, model moe_impl={model_moe_impl}; "
+                    f"converting expert weights {expert_kernel_convert[0]} -> {expert_kernel_convert[1]}")
+
     local_flat_gigafsdp_sd = make_local_flat_gigafsdp_sd(
         safe_mono_sd,
         meta_infos,
@@ -481,8 +548,13 @@ def shard_checkpoint_experimental(*,
         local_gigafsdp_model_state_dict,
         load_strict=load_strict,
         gigafsdp_model_normalize_fqns=gigafsdp_model_normalize_fqns,
-        use_new_expert_weight_layout=use_new_expert_weight_layout)
+        use_new_expert_weight_layout=use_new_expert_weight_layout,
+        expert_kernel_convert=expert_kernel_convert)
 
-    mono_sd = safe_mono_sd.load_mono_sd_meta()
+    if ckpt_moe_impl is not None and model_layout is not None and lm_content is not None:
+        lm_content["moe_impl"] = model_moe_impl
+        lm_content["use_native_sonic_layout"] = model_native_sonic
+        lm_content["use_new_expert_weight_layout"] = bool(use_new_expert_weight_layout)
+        lm_content[LAYOUT_KEY] = model_layout
     mono_sd['state']["model"] = local_flat_gigafsdp_sd
     return mono_sd

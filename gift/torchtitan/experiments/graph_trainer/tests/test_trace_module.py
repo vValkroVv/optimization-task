@@ -14,6 +14,7 @@ from torch.optim import swap_in_optimizer_params_and_state
 from torch.testing._internal.common_fsdp import FSDPTest
 
 from tests.unit_tests.config_helpers import load_model_spec
+from torchtitan.models.common.decoder_blocks import Decoder
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedCELossWithParamGrads,
 )
@@ -32,6 +33,8 @@ from torchtitan.experiments.graph_trainer.passes import (
     annotate_flex_attention_for_regional_inductor_pass,
 )
 
+from tests.utils import make_batch_metadata
+
 
 def get_loss(logits, labels):
     return torch.nn.functional.cross_entropy(
@@ -46,7 +49,10 @@ def make_train_step(model, loss_fn):
 
     def train_step(*args):
         *fwd_args, labels = args
-        logits = model(*fwd_args)
+        forward_kwargs = {}
+        if isinstance(model, Decoder):
+            forward_kwargs = {"batch_metadata": make_batch_metadata(fwd_args[0])}
+        logits = model(*fwd_args, **forward_kwargs)
         loss = loss_fn(logits, labels)
         params = list(model.parameters())
         grads = torch.autograd.grad(loss, params)
@@ -1106,6 +1112,11 @@ class TestTraceModels(unittest.TestCase):
         num_steps=5,
         lr=1e-3,
     ):
+        forward_kwargs = (
+            {"batch_metadata": make_batch_metadata(fwd_args[0])}
+            if isinstance(model_ref, Decoder)
+            else {}
+        )
         train_step = make_train_step(model_ref, get_loss)
 
         maybe_register_blockmask_pytree_node()
@@ -1136,7 +1147,7 @@ class TestTraceModels(unittest.TestCase):
         opt_copy = torch.optim.Adam(model_test.parameters(), lr=lr)
 
         for step in range(1, num_steps + 1):
-            logits_ref = model_ref(*fwd_args)
+            logits_ref = model_ref(*fwd_args, **forward_kwargs)
             loss_ref = get_loss(logits_ref, labels)
             loss_ref.backward()
             grads_ref = [p.grad.clone() for p in model_ref.parameters()]
@@ -1485,7 +1496,14 @@ class TestTraceModels(unittest.TestCase):
         maybe_register_blockmask_pytree_node()
 
         def forward(tokens, attn_masks):
-            return model(tokens, attn_masks)
+            positions = torch.arange(
+                tokens.shape[1], dtype=torch.int32, device=tokens.device
+            ).expand(tokens.shape[0], -1)
+            return model(
+                tokens,
+                attention_masks=attn_masks,
+                batch_metadata=make_batch_metadata(tokens, positions=positions),
+            )
 
         traced = minimal_fx_tracer(forward, module=model)(tokens, attn_masks)
 
@@ -1574,6 +1592,11 @@ class TestTraceFSDP(FSDPTest):
         else:
             fwd_args = (tokens,)
 
+        forward_kwargs = (
+            {"batch_metadata": make_batch_metadata(fwd_args[0])}
+            if isinstance(model_ref, Decoder)
+            else {}
+        )
         train_step = make_train_step(model_ref, get_loss)
 
         maybe_register_blockmask_pytree_node()
@@ -1599,7 +1622,7 @@ class TestTraceFSDP(FSDPTest):
         opt_copy = torch.optim.Adam(model_test.parameters(), lr=1e-3)
 
         for step in range(1, 6):
-            logits_ref = model_ref(*fwd_args)
+            logits_ref = model_ref(*fwd_args, **forward_kwargs)
             loss_ref = get_loss(logits_ref, labels)
             loss_ref.backward()
             grads_ref = [p.grad.clone() for p in model_ref.parameters()]
@@ -1778,9 +1801,6 @@ class TestTraceContextParallel(FSDPTest):
                 trainer.forward_backward_step(
                     input_dict={"input": tokens},
                     labels=labels,
-                    global_valid_tokens=torch.tensor(
-                        labels.numel(), device=trainer.device
-                    ),
                 )
                 assert trainer._traced_step is not None
                 code_lines = trainer._traced_step.gm.graph.python_code(
@@ -1898,12 +1918,12 @@ class TestAutogradGradVsBackwardFSDP(FSDPTest):
             labels = torch.randint(0, config.vocab_size, (2, 128), device="cuda")
 
             def run_backward(model):
-                logits = model(tokens)
+                logits = model(tokens, batch_metadata=make_batch_metadata(tokens))
                 loss = get_loss(logits, labels)
                 loss.backward()
 
             def run_grad(model):
-                logits = model(tokens)
+                logits = model(tokens, batch_metadata=make_batch_metadata(tokens))
                 loss = get_loss(logits, labels)
                 params = [p for p in model.parameters() if p.requires_grad]
                 grads = torch.autograd.grad(loss, params)

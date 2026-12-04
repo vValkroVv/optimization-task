@@ -5,7 +5,7 @@ import pytest
 
 from node_runner.src.config_model import ModelInfoConfig, SweBenchEvaluatorConfig
 from node_runner.src.logger import Logger
-from node_runner.src.metrics.evaluators import swe_bench as swe_bench_module
+from node_runner.src.metrics.evaluators import harbor_rli as harbor_module
 from node_runner.src.metrics.evaluators.swe_bench import SweBenchEvaluator
 
 pytestmark = pytest.mark.unit
@@ -17,7 +17,11 @@ def model_info() -> ModelInfoConfig:
 
 
 @pytest.fixture
-def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig):
+def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig, monkeypatch):
+    version_file = tmp_path / "harbor_rli_version.txt"
+    version_file.write_text("revision-a\n")
+    monkeypatch.setattr(SweBenchEvaluator, "VERSION_FILE", str(version_file))
+
     def _build(
         config_payload: SweBenchEvaluatorConfig | dict | None = None,
     ) -> SweBenchEvaluator:
@@ -26,10 +30,15 @@ def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig):
             config = config_payload
         else:
             config = SweBenchEvaluatorConfig.model_validate(
-                config_payload
-                or {
-                    "n-concurrent": 3,
-                    "agent": "mini-swe-agent",
+                {
+                    "backend": "rli",
+                    **(
+                        config_payload
+                        or {
+                            "n-concurrent": 3,
+                            "agent": "mini-swe-agent",
+                        }
+                    ),
                 }
             )
         if config.model_api_base is None:
@@ -37,6 +46,7 @@ def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig):
                 inference_instances=1,
                 base_url="http://127.0.0.1:30000",
             )
+        config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
         evaluator.setup(
             config,
             artifacts_path=tmp_path / "artifacts",
@@ -68,20 +78,19 @@ class TestConfigPayload:
             base_url="http://127.0.0.1:31234",
         )
 
-        payload = cfg.to_dict()
+        cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+        payload = cfg.to_shooter_config()
 
         assert payload["model-api-base"] == "http://127.0.0.1:31234/v1"
         assert payload["n-concurrent"] == 1
         assert payload["pass-at-k"] == 1
         assert payload["agent"] == "mini-swe-agent"
         assert "agent-timeout" not in payload
-        assert payload["dataset"] == (
-            "/home/user/swe-bench-verified/datasets/swebench-verified"
-        )
-        assert payload["env-prefix"] == "swe-bench"
-        assert payload["env-version"] == "1.0.2"
+        assert "dataset" not in payload
+        assert "env-prefix" not in payload
+        assert "env-version" not in payload
         assert payload["request-retries"] == 1
-        assert payload["create-session-jitter-max-sec"] == 180.0
+        assert payload["create-session-jitter-max-sec"] == 0.0
         assert "api-port" not in payload
         assert "venv-python" not in payload
         assert "venv_python" not in payload
@@ -96,7 +105,8 @@ class TestConfigPayload:
             base_url="http://127.0.0.1:31234",
         )
 
-        payload = cfg.to_dict()
+        cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+        payload = cfg.to_shooter_config()
 
         assert payload["model-api-base"] == "https://api.external.test/v1"
 
@@ -122,19 +132,24 @@ class TestBuildCommand:
 
         cmd = evaluator._build_cmd()
 
-        assert cmd[:4] == ["python", "-m", "swe_bench_harbor_rli.cli", "run"]
+        assert cmd[:6] == [
+            "python",
+            "-m",
+            "harbor_rli.cli",
+            "run",
+            "--benchmark",
+            "swe-bench-verified",
+        ]
+        assert evaluator.metrics_dir == (
+            evaluator.artifacts_path / "metrics" / "swe_bench" / "swe-bench-verified"
+        )
         assert "--metrics-dir" in cmd
         assert str(evaluator.metrics_dir) in cmd
 
-    def test_rejects_missing_model_api_base(self, evaluator_factory) -> None:
+    def test_omits_unset_model_api_base(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
         evaluator.autometric_runs_config.model_api_base = None
-
-        with pytest.raises(
-            ValueError,
-            match="model_api_base must be set before run",
-        ):
-            evaluator._build_cmd()
+        assert "model-api-base" not in json.loads(evaluator._build_cmd()[-1])
 
 
 class TestOfferedLoad:
@@ -145,7 +160,7 @@ class TestOfferedLoad:
 
 
 class TestBuildEnv:
-    def test_points_pythonpath_at_repo_gigarli_and_contrib(
+    def test_points_pythonpath_at_harbor_environment(
         self,
         evaluator_factory,
         monkeypatch,
@@ -161,9 +176,7 @@ class TestBuildEnv:
         env = evaluator._build_env()
         pythonpath = env["PYTHONPATH"].split(":")
 
-        assert pythonpath[0].endswith("/contrib/gigarli/src")
-        assert pythonpath[1].endswith("/contrib")
-        assert len(pythonpath) == 2
+        assert pythonpath == ["/home/user/harbor_rli_env"]
         assert env["RLI_API_BASE"] == "https://gym.static.space"
 
     def test_appends_to_existing_pythonpath(
@@ -182,10 +195,7 @@ class TestBuildEnv:
         env = evaluator._build_env()
         pythonpath = env["PYTHONPATH"].split(":")
 
-        assert pythonpath[0].endswith("/contrib/gigarli/src")
-        assert pythonpath[1].endswith("/contrib")
-        assert pythonpath[-1] == "/existing/path"
-        assert len(pythonpath) == 3
+        assert pythonpath == ["/home/user/harbor_rli_env", "/existing/path"]
         assert env["RLI_API_BASE"] == "https://rli.sberdevices.ru"
 
 
@@ -194,14 +204,17 @@ class TestRun:
         self, evaluator_factory, monkeypatch
     ) -> None:
         evaluator = evaluator_factory()
+        assert evaluator._capture_fingerprint()
         evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.5}), encoding="utf-8"
+            json.dumps({"complete": True, "metrics": {"score": 0.5}}),
+            encoding="utf-8",
         )
+        evaluator._save_fingerprint()
 
         def _fail(*args, **kwargs):
             raise AssertionError("SubprocessManager must not run when calculated")
 
-        monkeypatch.setattr(swe_bench_module, "SubprocessManager", _fail)
+        monkeypatch.setattr(harbor_module, "SubprocessManager", _fail)
 
         evaluator.run()
 
@@ -210,7 +223,7 @@ class TestRun:
         calls = {}
 
         class FakeSubprocessManager:
-            def __init__(self, cmd, log, cwd, run_name, env):
+            def __init__(self, cmd, log, cwd, run_name, env, timeout=None):
                 calls["init"] = {
                     "cmd": cmd,
                     "log": log,
@@ -228,16 +241,14 @@ class TestRun:
             def log_error(self):
                 calls["logged"] = True
 
-        monkeypatch.setattr(
-            swe_bench_module, "SubprocessManager", FakeSubprocessManager
-        )
+        monkeypatch.setattr(harbor_module, "SubprocessManager", FakeSubprocessManager)
 
         evaluator.run()
 
         assert calls["init"]["cmd"][:4] == [
             evaluator.autometric_runs_config.venv_python,
             "-m",
-            "swe_bench_harbor_rli.cli",
+            "harbor_rli.cli",
             "run",
         ]
         assert calls["init"]["cwd"] == str(evaluator.node_runner_root)
@@ -252,12 +263,14 @@ class TestRun:
         self, evaluator_factory, monkeypatch
     ) -> None:
         cfg = SweBenchEvaluatorConfig.model_validate(
-            {"n-concurrent": 1, "force-recalc": True}
+            {"backend": "rli", "n-concurrent": 1, "force-recalc": True}
         )
         evaluator = evaluator_factory(cfg)
         evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.5}), encoding="utf-8"
+            json.dumps({"complete": True, "metrics": {"score": 0.5}}),
+            encoding="utf-8",
         )
+        evaluator._save_fingerprint()
         calls = {}
 
         class FakeSubprocessManager:
@@ -273,9 +286,7 @@ class TestRun:
             def log_error(self):
                 calls["logged"] = True
 
-        monkeypatch.setattr(
-            swe_bench_module, "SubprocessManager", FakeSubprocessManager
-        )
+        monkeypatch.setattr(harbor_module, "SubprocessManager", FakeSubprocessManager)
 
         evaluator.run()
 
@@ -287,80 +298,17 @@ class TestRun:
         }
 
 
-class TestPostReverify:
-    @staticmethod
-    def _cfg() -> SweBenchEvaluatorConfig:
-        return SweBenchEvaluatorConfig.model_validate(
-            {"n-concurrent": 1, "post-reverify": True, "venv_python": "python"}
-        )
-
-    def test_build_cmd_sets_skip_primary_run_flag(self, evaluator_factory) -> None:
-        evaluator = evaluator_factory(self._cfg())
-
-        cmd = evaluator._build_cmd(skip_primary_run=True)
-        config = json.loads(cmd[-1])
-
-        assert config["skip-primary-run"] is True
-
-    def test_is_already_calculated_false_for_post_reverify_only(
-        self, evaluator_factory
-    ) -> None:
-        evaluator = evaluator_factory(self._cfg())
-        evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.5}), encoding="utf-8"
-        )
-
-        assert evaluator._should_run_post_reverify_only() is True
-        assert evaluator._is_already_calculated() is False
-
-    def test_run_triggers_post_reverify_only(
-        self, evaluator_factory, monkeypatch
-    ) -> None:
-        evaluator = evaluator_factory(self._cfg())
-        evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.5}), encoding="utf-8"
-        )
-        calls = {}
-        info_messages = []
-        monkeypatch.setattr(
-            Logger,
-            "info",
-            staticmethod(lambda message: info_messages.append(message)),
-        )
-
-        class FakeSubprocessManager:
-            def __init__(self, cmd, *args, **kwargs):
-                calls["cmd"] = cmd
-
-            def start(self):
-                calls["started"] = True
-
-            def wait_for_completion(self):
-                calls["waited"] = True
-
-            def log_error(self):
-                calls["logged"] = True
-
-        monkeypatch.setattr(
-            swe_bench_module, "SubprocessManager", FakeSubprocessManager
-        )
-
-        evaluator.run()
-
-        assert json.loads(calls["cmd"][-1])["skip-primary-run"] is True
-        assert any("Starting SWE-bench post-reverify" in msg for msg in info_messages)
-
-
 class TestGetMetrics:
     def test_returns_named_metrics(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
         evaluator.metrics_path.write_text(
             json.dumps(
                 {
+                    "complete": True,
                     "metrics": {
                         "SWE_BENCH_VERIFIED_MINI_SWE_AGENT_MAX_TOKENS_16384_TIMEOUT_14400": 0.375,
                         "metadata": "ignored",
-                    }
+                    },
                 }
             ),
             encoding="utf-8",
@@ -370,45 +318,28 @@ class TestGetMetrics:
             "SWE_BENCH_VERIFIED_MINI_SWE_AGENT_MAX_TOKENS_16384_TIMEOUT_14400": 0.375
         }
 
-    def test_returns_resolved_rate(self, evaluator_factory) -> None:
+    def test_legacy_payload_without_completion_is_not_published(
+        self, evaluator_factory
+    ) -> None:
         evaluator = evaluator_factory()
-        evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.375}),
-            encoding="utf-8",
-        )
-
-        assert evaluator.get_metrics() == {"swe_bench_verified/resolved": 0.375}
+        evaluator.metrics_path.write_text(json.dumps({"pass_rate": 0.375}))
+        assert evaluator.get_metrics() == {}
 
     def test_returns_pass_at_k(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
+        metrics = {"swe_bench_verified/resolved": 0.375, "swe_bench/pass@3": 0.625}
         evaluator.metrics_path.write_text(
-            json.dumps(
-                {
-                    "pass_rate": 0.375,
-                    "pass_at_k": {"k": 3, "score": 0.625, "complete": True},
-                }
-            ),
-            encoding="utf-8",
+            json.dumps({"complete": True, "metrics": metrics})
         )
-
-        assert evaluator.get_metrics() == {
-            "swe_bench_verified/resolved": 0.375,
-            "swe_bench_verified/pass@3": 0.625,
-        }
+        assert evaluator.get_metrics() == metrics
 
     def test_does_not_duplicate_pass_at_1(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
+        metrics = {"swe_bench_verified/resolved": 0.375}
         evaluator.metrics_path.write_text(
-            json.dumps(
-                {
-                    "pass_rate": 0.375,
-                    "pass_at_k": {"k": 1, "score": 0.375, "complete": True},
-                }
-            ),
-            encoding="utf-8",
+            json.dumps({"complete": True, "metrics": metrics})
         )
-
-        assert evaluator.get_metrics() == {"swe_bench_verified/resolved": 0.375}
+        assert evaluator.get_metrics() == metrics
 
     def test_ignores_missing_or_invalid_file(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
@@ -495,7 +426,9 @@ class TestAfterRun:
     ) -> None:
         evaluator = evaluator_factory()
         evaluator.metrics_path.write_text(
-            json.dumps({"completed": 500}),
+            json.dumps(
+                {"complete": True, "metrics": {"swe_bench_verified/resolved": 0.5}}
+            ),
             encoding="utf-8",
         )
         calls = {}
@@ -537,9 +470,14 @@ class TestAfterRun:
     @pytest.mark.parametrize(
         "metrics_payload",
         [
-            {"completed": 499},
-            {"completed": 500, "rli_infrastructure_errors": ["ReadError"]},
+            {"complete": False, "completed": 499},
             {
+                "complete": False,
+                "completed": 500,
+                "rli_infrastructure_errors": ["ReadError"],
+            },
+            {
+                "complete": False,
                 "completed": 1500,
                 "pass_at_k": {"k": 3, "score": 0.5, "complete": False},
             },
@@ -551,7 +489,7 @@ class TestAfterRun:
     ) -> None:
         evaluator = evaluator_factory()
         evaluator.metrics_path.write_text(
-            json.dumps(metrics_payload),
+            json.dumps({"metrics": {"score": 0.5}, **metrics_payload}),
             encoding="utf-8",
         )
         calls = []

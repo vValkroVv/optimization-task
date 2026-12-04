@@ -42,6 +42,15 @@ def test_config_defaults_and_knowledge_cli():
     )
 
     assert config.domains == ["airline", "retail", "telecom", "banking_knowledge"]
+    for domain in config.domains:
+        command = config.build_cli_run(domain=domain, save_to=domain)
+        for flag in (
+            "--agent-llm-args",
+            "--user-llm-args",
+            "--nl-assertions-llm-args",
+        ):
+            llm_args = json.loads(command[command.index(flag) + 1])
+            assert llm_args["timeout"] == 7200
     assert config.secondary_model_names == ["Qwen3-235B-A22B-Instruct-2507-FP8"]
     assert "--retrieval-config" not in config.build_cli_run(
         domain="airline", save_to="airline"

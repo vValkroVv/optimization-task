@@ -14,7 +14,7 @@ from ...config_model import (
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import ScoringMetricsEvaluator
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
 _JD_JUDGE_SLUG_LIMIT = 12
@@ -88,6 +88,7 @@ class ClawEvalEvaluator(ScoringMetricsEvaluator):
                 Logger.autometrics_log_file,
                 str(self._runner_root),
                 f"ClawEval {phase}",
+                timeout=SHOOTER_TIMEOUT_SECONDS,
             )
             sm.start()
             sm.wait_for_completion()

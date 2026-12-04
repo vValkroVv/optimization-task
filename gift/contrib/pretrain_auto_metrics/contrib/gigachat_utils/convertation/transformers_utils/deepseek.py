@@ -66,6 +66,29 @@ def _get_str(d, *keys, default=""):
                 return str(v)
     return default
 
+def _resolve_expert_layout(cfg) -> str:
+    """Stored expert layout of ``cfg``: ``"ggemm"`` / ``"ggemm3d"`` / ``"sonic"``.
+
+    ``expert_weight_layout`` is written by whoever produced the tensors and decides. Without it the
+    layout comes from the flags, and the 2D sonic order is only ever chosen for an explicit
+    ``use_native_sonic_layout`` or the older ``moe_kernel: sonic``, which mapper_hf_to_deepseek_moe
+    writes for its 2D sonic output. A sonic ``moe_impl`` on its own is not evidence: a normalized
+    monolith carries the same ``use_new_expert_weight_layout: False`` to mean "already ggemm".
+    """
+    from giga_fsdp.moe_expert_layout import resolve_expert_weight_layout
+
+    legacy_sonic_2d = _get_str(cfg, "moe_kernel", default="") == "sonic"
+    moe_impl = _get_str(cfg, "moe_impl", default="")
+    return resolve_expert_weight_layout(
+        moe_impl or ("SonicGMMMoeBlock" if legacy_sonic_2d else "DeepseekGMMMoeBlock"),
+        use_new_expert_weight_layout=bool(_get_value(cfg, "use_new_expert_weight_layout", default=False)),
+        use_native_sonic_layout=bool(_get_value(cfg, "use_native_sonic_layout", default=False)),
+        declared_layout=_get_str(cfg, "expert_weight_layout", default="") or None,
+        assume_legacy_sonic_2d=legacy_sonic_2d,
+        what="checkpoint config",
+    ) or "ggemm"
+
+
 class _DeepseekPerLayerTransformer:
     LINEAR_ATTN_NORM_REPLACEMENTS = (
         ("self_attn._attn.o_norm.", "self_attn.norm."),
@@ -116,12 +139,10 @@ class _DeepseekPerLayerTransformer:
         self.base_mtp_idx = _get_int(cfg, "num_hidden_layers", default=0)
         self.num_mtp      = _get_int(cfg, "num_nextn_predict_layers",default=0)
         self.hidden_size  = _get_int(cfg, "hidden_size",default=0)
-        _moe_kernel = _get_str(cfg, "moe_kernel", default="g_gemm")
-        _moe_impl = _get_str(cfg, "moe_impl", default="")
-        # Same condition as mapper_deepseek_moe_to_hf (stream safetensor path).
-        self.use_sonic_moe_layout = (
-            _moe_kernel == "sonic" or _moe_impl == "SonicGMMMoeBlock"
-        )
+        # The expert order is read off the config, never guessed from the tensors: the ggemm and
+        # sonic 2D layouts have identical shapes, so a wrong answer here permutes every routed
+        # expert and nothing downstream notices.
+        self.use_sonic_moe_layout = _resolve_expert_layout(cfg) == "sonic"
 
         self.linear_attention_type = _get_value(cfg, "linear_attention_type", default=None)
         self.is_hybrid    = self.linear_attention_type is not None
@@ -691,11 +712,10 @@ class _DeepseekPerLayerTransformer:
             # The difference is element ordering due to different 3D view conventions.
             if layer_name.endswith("block_sparse_moe.experts.weight2"):
                 if self.use_sonic_moe_layout:
-                    # sonic view(E, H, I) -> g_gemm view(E, I, H): per-expert transpose
-                    E = self.n_experts
-                    I = weights.shape[0] // E
-                    H = weights.shape[1]
-                    weights = weights.view(E, H, I).permute(0, 2, 1).contiguous().view(I * E, H)
+                    from giga_fsdp.moe_expert_layout import convert_expert_weight2
+                    weights = convert_expert_weight2(
+                        weights, "sonic", "ggemm",
+                        hidden_size=weights.shape[1], intermediate_size=weights.shape[0] // self.n_experts)
 
                 assert weights.ndim == 2, (
                     f"{layer_name}: expected fused 2D weight2 (I*E, H), got shape {tuple(weights.shape)}; "
@@ -714,14 +734,10 @@ class _DeepseekPerLayerTransformer:
 
             if layer_name.endswith("block_sparse_moe.experts.weight1"):
                 if self.use_sonic_moe_layout:
-                    # sonic view(E, 2*I, H) interleaved -> g_gemm view(E, H, 2*I) chunked
-                    E = self.n_experts
-                    H = weights.shape[0]
-                    I = weights.shape[1] // (2 * E)
-                    w = weights.view(E, 2 * I, H).permute(0, 2, 1).contiguous()  # (E, H, 2*I) interleaved
-                    gate = w[:, :, 0::2]   # (E, H, I)
-                    up   = w[:, :, 1::2]   # (E, H, I)
-                    weights = torch.cat([gate, up], dim=-1).contiguous().view(H, 2 * I * E)  # chunked
+                    from giga_fsdp.moe_expert_layout import convert_expert_weight1
+                    weights = convert_expert_weight1(
+                        weights, "sonic", "ggemm",
+                        hidden_size=weights.shape[0], intermediate_size=weights.shape[1] // (2 * self.n_experts))
 
                 hidden_dim, total_ffn = weights.shape
                 assert self.n_experts > 0, "meta.num_routed_experts must be > 0 for MoE split"

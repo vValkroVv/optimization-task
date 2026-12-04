@@ -256,7 +256,7 @@ class TestUnshardGigafsdpModel:
         meta = {}  # No version field -> legacy
 
         with patch(
-            "mapper_gigafsdp_to_monolith.legacy_unshard_gigafsdp_model"
+            "mapper_gigafsdp_to_monolith._legacy_unshard_gigafsdp_model"
         ) as mock_legacy:
             mock_legacy.return_value = OrderedDict()
             result = unshard_gigafsdp_model(state_dicts, meta)

@@ -7,9 +7,9 @@ plain :class:`Conv1d` (no ``fla`` at construction) and needs
 ``flash-linear-attention`` only at *forward* time, where the fused conv-unpack op runs.
 """
 
-import torch
-
 from typing import TypeAlias
+
+import torch
 
 from torchtitan.config.schema.models.common.attention.qkv import (
     BaseQKVLinearConfig,
@@ -18,6 +18,13 @@ from torchtitan.config.schema.models.common.attention.qkv import (
     QKVLinearConfig,
 )
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    MatrixSplitSpec,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = [
     "BaseQKVLinear",
@@ -53,8 +60,21 @@ class BaseQKVLinear(Module):
         raise NotImplementedError
 
 
-class QKVLinear(BaseQKVLinear):
+class QKVLinear(BaseQKVLinear, IOptimSpecProvider):
     """Three separate linear projections for Q, K, V."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        policies = []
+        for name in ("wq", "wk", "wv"):
+            projection = getattr(self, name)
+            split = None
+            if options.head_split_grouping is not None:
+                split = MatrixSplitSpec(
+                    projection.out_features // self.head_dim,
+                    group_size=options.head_split_group_size,
+                )
+            policies.append(OptimParamSpec(f"{name}.weight", "muon", split))
+        return ModuleOptimSpec(policies=tuple(policies))
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = QKVLinearConfig
@@ -81,11 +101,24 @@ class QKVLinear(BaseQKVLinear):
         return xq, xk, xv
 
 
-class FusedQKVLinear(BaseQKVLinear):
+class FusedQKVLinear(BaseQKVLinear, IOptimSpecProvider):
     """Single fused linear projection, split along the R dimension
     (R = n_heads // n_kv_heads + 2 = Q-heads-per-KV-group + K + V). Fewer kernel
     launches than three separate projections; ColwiseParallel-compatible on ``wqkv``.
     """
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        split = None
+        if options.head_split_grouping is not None:
+            if options.head_split_group_size != 1:
+                raise ValueError(
+                    "Fused QKV head splitting requires head_split_group_size=1"
+                )
+            split = MatrixSplitSpec(
+                self.wqkv.out_features // (self.r_dim * self.head_dim),
+                sub_splits=(self.head_dim,) * self.r_dim,
+            )
+        return ModuleOptimSpec(policies=(OptimParamSpec("wqkv.weight", "muon", split),))
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = FusedQKVLinearConfig
@@ -119,7 +152,7 @@ class FusedQKVLinear(BaseQKVLinear):
         return xq, xk, xv
 
 
-class LinearAttnQKV(Module):
+class LinearAttnQKV(Module, IOptimSpecProvider):
     """Q/K/V front-end shared by the linear-attention families (GDN / KDA).
 
     Deliberately not a :class:`BaseQKVLinear`: that base is the uniform view a
@@ -132,6 +165,24 @@ class LinearAttnQKV(Module):
     ``num_k_heads``. The conv *weight* lives in a plain :class:`Conv1d` (forward
     unused — the fused op applies it), so ``fla`` is needed only at forward.
     """
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        split = None
+        if options.head_split_grouping is not None:
+            if options.head_split_group_size != 1:
+                raise ValueError(
+                    "Packed linear-attention head splitting requires head_split_group_size=1"
+                )
+            split = MatrixSplitSpec(
+                1,
+                sub_splits=(
+                    (self.head_k_dim,) * (2 * self.num_k_heads)
+                    + (self.head_v_dim,) * self.num_v_heads
+                ),
+            )
+        return ModuleOptimSpec(
+            policies=(OptimParamSpec("qkv_proj.weight", "muon", split),)
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = LinearAttnQKVConfig
@@ -149,11 +200,7 @@ class LinearAttnQKV(Module):
         self.qkv_conv1d = config.conv.build()
 
     def forward(
-        self,
-        x: torch.Tensor,
-        cu_seqlens: torch.Tensor | None = None,
-        *,
-        fuse_conv_backward: bool = False,
+        self, x: torch.Tensor, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from torchtitan.models.common.attention.linear.fla_custom_ops import (
             qkv_conv1d_unpack_op,
@@ -171,6 +218,5 @@ class LinearAttnQKV(Module):
             cu_seqlens,
             self.normalize_qk,
             self.eps,
-            fuse_conv_backward,
         )
         return q, k, v

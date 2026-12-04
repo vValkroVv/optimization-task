@@ -111,6 +111,28 @@ class SeqLengthWarmup(Configurable, Mutator):
             self._current_seq_len = seq_len
 
         if seq_len < labels.shape[1]:
+            pre_shift_target_counts = input_dict.get("pre_shift_target_counts")
+            token_labels_mask = input_dict.get("token_labels_mask")
+            if token_labels_mask is not None:
+                retained_source_counts = token_labels_mask[:, :seq_len].sum(
+                    dim=-1, dtype=torch.int64
+                )
+            else:
+                retained_source_counts = (
+                    None
+                    if pre_shift_target_counts is None
+                    else pre_shift_target_counts
+                    - (labels[:, seq_len - 1 : -1] != IGNORE_INDEX).sum(
+                        dim=-1, dtype=torch.int64
+                    )
+                )
+            positions = input_dict.get("positions")
+            # Capture the next-position boundary before truncation removes it.
+            cutoff_continues_document = (
+                None
+                if positions is None or positions.shape[1] <= seq_len
+                else positions[:, seq_len] == positions[:, seq_len - 1] + 1
+            )
             input_dict = {
                 key: value[:, :seq_len, ...]
                 if (
@@ -121,7 +143,11 @@ class SeqLengthWarmup(Configurable, Mutator):
                 else value
                 for key, value in input_dict.items()
             }
-            labels = labels[:, :seq_len]
+            labels = labels[:, :seq_len].clone()
+            if cutoff_continues_document is not None:
+                labels[:, -1].masked_fill_(~cutoff_continues_document, IGNORE_INDEX)
+            if retained_source_counts is not None:
+                input_dict["pre_shift_target_counts"] = retained_source_counts
 
         if count_tokens:
             self._valid_tokens_after = (

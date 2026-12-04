@@ -559,6 +559,8 @@ pub struct WorkerMetadata {
     pub connection_mode: ConnectionMode,
     /// Runtime type (for gRPC workers)
     pub runtime_type: RuntimeType,
+    /// Engine-reported DP size for validating load snapshots, independent of user labels.
+    pub load_report_dp_size: Option<usize>,
     /// Additional labels/tags
     pub labels: std::collections::HashMap<String, String>,
     /// Health check configuration
@@ -1948,6 +1950,7 @@ mod tests {
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
             labels: std::collections::HashMap::new(),
+            load_report_dp_size: None,
             health_config: HealthConfig::default(),
             api_key: None,
             bootstrap_host: "test".to_string(),
@@ -1978,6 +1981,7 @@ mod tests {
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
             labels: std::collections::HashMap::new(),
+            load_report_dp_size: None,
             health_config: HealthConfig::default(),
             api_key: None,
             bootstrap_host: "test".to_string(),

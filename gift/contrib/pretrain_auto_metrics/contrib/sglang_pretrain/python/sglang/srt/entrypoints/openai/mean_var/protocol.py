@@ -119,6 +119,6 @@ def marker_prefix(
     # Enforce the original length policy BEFORE slicing the chat suffix.
     if len(input_ids) > protocol["max_length"]:
         raise ValueError(
-            f"input exceeds frozen max_length={protocol['max_length']}; truncation is forbidden"
+            f"input exceeds max_length={protocol['max_length']}; truncation is forbidden"
         )
     return input_ids[: marker_positions[-1] + len(marker_ids)]

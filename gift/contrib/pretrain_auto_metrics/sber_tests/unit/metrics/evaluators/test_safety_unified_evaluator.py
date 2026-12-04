@@ -32,7 +32,7 @@ _DEFAULT_MODEL_SECTION = {
 _DEFAULT_JUDGE_SECTION = {
     **SafetyUnifiedEvaluatorConfig.DEFAULT_JUDGE,
     "timeout": DEFAULT_REQUEST_TIMEOUT,
-    "parallel": 8,
+    "parallel": 128,
 }
 
 
@@ -73,11 +73,11 @@ def _setup(
 
 class TestConfig:
     @pytest.mark.parametrize(
-        "instances,judge_parallel,expected",
-        [(1, None, 8), (8, None, 64), (16, None, 128), (16, 5, 5)],
+        "instances,judge_instances,judge_parallel,expected",
+        [(1, 1, None, 128), (8, 1, None, 128), (16, 2, None, 256), (16, 2, 5, 5)],
     )
-    def test_judge_concurrency_scales_with_primary_instances(
-        self, instances, judge_parallel, expected
+    def test_judge_concurrency_scales_with_judge_instances(
+        self, instances, judge_instances, judge_parallel, expected
     ):
         config = _cfg(judge_parallel=judge_parallel)
 
@@ -87,8 +87,18 @@ class TestConfig:
             base_url="http://candidate",
         )
 
-        assert config.judge_parallel == expected
-        assert config.parallel == instances * 16
+        config.judge_endpoints = judge_endpoints(
+            {"minimax-m2.7": "http://judge"}, {"minimax-m2.7": judge_instances}
+        )
+        overrides = config.build_overrides(
+            judge_model_name="minimax-m2.7",
+            out_dir=Path("metrics"),
+            default_answers_dir=Path("answers"),
+            checkpoint_model_name="candidate",
+            checkpoint_path=Path("checkpoint"),
+        )
+        assert overrides["judge"]["parallel"] == expected
+        assert config.parallel == instances * 128
 
     def test_normalize_scalar_task_to_list(self):
         assert _cfg(judges={"j": "all"}).judges == {"j": ["all"]}
@@ -177,8 +187,8 @@ class TestConfig:
             inference_instances=4,
             base_url="http://c:1",
         )
-        assert cfg.parallel == 64
-        assert cfg.judge_parallel == 32
+        assert cfg.parallel == 512
+        assert cfg.judge_parallel is None
 
     def test_apply_defaults_keeps_explicit_parallelism(self):
         cfg = _cfg(parallel=3, judge_parallel=5)
@@ -282,7 +292,7 @@ class TestBuildOverrides:
             "api_base": "http://judge:30000/v1",
         }
         assert overrides["dataset_root"] == "/data/su"
-        assert overrides["parallel"] == 16 and "limit" not in overrides
+        assert overrides["parallel"] == 128 and "limit" not in overrides
 
     def test_same_model_checkpoints_reach_generation_as_distinct_candidates(
         self, tmp_path, monkeypatch
@@ -503,7 +513,7 @@ def runner_process(monkeypatch):
     calls = {"exit_code": 0, "commands": [], "logs": [], "started": 0, "waited": 0}
 
     class Process:
-        def __init__(self, cmd, log_file, cwd):
+        def __init__(self, cmd, log_file, cwd, timeout=None):
             calls["commands"].append(cmd)
 
         def start(self):

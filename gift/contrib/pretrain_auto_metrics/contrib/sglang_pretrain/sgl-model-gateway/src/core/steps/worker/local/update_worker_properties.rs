@@ -113,6 +113,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             } else {
                 // For basic workers, rebuild with updated properties
                 let mut builder = BasicWorkerBuilder::new(worker.url())
+                    .load_report_dp_size(worker.metadata().load_report_dp_size)
                     .worker_type(worker.worker_type().clone())
                     .connection_mode(worker.connection_mode().clone())
                     .runtime_type(worker.metadata().runtime_type.clone())

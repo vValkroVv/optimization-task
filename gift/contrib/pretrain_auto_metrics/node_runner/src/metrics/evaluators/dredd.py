@@ -5,6 +5,10 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
+from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf.errors import OmegaConfBaseException
+from yaml import YAMLError
+
 from ...job_dispatcher import JD
 from ...job_dispatcher.cache_scores.scalar import ScalarCacheScoresBuilder
 from ...config_model import (
@@ -14,7 +18,7 @@ from ...config_model import (
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import ScoringMetricsEvaluator
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 # Ключи метрик, записываемых dredd в judgment_summary.jsonl (см. contrib/dredd/src/utils/judgment_summary.py)
 _SUMMARY_NUMERIC_KEYS = (
@@ -28,6 +32,8 @@ _SUMMARY_NUMERIC_KEYS = (
     "tie_rate",
     "score_0_100",
 )
+_MERGED_CONFIG_FILENAME = "dredd_merged_config.yaml"
+_MAX_MISSING_JUDGMENTS_PERCENT = 1.5
 _PERCENT_METRIC_KEYS = ("win_rate", "loss_rate", "tie_rate")
 _NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
 
@@ -85,8 +91,9 @@ class DreddEvaluator(ScoringMetricsEvaluator):
         assert self.model_info is not None
 
     @staticmethod
-    def _force_full_dataset_evaluation(payload: dict[str, Any]) -> None:
-        """PAM always evaluates full datasets — override max_questions everywhere."""
+    def _apply_pam_scoring_policy(payload: dict[str, Any]) -> None:
+        """Evaluate full datasets and let PAM apply the failure budget."""
+        payload["judge"]["fail_on_error"] = False
         experiment_overrides = dict(payload.get("experiment", {}))
         if experiment_overrides.get("max_questions") is not None:
             Logger.info(
@@ -97,6 +104,9 @@ class DreddEvaluator(ScoringMetricsEvaluator):
         payload["experiment"] = experiment_overrides
 
         for dataset_overrides in payload.get("datasets", []):
+            if dataset_judge := dataset_overrides.get("judge"):
+                dataset_judge["fail_on_error"] = False
+
             dataset_experiment = dict(dataset_overrides.get("experiment", {}))
             if dataset_experiment.get("max_questions") is not None:
                 Logger.info(
@@ -125,11 +135,9 @@ class DreddEvaluator(ScoringMetricsEvaluator):
     ) -> dict[str, list[str]]:
         dredd_root = get_dredd_submodule_path()
         payload = copy.deepcopy(dredd_overrides.to_dict())
-        self._force_full_dataset_evaluation(payload)
+        self._apply_pam_scoring_policy(payload)
         self._apply_model_overrides(payload)
-        payload["merged_config_path"] = str(
-            self.metrics_dir / "dredd_merged_config.yaml"
-        )
+        payload["merged_config_path"] = str(self.metrics_dir / _MERGED_CONFIG_FILENAME)
 
         config_path = str(dredd_root / "configs" / "default.yaml")
         overrides_json = json.dumps(payload, default=str)
@@ -152,6 +160,14 @@ class DreddEvaluator(ScoringMetricsEvaluator):
         if not dredd_root.exists():
             self._run_failed = True
             raise RuntimeError(f"Dredd root not found: {dredd_root}")
+        if phase == self.SCORING_PHASE:
+            # Dredd can finish scoring even when writing its merged config fails.
+            try:
+                (self.metrics_dir / _MERGED_CONFIG_FILENAME).unlink(missing_ok=True)
+            except OSError as error:
+                self._run_failed = True
+                Logger.error(f"Cannot clear the previous Dredd merged config: {error}")
+                return
         cmds_to_run = self._convert_raw_config_to_bash(
             self.autometric_runs_config, phase=phase
         )
@@ -163,6 +179,7 @@ class DreddEvaluator(ScoringMetricsEvaluator):
                 self.log_file,
                 dredd_root,
                 f"Dredd {run_name} {phase}",
+                timeout=SHOOTER_TIMEOUT_SECONDS,
             )
             sm.start()
             sm.wait_for_completion()
@@ -178,14 +195,36 @@ class DreddEvaluator(ScoringMetricsEvaluator):
             raise RuntimeError("Dredd: every generation run failed")
         Logger.info("Dredd runs completed")
 
-    def _get_configured_baselines(self) -> dict[str, str]:
-        common_baseline = self.autometric_runs_config.baseline
-        mapping: dict[str, str] = {}
-        for dataset in self.autometric_runs_config.datasets or []:
-            baseline = dataset.baseline or common_baseline
-            if baseline is not None and baseline.name:
-                mapping[dataset.name] = baseline.name
-        return mapping
+    @staticmethod
+    def _get_expected_pairs(config_path: Path) -> set[tuple[str, str]]:
+        try:
+            config = OmegaConf.load(config_path)
+            datasets = (
+                config.get("datasets") if isinstance(config, DictConfig) else None
+            )
+            if not isinstance(datasets, ListConfig) or not datasets:
+                raise ValueError("expected a non-empty datasets list")
+            pairs = set()
+            for dataset in datasets:
+                if not isinstance(dataset, DictConfig):
+                    raise ValueError("expected a dataset mapping")
+                arena = dataset.get("name")
+                baseline = OmegaConf.select(dataset, "baseline.name")
+                if (
+                    not isinstance(arena, str)
+                    or not arena
+                    or not isinstance(baseline, str)
+                    or not baseline
+                ):
+                    raise ValueError("expected non-empty arena and baseline names")
+                pairs.add((arena, baseline))
+            return pairs
+        except (OSError, OmegaConfBaseException, YAMLError, ValueError) as error:
+            Logger.error(
+                f"Not publishing Dredd metrics: invalid merged config {config_path} "
+                f"({type(error).__name__})"
+            )
+            return set()
 
     @staticmethod
     def _scale_metric(key: str, val: float) -> tuple[str, float]:
@@ -195,18 +234,23 @@ class DreddEvaluator(ScoringMetricsEvaluator):
             return "score_0_1", val / 100.0
         return key, val
 
+    def _judgments_dir(self, arena: str, baseline: str) -> Path:
+        return self.metrics_dir / "arenas" / arena / "judgments" / baseline
+
     def _collect_baseline_metrics(
         self,
         arena_name: str,
-        baseline_dir: Path,
-    ) -> tuple[dict[str, float], int]:
-        summary_path = baseline_dir / "judgment_summary.jsonl"
+        baseline_name: str,
+    ) -> tuple[dict[str, float], int, int]:
+        summary_path = (
+            self._judgments_dir(arena_name, baseline_name) / "judgment_summary.jsonl"
+        )
         summary = _load_summary_from_jsonl(summary_path)
         if not summary:
             Logger.error(
                 f"Not publishing Dredd metrics: missing or empty {summary_path}"
             )
-            return {}, 0
+            return {}, 0, 0
         data_root = Path(
             os.environ.get("DREDD_DATA_ROOT", get_dredd_submodule_path() / "data")
         )
@@ -223,15 +267,25 @@ class DreddEvaluator(ScoringMetricsEvaluator):
             Logger.error(
                 f"Not publishing Dredd metrics: cannot verify coverage against {questions_path}: {exc}"
             )
-            return {}, 0
+            return {}, 0, 0
         total = summary.get("total")
         if not isinstance(total, int) or not 0 < total <= expected:
             Logger.error(
                 f"Not publishing Dredd metrics from {summary_path}: "
                 f"judged={summary.get('total')}, expected={expected}"
             )
-            return {}, 0
-        prefix = f"dredd/{arena_name}/{baseline_dir.name}"
+            return {}, 0, 0
+        score = summary.get("score_0_100")
+        if (
+            not isinstance(score, (int, float))
+            or isinstance(score, bool)
+            or not 0 <= score <= 100
+        ):
+            Logger.error(
+                f"Not publishing Dredd metrics: missing or invalid score in {summary_path}"
+            )
+            return {}, 0, 0
+        prefix = f"dredd/{arena_name}/{baseline_name}"
         metrics: dict[str, float] = {}
         for key in _SUMMARY_NUMERIC_KEYS:
             if key not in summary:
@@ -240,7 +294,8 @@ class DreddEvaluator(ScoringMetricsEvaluator):
             if isinstance(val, (int, float)):
                 metric_name, metric_val = self._scale_metric(key, float(val))
                 metrics[f"{prefix}/{metric_name}"] = metric_val
-        return metrics, max(int(summary.get("failed_judgments", 0)), expected - total)
+        failed = max(int(summary.get("failed_judgments", 0)), expected - total)
+        return metrics, failed, expected
 
     def get_metrics(self) -> dict[str, float]:
         if self._run_failed:
@@ -253,61 +308,33 @@ class DreddEvaluator(ScoringMetricsEvaluator):
         if self.metrics_dir is None:
             Logger.warning("metrics_dir is not set for DreddEvaluator")
             return {}
-        artifacts_arenas = Path(self.metrics_dir) / "arenas"
-        if not artifacts_arenas.exists():
-            Logger.warning(f"No Dredd artifacts at {artifacts_arenas}")
+        expected_pairs = self._get_expected_pairs(
+            self.metrics_dir / _MERGED_CONFIG_FILENAME
+        )
+        if not expected_pairs:
             return {}
-        configured_baselines = self._get_configured_baselines()
+
         result: dict[str, float] = {}
         failed_judgments = 0
-        max_failed_judgments = 80
-        default_format = (self.autometric_runs_config.judge.model_extra or {}).get(
-            "input_format"
+        expected_judgments = 0
+        for arena, baseline in sorted(expected_pairs):
+            metrics, failed, expected = self._collect_baseline_metrics(arena, baseline)
+            if not metrics:
+                return {}
+            failed_judgments += failed
+            expected_judgments += expected
+            result.update(metrics)
+        if failed_judgments * 100 > _MAX_MISSING_JUDGMENTS_PERCENT * expected_judgments:
+            Logger.error(
+                "Not publishing Dredd metrics: "
+                f"{failed_judgments}/{expected_judgments} missing judgments "
+                f"exceed the {_MAX_MISSING_JUDGMENTS_PERCENT}% limit"
+            )
+            return {}
+        Logger.info(
+            f"Collected {len(result)} Dredd metrics "
+            f"with {failed_judgments}/{expected_judgments} missing judgments"
         )
-        input_formats = {
-            dataset.name: (dataset.model_extra or {})
-            .get("judge", {})
-            .get("input_format", default_format)
-            for dataset in self.autometric_runs_config.datasets or []
-        }
-        for arena_dir in sorted(artifacts_arenas.iterdir()):
-            if not arena_dir.is_dir():
-                continue
-            arena_name = arena_dir.name
-            judgments_dir = arena_dir / "judgments"
-            if not judgments_dir.exists():
-                continue
-            for baseline_dir in sorted(judgments_dir.iterdir()):
-                if not baseline_dir.is_dir():
-                    continue
-                if configured_baselines and arena_name in configured_baselines:
-                    if baseline_dir.name != configured_baselines[arena_name]:
-                        Logger.info(
-                            f"Skipping stale baseline {baseline_dir.name} for {arena_name} "
-                            f"(configured: {configured_baselines[arena_name]})"
-                        )
-                        continue
-                metrics, failed = self._collect_baseline_metrics(
-                    arena_name, baseline_dir
-                )
-                if not metrics:
-                    return {}
-                failed_judgments += failed
-                limit = (
-                    0
-                    if input_formats.get(arena_name, default_format)
-                    == "structured_sbs_json"
-                    else max_failed_judgments
-                )
-                if failed > limit or failed_judgments > max_failed_judgments:
-                    Logger.error(
-                        f"Not publishing Dredd metrics: {arena_name}/{baseline_dir.name} "
-                        f"failed={failed} (limit={limit}); "
-                        f"run failed={failed_judgments} (limit={max_failed_judgments})"
-                    )
-                    return {}
-                result.update(metrics)
-        Logger.info(f"Collected {len(result)} Dredd metrics")
         return result
 
     def after_run(
@@ -323,7 +350,8 @@ class DreddEvaluator(ScoringMetricsEvaluator):
 
     def _cache_scores(self, metrics: dict[str, float]) -> ScalarCacheScoresBuilder:
         scores = ScalarCacheScoresBuilder(self.metrics_dir, metrics)
-        if not (self.metrics_dir / "dredd_merged_config.yaml").is_file():
+        config_path = self.metrics_dir / _MERGED_CONFIG_FILENAME
+        if not config_path.is_file():
             Logger.warning("DREDD CI unavailable: merged scoring config is missing")
             return scores
         env = dict(os.environ)
@@ -337,6 +365,7 @@ class DreddEvaluator(ScoringMetricsEvaluator):
             get_dredd_submodule_path(),
             "DREDD CI export",
             env=env,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         try:
             manager.start()
@@ -348,8 +377,10 @@ class DreddEvaluator(ScoringMetricsEvaluator):
         if not manager.is_successful():
             return scores
         judge_name = self.autometric_runs_config.judge.model_name
-        for path in self.metrics_dir.glob("arenas/*/judgments/*/ci_quality.json"):
-            arena, baseline = path.parents[2].name, path.parent.name
+        for arena, baseline in sorted(self._get_expected_pairs(config_path)):
+            path = self._judgments_dir(arena, baseline) / "ci_quality.json"
+            if not path.is_file():
+                continue
             key = self._normalize_metric_name_for_jd(
                 f"{arena}_VS_{baseline}_JUDGE_{judge_name}"
             )
@@ -408,7 +439,7 @@ class DreddEvaluator(ScoringMetricsEvaluator):
             if len(parts) < 4 or parts[0] != "dredd":
                 continue
             benchmark_name = parts[1]
-            baseline_name = parts[2]
+            baseline_name = "/".join(parts[2:-1])
             summary_key = parts[-1]
 
             # Keep only score metric for JD.

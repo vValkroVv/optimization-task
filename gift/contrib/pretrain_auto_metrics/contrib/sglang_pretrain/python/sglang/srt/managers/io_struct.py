@@ -809,6 +809,9 @@ class TokenizedGenerateReqInput(BaseReq):
 
     # For DP routing
     routed_dp_rank: Optional[int] = None
+    # Internal DP dispatch reservation; acknowledged unchanged by the scheduler.
+    dp_budget_tokens: Optional[int] = None
+    dp_budget_receiver_id: str = ""
     # For PD disagg — hint telling decode which prefill DP worker has the KV cache
     disagg_prefill_dp_rank: Optional[int] = None
 
@@ -1091,6 +1094,9 @@ class TokenizedEmbeddingReqInput(BaseReq):
     positional_embed_overrides: Optional[PositionalEmbeds] = None
     # For DP routing
     routed_dp_rank: Optional[int] = None
+    # Internal DP dispatch reservation; acknowledged unchanged by the scheduler.
+    dp_budget_tokens: Optional[int] = None
+    dp_budget_receiver_id: str = ""
     # Priority for the request
     priority: Optional[int] = None
     # The number of dimensions the resulting output embeddings should have. It is applicable for Matryoshka Embeddings.

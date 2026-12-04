@@ -6,6 +6,7 @@ from typing import Optional
 from ..config_model import ObmProxyConfig
 from ..logger import Logger
 from ..obm_proxy.obm_proxy_manager import ObmProxyManager
+from ..trace import MetricsScraper, ScrapeTarget
 from .generations.manager import RECORDER_PORT_OFFSET, GenerationsManager
 
 
@@ -59,7 +60,7 @@ NODELESS_UNIT = EngineUnit(ranks=(), worker_urls=())
 
 
 def _worker_urls(units: list[EngineUnit]) -> list[str]:
-    urls = []
+    urls: list[str] = []
     for unit in units:
         urls.extend(unit.worker_urls)
     return urls
@@ -75,6 +76,7 @@ class InferenceEngine(ABC):
         self.router_port = router_port
         self.log_profile = log_profile
         self.obm_proxy_manager: Optional[ObmProxyManager] = None
+        self.obm_proxy_scraper: Optional[MetricsScraper] = None
         self.generations_manager: Optional[GenerationsManager] = None
         self.model_name = model_name
 
@@ -144,14 +146,38 @@ class InferenceEngine(ABC):
     def _start_proxies(self) -> None:
         if self.generations_manager is not None:
             self.generations_manager.start()
-        if self.obm_proxy_manager is not None:
-            self.obm_proxy_manager.start()
+        if self.obm_proxy_manager is not None and (
+            self.obm_proxy_manager.subprocess_manager is None
+            or not self.obm_proxy_manager.subprocess_manager.is_alive()
+        ):
+            if self.obm_proxy_scraper is not None:
+                self._stop_obm_proxy()
+            try:
+                self.obm_proxy_manager.start()
+                metrics_dir = Path(self.obm_proxy_manager.metrics_dir).name
+                self.obm_proxy_scraper = self._start_scraper(
+                    [
+                        ScrapeTarget(
+                            source="obm_proxy",
+                            endpoint=f":{self.obm_proxy_manager.api_port}/{metrics_dir}",
+                            url=f"{self.obm_proxy_manager.base_url}/metrics/egress",
+                        )
+                    ]
+                )
+            except Exception:
+                self._stop_obm_proxy()
+                raise
 
     def _stop_proxies(self) -> None:
-        if self.obm_proxy_manager is not None:
-            self.obm_proxy_manager.stop()
         if self.generations_manager is not None:
             self.generations_manager.stop()
+
+    def _stop_obm_proxy(self) -> None:
+        if self.obm_proxy_scraper is not None:
+            self.obm_proxy_scraper.stop()
+            self.obm_proxy_scraper = None
+        if self.obm_proxy_manager is not None:
+            self.obm_proxy_manager.stop()
 
     def _setup_obm_proxy(
         self,
@@ -173,6 +199,15 @@ class InferenceEngine(ABC):
         )
         self.obm_proxy_manager = obm_proxy_manager
 
+    def _start_scraper(self, targets: list[ScrapeTarget]) -> MetricsScraper:
+        scraper = MetricsScraper(
+            log_profile=self.log_profile,
+            model_name=self.model_name,
+            targets=targets,
+        )
+        scraper.start()
+        return scraper
+
     @property
     @abstractmethod
     def inference_instances(self) -> int:
@@ -186,6 +221,12 @@ class InferenceEngine(ABC):
         Start the inference engine on this node.
         """
         pass  # pragma: no cover
+
+    def prepare_stop(self) -> None:
+        """Finish native shutdown before forced cleanup starts on any rank."""
+
+    def is_stopped(self) -> bool:
+        return False
 
     @abstractmethod
     def stop(self) -> None:
@@ -201,4 +242,5 @@ class InferenceEngine(ABC):
         pass  # pragma: no cover
 
     def close(self) -> None:
+        self._stop_obm_proxy()
         self.stop()

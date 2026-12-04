@@ -42,6 +42,7 @@ from torchtitan.experiments.graph_trainer.tests._trainer_test_utils import (
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 from torchtitan.models.common.attention import FlexAttention
+from torchtitan.models.common.decoder_blocks import Decoder
 from torchtitan.tools.utils import has_cuda_capability
 from torchtitan.trainer import Trainer
 
@@ -126,19 +127,23 @@ class BitwiseDeterministicBase(unittest.TestCase):
         """Build extra_kwargs matching what post_dataloading_process produces.
 
         For FlexAttention models, this generates the BlockMask attention
-        masks. For SDPA models, returns an empty dict.
+        masks. Pretraining forwards carry positions and physical masks in batch metadata.
         """
         from torchtitan.models.common.attention import FlexAttention as FlexAttnModule
-        from torchtitan.models.common.decoder_blocks import Decoder
 
         if not isinstance(self.model_config, Decoder.Config):
             return {}
+        from tests.utils import make_batch_metadata
+
+        kwargs = {
+            "batch_metadata": make_batch_metadata(self.inputs, positions=self.positions)
+        }
         layer = self.model_config.layers[0]
         inner_attention = getattr(layer.attention, "inner_attention", None)
         if not isinstance(inner_attention, FlexAttnModule.Config):
-            return {}
+            return kwargs
         attention_masks = model.get_attention_masks(self.positions)
-        return {"attention_masks": attention_masks}
+        return {**kwargs, "attention_masks": attention_masks}
 
     def _run_steps(
         self,
@@ -160,9 +165,6 @@ class BitwiseDeterministicBase(unittest.TestCase):
             compile_numerics_changing_optim=numerics_changing_optim,
             tokenizer=HuggingFaceTokenizer(tokenizer_path=_TOKENIZER_PATH),
         )
-        global_valid_tokens = torch.tensor(
-            BATCH_SIZE * SEQ_LEN, dtype=torch.float, device="cuda"
-        )
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
 
         for _ in range(NUM_STEPS):
@@ -170,7 +172,6 @@ class BitwiseDeterministicBase(unittest.TestCase):
             loss = trainer.forward_backward_step(
                 input_dict={"input": self.inputs, "positions": self.positions},
                 labels=self.labels,
-                global_valid_tokens=global_valid_tokens,
             )
             optimizer.step()
 
@@ -206,21 +207,14 @@ class BitwiseDeterministicBase(unittest.TestCase):
         loss_fn = CrossEntropyLoss.Config().build()
         fwd_bwd_fn = make_fwd_bwd_step(model, loss_fn)
 
-        global_valid_tokens = torch.tensor(
-            BATCH_SIZE * SEQ_LEN, dtype=torch.float, device="cuda"
-        )
         extra_inputs: dict[str, torch.Tensor] = {}
-        extra_kwargs: dict[str, object] = {
-            "positions": self.positions,
-            **self._get_extra_kwargs(model),
-        }
+        extra_kwargs = self._get_extra_kwargs(model)
         maybe_register_blockmask_pytree_node()
 
         # Step 1: Trace the graph
         traced_result = minimal_fx_tracer(fwd_bwd_fn, module=model)(
             self.inputs,
             self.labels,
-            global_valid_tokens,
             extra_inputs,
             extra_kwargs,
         )
@@ -283,7 +277,6 @@ class BitwiseDeterministicBase(unittest.TestCase):
             outputs = run_traced(loaded_result, module=model)(
                 self.inputs,
                 self.labels,
-                global_valid_tokens,
                 extra_inputs,
                 extra_kwargs,
             )

@@ -39,6 +39,26 @@ Optimizer and monitoring stat names are checked before submission; router
 `route_scale` must be finite. A dense FP8 selector that matches no Linear
 layers emits a warning when converters are applied.
 
+## Supported parallelism on this branch
+
+Training requires `parallelism.full_dtensor: false` for both pretraining and
+SFT. An explicit `true` is rejected during configuration validation and again
+at the start of `Trainer` construction, before device or distributed setup.
+This restriction concerns the full-DTensor training mode; it does not prohibit
+PyTorch DTensor objects used internally by FSDP, tensor parallelism, or other
+supported distributed operations.
+
+Pretraining retains model-specific TP and CP support. Configuration validation
+checks mesh geometry and each model's attention, sequence parallelism, MTP, and
+expert constraints before launch.
+
+Streaming SFT training and validation require
+`parallelism.tensor_parallel_degree: 1`,
+`parallelism.context_parallel_degree: 1`. Nondefault loss controls and physical
+masking also require CP=1. Changing parallel degrees does not repartition an
+existing checkpoint; checkpoint migration requires a separate supported
+conversion.
+
 ## Where things live
 
 | path | what |
@@ -84,7 +104,7 @@ config class itself (`@config(type="hf_text")` under `schema/`; the family is
 the nearest `@config(family=...)` base in its MRO):
 
 ```yaml
-dataloader: {type: hf_text, dataset: c4}     # or streaming_text, hf_chat, ...
+dataloader: {type: hf_text, dataset: c4}     # or streaming_text, ...
 loss:       {type: mtp, loss_weights: [0.1]}
 ```
 
@@ -108,7 +128,10 @@ built; a misspelled name raises `ValueError` instead of being ignored.
 
 Where a component needs code the user chooses, that code is itself a typed
 component with its own `type` table rather than an import path. The chat
-loader's sample processor is the case in point:
+loader's sample processor is the case in point. This legacy schema example
+illustrates config composition; Trainer rejects HF chat dataloaders. Use
+[streaming SFT](sft.md) for training. Full HF chat removal is deferred beyond
+MR !92 and its follow-ups; see the [cleanup TODO](datasets.md#legacy-hf-chat-datasets).
 
 ```yaml
 dataloader:
@@ -460,17 +483,6 @@ replace positions. Converter templates are not part of the placed module tree.
 
 ## Trainer type
 
-### Per-block CUDA Graph exclusions
-
-| Field | Default | Behavior |
-| --- | --- | --- |
-| `compile.cudagraph_exclude_blocks` | `[]` | Exact model block FQNs where Inductor CUDA Graphs are off. Blocks remain compiled; loss compilation is unchanged. |
-
-A nonempty list requires `compile.enable: true`, `model` in
-`compile.components`, and `compile.backend: inductor`. Names must match blocks
-reported by the model's `named_segments()` exactly. For example, an override can
-select `layers.1` and `layers.17` without changing the model or loss compile path.
-
 `config_version` must be the integer `1`; booleans and floating-point values
 are not versions. `trainer` must be a mapping. If no section is present, the
 default trainer is used. An empty `{}` is valid and preserves an imported
@@ -718,7 +730,9 @@ and explicitly supplied new fields retain their ordinary diagnostics.
 
 **Replace a mapping in the same file.** `!replace` discards earlier YAML values
 at that path. Schema defaults still apply to fields omitted from the replacement.
-Later layers can extend the resulting mapping normally.
+Later layers can extend the resulting mapping normally. The HF chat examples
+below illustrate replacement semantics only; they are not runnable Trainer
+configurations (see [legacy HF chat](datasets.md#legacy-hf-chat-datasets)).
 
 ```yaml
 # Replace the imported dataloader instead of inheriting its dataset/options.
@@ -874,44 +888,94 @@ model owner in `torchtitan/models/<family>/model.py`.
 
 ## Reproducibility
 
-Rank 0 of every `torchtitan.train` run writes a bundle:
+The existing training presets `configs/presets/train/debug.yaml` and
+`configs/presets/train/gift_700b.yaml`, and the base GIFT 3B FP8 recipe
+`configs/experiments/gift_moe_3b_hybridep_fp8_compile.yaml`, enable TensorBoard.
+Their derived experiments inherit logging. The schema default remains disabled
+for configurations that do not inherit these training settings. To disable logging
+for a run, set `metrics.enable_tensorboard: false` in its YAML or pass
+`--metrics.enable_tensorboard false`. Loading a config or building a model alone
+does not create a TensorBoard writer; training constructs the metrics backend.
 
-* `resolved_config.yaml` -- the full typed config the run used: every section
-  and every field with its effective value, defaults included, component
-  `type`s named, `model.config` decoded (every field of the model Config as
-  written, `blocks` and `layers` included, not the materialized tree). Rerunning it does not depend on
-  presets or non-`None` schema defaults staying as they were; it is checked,
-  before writing, to decode back to the same config. Fields at `None` are left
-  out (on load a `null` is a reset to the default, so writing one would change
-  nothing): if such a field's default changes later, a rerun takes the new
-  default.
-* `source_config.yaml` -- the merged document as the files and the command
-  line wrote it (only the keys they set), imports resolved and resets
-  applied: the minimal config of the run.
-* `overrides.yaml`, `imports.yaml`, `preflight_report.yaml`,
-  `metadata.yaml` (git commit, actual process argv, selected launch environment,
-  package versions, world size).
+With `metrics.enable_tensorboard: true`, each launch also records its compact
+resolved configuration in TensorBoard's **Text** dashboard under
+`run_config/<launch_id>/resolved`. This is the same typed written representation
+as `resolved_config.yaml`: defaults are included, while named model blocks and
+layer repeats remain compact. It is captured before runtime preparation changes
+config values, logged once after trainer construction, and flushed immediately.
+The existing metrics rank/replica directory policy applies. Resuming into the
+same scalar run creates a new config tag so previous launch records remain
+visible. Launch IDs identify records within each writer. Local-tensor mode does not construct a
+TensorBoard writer and therefore only saves the filesystem bundle.
 
-The model is recorded as written (`model.config` in both config files): the
-placed layer stack is derived from it by `materialize()`.
+Rank 0 writes `<dump_folder>/profiling/config/` before trainer construction:
 
-A field or component `type` renamed or removed later makes an old
-`resolved_config.yaml` fail loudly (unknown key or type, with a suggestion)
-instead of silently taking a new default. Rerunning a flux bundle warns that
-`training.seq_len` is ignored: every path is spelled out.
+* `resolved_config.yaml`: reloadable typed config, imports/CLI/defaults resolved;
+  `model.config` stays in written form (`blocks`/`layers`), not the runtime tree.
+* `metadata.yaml`: commit, argv, allowlisted environment, package versions,
+  world size, job/cluster/image and absolute bundle/trace/snapshot paths.
 
-Each launch gets its own
-`<dump_folder>/config/launches/<YYYYmmdd-HHMMSS>-<host>-<random>/`, so a
-relaunch or resume into the same `dump_folder` keeps the earlier launches'
-provenance; `<dump_folder>/config/` itself mirrors the latest launch. Files are
-written atomically. All ranks validate serialization before runtime setup; rank
-zero writes the bundle. A failure exits the worker, and the launcher terminates
-its siblings. Under torchft every replica group has its own rank 0 and
-writes its own launch directory; the top-level mirror is then last writer
-wins per file (the copies differ only in `replica_id`, host and pid).
+All ranks check config round-trip before PG init. The same clean commit and resolved YAML
+rebuild the training setup, including runtime FP8/sharding transformations.
+`None` fields are omitted and take schema defaults on reload; renamed/removed
+keys or types fail validation. Flux reloads warn that `training.seq_len` is ignored.
+Preflight runs without saving a separate report. Checkpoint converters accept
+this YAML via `--config`.
 
-The checkpoint conversion scripts take `--config <yaml>`; pass the run's
-`resolved_config.yaml` so the rebuilt model matches the checkpoint exactly.
+Git records the imported repository’s commit and tracked-file status. A failed status query records `dirty: unknown`.
+
+Job context uses the first available source below; absent values are null.
+No scheduler/registry API calls are made; image strings are saved verbatim.
+
+| Field | Sources, in priority order |
+|---|---|
+| job | `TORCHTITAN_JOB_ID`, `SLURM_JOB_ID`, cloud MPI hostname |
+| cluster | `TORCHTITAN_CLUSTER`, `SLURM_CLUSTER_NAME`, `CLUSTER_NAME`, `CLUSTER_KEY` |
+| image | `TORCHTITAN_IMAGE`, `CONTAINER_IMAGE`, `JS_BASE_IMAGE` |
+
+Cloud hostnames must match `lm-mpi-job-<UUID>-{mpimaster,mpiworker}-<index>`.
+Relaunches overwrite files and remove legacy source/override/import/preflight
+sidecars; old-layout runs are not migrated. Each file is atomic, the bundle is
+not. FT replicas sharing a folder use last-writer-wins per file; use distinct
+`dump_folder`s for separate provenance. A failed writer exits; its launcher
+must terminate sibling workers.
+
+Default paths put config, traces and memory snapshots under `profiling/` for
+one download. Explicit output paths take precedence; recorded paths do not
+guarantee artifacts were captured.
+
+## Profiler memory window and rank selection
+
+Memory and trace switches are independent. Memory history covers the inclusive
+`memory_start_step`–`memory_end_step` window (defaults 1–5), dumps once, then
+disables recording. Windows are relative to this execution, including resume;
+filenames use global steps. The rolling history holds 100,000 entries. Early
+exit/error disables history; OOM attempts an active-window dump, preserving
+the training error.
+
+With both enabled, Kineto starts after memory exports and one all-rank barrier.
+Overlapping trace warmup is rejected. Existing frequency/warmup/active/repeat/
+skip-first knobs control traces; finite repeats close Kineto after the last export.
+Example: memory 1–5, trace warmup 7–9, trace 10:
+
+```yaml
+profiler:
+  enable_memory_snapshot: true
+  memory_start_step: 1
+  memory_end_step: 5
+  enable_profiling: true
+  profile_freq: 10
+  profiler_warmup: 3
+  profiler_active: 1
+  profiler_repeat: 1
+  profile_all_ranks: false
+```
+
+By default, zero non-PP mesh coordinates capture both artifacts: one GPU per
+physical PP stage, or global rank 0 without PP. `profile_all_ranks: true` selects
+every rank. Standard/FT/Forge trainers pass meshes; custom PP callers must pass
+`parallel_dims`. For both artifacts at one step, use two runs from the same
+checkpoint, enabling only memory or only traces in each.
 
 ## Golden snapshots
 

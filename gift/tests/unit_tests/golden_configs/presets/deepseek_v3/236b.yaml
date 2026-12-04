@@ -1,9 +1,9 @@
 materialized_model:
   __type__: model:deepseek_v3
-  blocks: &mapping_2fa7c80ec4d04c01
+  blocks: &mapping_e8b987212ac82415
     mla_dense:
       __type__: transformer_block:residual
-      attention: &attention_mla_53ee831ae8a9cffa
+      attention: &attention_mla_9eff0767aca55479
         __type__: attention:mla
         dim: null
         gate: null
@@ -15,6 +15,7 @@ materialized_model:
           init_role: null
           param_init: null
           sharding_config: null
+        kv_latent_hidden_z_loss_abs_zero_grad: 0
         kv_latent_hidden_z_loss_coef: 0.0
         kv_lora_rank: 512
         kv_norm: null
@@ -22,6 +23,7 @@ materialized_model:
         mscale: 1.0
         n_heads: 128
         param_init: null
+        q_latent_hidden_z_loss_abs_zero_grad: 0
         q_latent_hidden_z_loss_coef: 0.0
         q_lora_rank: 1536
         q_norm: null
@@ -74,7 +76,7 @@ materialized_model:
       sharding_config: null
     mla_moe:
       __type__: transformer_block:residual
-      attention: *attention_mla_53ee831ae8a9cffa
+      attention: *attention_mla_9eff0767aca55479
       attention_norm: *norm_rmsnorm_420c6f4a5f3651c1
       attn_residual_scale: null
       dim: null
@@ -126,6 +128,7 @@ materialized_model:
           sharding_config: null
           top_k: 6
         router_aux_loss_coef: 0.0
+        router_balance_without_prefix: false
         router_z_loss_coef: 0.0
         sharding_config: null
         shared_experts:
@@ -149,6 +152,7 @@ materialized_model:
   converters: []
   dim: 5120
   hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
   hidden_z_loss_patterns: {}
   init: &InitPolicy_ed0342fa18fd5816
     __type__: torchtitan.config.schema.models.common.init_policy.InitPolicy
@@ -239,6 +243,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: &norm_rmsnorm_1657560a8aa9009b
@@ -258,6 +263,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: &norm_rmsnorm_f5b3d8658bcde2da
@@ -449,6 +455,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -456,6 +463,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -574,6 +582,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -655,6 +664,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -662,6 +672,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -772,6 +783,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -821,6 +833,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -828,6 +841,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -938,6 +952,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -987,6 +1002,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -994,6 +1010,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -1104,6 +1121,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1153,6 +1171,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1160,6 +1179,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -1270,6 +1290,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1319,6 +1340,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1326,6 +1348,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -1436,6 +1459,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1485,6 +1509,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1492,6 +1517,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -1602,6 +1628,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1651,6 +1678,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1658,6 +1686,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -1768,6 +1797,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1817,6 +1847,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1824,6 +1855,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -1934,6 +1966,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -1983,6 +2016,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -1990,6 +2024,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -2100,6 +2135,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -2149,6 +2185,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -2156,6 +2193,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -2266,6 +2304,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -2315,6 +2354,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -2322,6 +2362,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -2432,6 +2473,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -2481,6 +2523,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -2488,6 +2531,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -2598,6 +2642,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -2647,6 +2692,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -2654,6 +2700,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -2764,6 +2811,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -2813,6 +2861,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -2820,6 +2869,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -2930,6 +2980,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -2979,6 +3030,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -2986,6 +3038,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -3096,6 +3149,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -3145,6 +3199,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -3152,6 +3207,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -3262,6 +3318,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -3311,6 +3368,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -3318,6 +3376,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -3428,6 +3487,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -3477,6 +3537,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -3484,6 +3545,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -3594,6 +3656,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -3643,6 +3706,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -3650,6 +3714,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -3760,6 +3825,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -3809,6 +3875,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -3816,6 +3883,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -3926,6 +3994,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -3975,6 +4044,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -3982,6 +4052,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -4092,6 +4163,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -4141,6 +4213,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -4148,6 +4221,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -4258,6 +4332,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -4307,6 +4382,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -4314,6 +4390,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -4424,6 +4501,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -4473,6 +4551,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -4480,6 +4559,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -4590,6 +4670,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -4639,6 +4720,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -4646,6 +4728,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -4756,6 +4839,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -4805,6 +4889,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -4812,6 +4897,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -4922,6 +5008,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -4971,6 +5058,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -4978,6 +5066,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -5088,6 +5177,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -5137,6 +5227,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -5144,6 +5235,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -5254,6 +5346,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -5303,6 +5396,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -5310,6 +5404,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -5420,6 +5515,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -5469,6 +5565,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -5476,6 +5573,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -5586,6 +5684,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -5635,6 +5734,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -5642,6 +5742,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -5752,6 +5853,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -5801,6 +5903,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -5808,6 +5911,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -5918,6 +6022,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -5967,6 +6072,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -5974,6 +6080,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -6084,6 +6191,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -6133,6 +6241,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -6140,6 +6249,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -6250,6 +6360,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -6299,6 +6410,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -6306,6 +6418,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -6416,6 +6529,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -6465,6 +6579,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -6472,6 +6587,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -6582,6 +6698,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -6631,6 +6748,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -6638,6 +6756,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -6748,6 +6867,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -6797,6 +6917,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -6804,6 +6925,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -6914,6 +7036,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -6963,6 +7086,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -6970,6 +7094,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -7080,6 +7205,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -7129,6 +7255,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -7136,6 +7263,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -7246,6 +7374,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -7295,6 +7424,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -7302,6 +7432,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -7412,6 +7543,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -7461,6 +7593,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -7468,6 +7601,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -7578,6 +7712,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -7627,6 +7762,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -7634,6 +7770,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -7744,6 +7881,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -7793,6 +7931,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -7800,6 +7939,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -7910,6 +8050,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -7959,6 +8100,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -7966,6 +8108,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -8076,6 +8219,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -8125,6 +8269,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -8132,6 +8277,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -8242,6 +8388,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -8291,6 +8438,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -8298,6 +8446,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -8408,6 +8557,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -8457,6 +8607,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -8464,6 +8615,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -8574,6 +8726,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -8623,6 +8776,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -8630,6 +8784,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -8740,6 +8895,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -8789,6 +8945,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -8796,6 +8953,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -8906,6 +9064,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -8955,6 +9114,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -8962,6 +9122,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -9072,6 +9233,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -9121,6 +9283,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -9128,6 +9291,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -9238,6 +9402,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -9287,6 +9452,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -9294,6 +9460,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -9404,6 +9571,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -9453,6 +9621,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -9460,6 +9629,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -9570,6 +9740,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -9619,6 +9790,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -9626,6 +9798,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -9736,6 +9909,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -9785,6 +9959,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -9792,6 +9967,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -9902,6 +10078,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -9951,6 +10128,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -9958,6 +10136,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -10068,6 +10247,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -10117,6 +10297,7 @@ materialized_model:
         init_role: ''
         param_init: null
         sharding_config: null
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
       kv_latent_hidden_z_loss_coef: 0.0
       kv_lora_rank: 512
       kv_norm: *norm_rmsnorm_1657560a8aa9009b
@@ -10124,6 +10305,7 @@ materialized_model:
       mscale: 1.0
       n_heads: 128
       param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
       q_latent_hidden_z_loss_coef: 0.0
       q_lora_rank: 1536
       q_norm: *norm_rmsnorm_f5b3d8658bcde2da
@@ -10234,6 +10416,7 @@ materialized_model:
         sharding_config: null
         top_k: 6
       router_aux_loss_coef: 0.0
+      router_balance_without_prefix: false
       router_z_loss_coef: 0.0
       sharding_config: null
       shared_experts:
@@ -10309,21 +10492,24 @@ materialized_model:
     hidden_z_loss: null
     init_role: embedding
     num_embeddings: 102400
+    padding_idx: null
     param_init:
       weight:
         __type__: param_init:normal
         mean: 0.0
         std: 1.0
     sharding_config: null
+    zero_padded_inputs: false
   vocab_size: 102400
 model:
   __type__: torchtitan.config.sections.ModelSection
   config:
     __type__: model:deepseek_v3
-    blocks: *mapping_2fa7c80ec4d04c01
+    blocks: *mapping_e8b987212ac82415
     converters: []
     dim: 5120
     hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
     hidden_z_loss_patterns: {}
     init: *InitPolicy_ed0342fa18fd5816
     init_role: null

@@ -1584,14 +1584,30 @@ class _MambaRadixCacheV2TrackEntry(NamedTuple):
 
 
 def set_mamba_track_indices_from_reqs(batch):
-    """Build mamba_track_indices from req objects (authoritative source)."""
+    """Build ``mamba_track_indices`` from request state.
+
+    A request can briefly reach a speculative batch after its auxiliary
+    tracking slots have been released (for example while an overlap batch is
+    being filtered).  In that state ``mamba_next_track_idx`` is ``None`` and
+    converting it to an integer tensor raises before the forward even starts.
+    Tracking is optional for the forward, so leave it disabled for this batch
+    and let the regular mamba state path continue.
+
+    Returns ``True`` when every request has a tracking slot and ``False`` when
+    tracking was disabled for the batch.
+    """
+    next_track_indices = [req.mamba_next_track_idx for req in batch.reqs]
+    if any(idx is None for idx in next_track_indices):
+        batch.mamba_track_indices = None
+        return False
+
     req_to_token_pool = batch.req_to_token_pool
     all_buffers = req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping[
         batch.req_pool_indices
     ]  # (bs, ping_pong_size), int64, on device
     idx = (
         torch.tensor(
-            [req.mamba_next_track_idx for req in batch.reqs],
+            next_track_indices,
             dtype=torch.int64,
             pin_memory=True,
         )
@@ -1601,6 +1617,7 @@ def set_mamba_track_indices_from_reqs(batch):
     batch.mamba_track_indices = (
         torch.gather(all_buffers, 1, idx).squeeze(1).to(torch.int64)
     )
+    return True
 
 
 def release_req(
@@ -2619,6 +2636,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # (allocation, pre-claim, seq-lens bookkeeping).
             draft_input: EagleDraftInput = self.spec_info
             draft_input.prepare_for_decode(self)
+            if get_global_server_args().enable_mamba_extra_buffer():
+                if len(self.reqs) == 0:
+                    self.mamba_track_indices = torch.empty(
+                        (0,), dtype=torch.int64, device=self.device
+                    )
+                else:
+                    if get_global_server_args().enable_mamba_extra_buffer_lazy():
+                        self.mamba_lazy_prealloc_at_boundary(
+                            get_global_server_args().mamba_track_interval
+                        )
+                    set_mamba_track_indices_from_reqs(self)
             return
 
         if self.sampling_info.penalizer_orchestrator.is_required:
@@ -2669,17 +2697,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.mamba_track_indices = torch.empty(
                     (0,), dtype=torch.int64, device=self.device
                 )
+                has_mamba_track_indices = True
             else:
                 if get_global_server_args().enable_mamba_extra_buffer_lazy():
                     self.mamba_lazy_prealloc_at_boundary(mamba_track_interval)
-                set_mamba_track_indices_from_reqs(self)
+                has_mamba_track_indices = set_mamba_track_indices_from_reqs(self)
 
-            # async H2D
-            self.mamba_track_mask = (
-                (self.seq_lens_cpu % mamba_track_interval == 0)
-                .pin_memory()
-                .to(device=self.device, non_blocking=True)
-            )
+            if has_mamba_track_indices:
+                self.mamba_track_mask = (
+                    (self.seq_lens_cpu % mamba_track_interval == 0)
+                    .pin_memory()
+                    .to(device=self.device, non_blocking=True)
+                )
+            else:
+                self.mamba_track_mask = None
+                self.mamba_track_seqlens = None
 
     def filter_batch(
         self,

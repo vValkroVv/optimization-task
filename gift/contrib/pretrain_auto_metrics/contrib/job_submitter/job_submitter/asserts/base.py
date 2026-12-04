@@ -14,10 +14,7 @@ from job_submitter.core.config_loader import (
 )
 from job_submitter.core.job_config import JobTemplate
 from job_submitter.core.job_templates.models import User
-from job_submitter.core.job_templates.region_configs import (
-    SLURM_TEAM_QOS_REGIONS,
-    SLURM_TEAMS,
-)
+from job_submitter.core.job_templates.region_configs import SLURM_TEAMS
 from job_submitter.core.mattermost import MattermostClient
 
 if TYPE_CHECKING:
@@ -112,8 +109,8 @@ class BaseJobAssertor:
             assert job_template.partition == "transfer", self._pretty_params_print(
                 {"partition": ["transfer"]}
             )
-            assert job_template.qos is None, self._pretty_params_print(
-                {"queue_name": ["None", "Or delete this param"]}
+            assert job_template.qos in ("normal", "transfer_high"), (
+                self._pretty_params_print({"qos": ["normal", "transfer_high"]})
             )
             assert job_template.cpus_per_task and job_template.cpus_per_task > 0, (
                 self._pretty_params_print({"cpus_per_task": ["positive integer"]})
@@ -126,15 +123,7 @@ class BaseJobAssertor:
         assert job_template.nice is None or job_template.nice >= 0, (
             self._pretty_params_print({"nice": ["None", "non-negative integer"]})
         )
-        if job_template.region in SLURM_TEAM_QOS_REGIONS:
-            self._assert_slurm_team_qos(job_template)
-            return
-        assert job_template.partition in ("middle", "main", "leads"), (
-            self._pretty_params_print(
-                {"priority_class": ["high", "medium", "low", "leads"]}
-            )
-        )
-        self._assert_slurm_qos(job_template)
+        self._assert_slurm_team_qos(job_template)
 
     def _assert_cloud_region(self, job_template: JobTemplate) -> None:
         assert job_template.region in (
@@ -187,6 +176,7 @@ class BaseJobAssertor:
             "pretrain-ml-test",
             "shared",
             "giga-audio",
+            "tmp-vision",
             "prod-ml-data",
             "lora",
             None,
@@ -206,23 +196,11 @@ class BaseJobAssertor:
                     "pretrain-ml-test",
                     "shared",
                     "giga-audio",
+                    "tmp-vision",
                     "prod-ml-data",
                     "lora",
                 ]
             }
-        )
-
-    def _assert_slurm_qos(self, job_template: JobTemplate) -> None:
-        if (
-            job_template.region not in ("o1", "o2", "o5")
-            or job_template.partition != "main"
-        ):
-            assert job_template.qos is None, self._pretty_params_print(
-                {"queue_name": ["None", "Or delete this param"]}
-            )
-            return
-        assert job_template.qos in ("pretrain", "data", "alignment"), (
-            self._pretty_params_print({"queue_name": ["pretrain", "data", "alignment"]})
         )
 
     def _assert_slurm_team_qos(self, job_template: JobTemplate) -> None:

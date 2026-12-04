@@ -79,14 +79,18 @@ class DenseSplitAttnBackend(AttentionBackend):
         for backend in self.attn_backend_list:
             backend.forward_metadata = value
 
+    def dense_backend_for(self, layer_id: int) -> Optional[AttentionBackend]:
+        if layer_id in self.dense_layer_ids:
+            return self.dense_backend
+        return None
+
     def _backend_for(
         self, layer: Optional[RadixAttention], layer_id: Optional[int] = None
     ) -> AttentionBackend:
         if layer is not None:
             layer_id = layer.layer_id
-        if layer_id in self.dense_layer_ids:
-            return self.dense_backend
-        return self.dsa_backend
+        dense_backend = self.dense_backend_for(layer_id)
+        return dense_backend if dense_backend is not None else self.dsa_backend
 
     # ------------------------------------------------------------ metadata
     def init_forward_metadata(self, forward_batch: ForwardBatch):

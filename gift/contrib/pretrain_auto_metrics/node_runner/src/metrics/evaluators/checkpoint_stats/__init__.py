@@ -9,7 +9,7 @@ from ....config_model import CheckpointStatsEvaluatorConfig, ModelInfoConfig
 from ....job_dispatcher import JD
 from ....job_dispatcher.measurement import MeasurementUpload
 from ....logger import Logger
-from ....subprocess_manager import SubprocessManager
+from ....subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from ..interface import MetricsEvaluator
 
 
@@ -71,7 +71,11 @@ class CheckpointStatsEvaluator(MetricsEvaluator):
             )
             return
         subprocess_manager = SubprocessManager(
-            self.command, self.log_file, cwd=None, run_name=self.SHOOTER_NAME
+            self.command,
+            self.log_file,
+            cwd=None,
+            run_name=self.SHOOTER_NAME,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         subprocess_manager.start()
         subprocess_manager.wait_for_completion()

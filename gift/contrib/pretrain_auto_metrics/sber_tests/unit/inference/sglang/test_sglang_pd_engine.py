@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -65,6 +66,19 @@ def _single_node_groups(fraction: float) -> dict:
 
 
 class TestSglangPdEngineUnits:
+    @pytest.mark.parametrize("rank", [0, 1, 2, 3])
+    def test_native_shutdown_runs_on_both_side_leaders(self, rank):
+        engine = _make_engine(global_node_rank=rank, nodes_for_inference=FOUR_NODES)
+        process = Mock()
+        engine.inference.subprocess_manager = process
+
+        engine.prepare_stop()
+
+        if rank in (0, 2):
+            process.terminate_parent.assert_called_once_with(timeout=1800)
+        else:
+            process.terminate_parent.assert_not_called()
+
     def test_the_first_unit_is_the_smallest_working_prefill_decode_pair(self):
         engine = _make_engine(nodes_for_inference=FOUR_NODES)
 
@@ -536,3 +550,26 @@ class TestSplitNodesForPd:
                         assert not prefill_nodes.keys() & decode_nodes.keys(), case
                         assert max(prefill_nodes) < min(decode_nodes), case
                         assert min(nodes) in prefill_nodes, case
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dpa_does_not_pack_disaggregated_prefill_or_decode(rank):
+    engine = _make_engine(
+        global_node_rank=rank,
+        nodes_for_inference={0: "h0", 1: "h1"},
+        inference={
+            "shared_params": {"tp": 2, "dp": 2, "enable-dp-attention": True},
+            "prefill": {},
+            "decode": {},
+        },
+    )
+
+    assert engine.unit.worker_urls == (f"http://h{rank}:30001",)
+    assert len(engine.inferences) == 1
+    assert engine.inference.base_gpu_id is None
+    args = engine.inference.bash_cmd_list
+    assert "--base-gpu-id" not in args
+    assert "--nccl-port" not in args
+    assert args[args.index("--disaggregation-mode") + 1] == (
+        "prefill" if rank == 0 else "decode"
+    )

@@ -8,7 +8,7 @@
 DeepEP primitives for MoE Expert Parallel.
 
 Provides low-level functions and autograd wrappers for DeepEP communication.
-Used by DeepEPTokenDispatcher in token_dispatcher.py.
+Used by DeepEPTokenDispatcher.
 """
 
 from dataclasses import dataclass
@@ -185,7 +185,7 @@ def _dispatch_backward(
     """Backward for dispatch: performs combine on gradients."""
     global _buffer
     if grad_recv_x is None:
-        return None, None, None, None, None, None, None, None
+        return (None,) * 8
 
     # Use handle saved in setup_context instead of from cache
     handle = ctx.saved_handle
@@ -534,6 +534,8 @@ def dispatch_tokens(
     expert_weights: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, DispatchState]:
     """Dispatch tokens to experts via DeepEP.
+
+    Source padding must already have expert IDs of -1 and zero routing weights.
 
     Args:
         hidden_states: Input tokens [num_tokens, hidden_dim]

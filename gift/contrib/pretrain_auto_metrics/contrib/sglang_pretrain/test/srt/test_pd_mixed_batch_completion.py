@@ -12,7 +12,6 @@ def _stub(name, **attrs):
     return module
 
 
-
 def _load_prefill():
     _stub("numpy", ndarray=object, arange=None, int64=int, int32=int)
     _stub("numpy.typing", NDArray=object)
@@ -39,6 +38,7 @@ def _load_prefill():
         is_aborted=lambda req: False,
         is_mla_backend=lambda *a, **k: False,
         poll_and_all_reduce_attn_cp_tp_group=lambda *a, **k: [],
+        poll_and_all_reduce_pp=lambda *a, **k: [],
         prepare_abort=lambda *a, **k: None,
         setup_state_kv_args=lambda *a, **k: None,
     )
@@ -145,7 +145,9 @@ class FakeScheduler:
         self.metrics_reporter = types.SimpleNamespace(
             report_prefill_stats=lambda **k: None
         )
-        self._process = prefill.SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill
+        self._process = (
+            prefill.SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill
+        )
 
     def send_kv_chunk(self, req, last_chunk=False, end_idx=None):
         (self.sent_last_chunk if last_chunk else self.sent_middle_chunk).append(req.rid)
@@ -168,7 +170,9 @@ class TestMixedBatchCompletion(unittest.TestCase):
         short = FakeReq("short")
         sched = self._run(FakeBatch([chunk, short], chunked_req=chunk))
 
-        self.assertEqual([r.rid for r in sched.disagg_prefill_inflight_queue], ["short"])
+        self.assertEqual(
+            [r.rid for r in sched.disagg_prefill_inflight_queue], ["short"]
+        )
         self.assertEqual(sched.sent_last_chunk, ["short"])
         self.assertEqual(sched.sent_middle_chunk, ["long"])
         self.assertEqual(chunk.inflight_middle_chunks, 0)
@@ -178,7 +182,9 @@ class TestMixedBatchCompletion(unittest.TestCase):
         short = FakeReq("short", inflight_middle_chunks=1)
         sched = self._run(FakeBatch([chunk, short], chunked_req=chunk))
 
-        self.assertEqual([r.rid for r in sched.disagg_prefill_inflight_queue], ["short"])
+        self.assertEqual(
+            [r.rid for r in sched.disagg_prefill_inflight_queue], ["short"]
+        )
         self.assertEqual(sched.sent_last_chunk, ["short"])
 
     def test_the_chunks_last_batch_completes_it(self):

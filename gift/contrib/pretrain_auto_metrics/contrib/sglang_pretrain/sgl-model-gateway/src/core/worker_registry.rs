@@ -14,6 +14,7 @@
 use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use smg_mesh::OptionalMeshSyncManager;
 use uuid::Uuid;
 
@@ -178,6 +179,8 @@ type ModelIndex = Arc<DashMap<String, Arc<[Arc<dyn Worker>]>>>;
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry {
+    // Serialize multi-index updates without adding a lock to routing reads.
+    update_lock: Mutex<()>,
     /// All workers indexed by ID
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
 
@@ -207,6 +210,7 @@ impl WorkerRegistry {
     /// Create a new worker registry
     pub fn new() -> Self {
         Self {
+            update_lock: Mutex::new(()),
             workers: Arc::new(DashMap::new()),
             model_index: Arc::new(DashMap::new()),
             hash_rings: Arc::new(DashMap::new()),
@@ -240,15 +244,38 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        let worker_id = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
-            // Worker with this URL already exists, update it
-            existing_id.clone()
-        } else {
-            WorkerId::new()
-        };
+        let _update = self.update_lock.lock();
+        let worker_id = self
+            .url_to_id
+            .entry(worker.url().to_owned())
+            .or_default()
+            .clone();
 
         // Store worker
-        self.workers.insert(worker_id.clone(), worker.clone());
+        if let Some(previous) = self.workers.insert(worker_id.clone(), worker.clone()) {
+            if previous.model_id() != worker.model_id() {
+                if let Some(mut entry) = self.model_index.get_mut(previous.model_id()) {
+                    *entry = Arc::from(
+                        entry
+                            .iter()
+                            .filter(|w| w.url() != worker.url())
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                self.rebuild_hash_ring(previous.model_id());
+            }
+            if previous.worker_type() != worker.worker_type() {
+                if let Some(mut ids) = self.type_workers.get_mut(previous.worker_type()) {
+                    ids.retain(|id| id != &worker_id);
+                }
+            }
+            if previous.connection_mode() != worker.connection_mode() {
+                if let Some(mut ids) = self.connection_workers.get_mut(previous.connection_mode()) {
+                    ids.retain(|id| id != &worker_id);
+                }
+            }
+        }
 
         // Update URL mapping
         self.url_to_id
@@ -260,8 +287,11 @@ impl WorkerRegistry {
         self.model_index
             .entry(model_id.clone())
             .and_modify(|existing| {
-                // Create new snapshot with the additional worker
-                let mut new_workers: Vec<Arc<dyn Worker>> = existing.iter().cloned().collect();
+                let mut new_workers: Vec<Arc<dyn Worker>> = existing
+                    .iter()
+                    .filter(|w| w.url() != worker.url())
+                    .cloned()
+                    .collect();
                 new_workers.push(worker.clone());
                 *existing = Arc::from(new_workers.into_boxed_slice());
             })
@@ -271,16 +301,26 @@ impl WorkerRegistry {
         self.rebuild_hash_ring(&model_id);
 
         // Update type index (clone needed for DashMap key ownership)
-        self.type_workers
-            .entry(worker.worker_type().clone())
-            .or_default()
-            .push(worker_id.clone());
+        {
+            let mut ids = self
+                .type_workers
+                .entry(worker.worker_type().clone())
+                .or_default();
+            if !ids.contains(&worker_id) {
+                ids.push(worker_id.clone());
+            }
+        }
 
         // Update connection mode index (clone needed for DashMap key ownership)
-        self.connection_workers
-            .entry(worker.connection_mode().clone())
-            .or_default()
-            .push(worker_id.clone());
+        {
+            let mut ids = self
+                .connection_workers
+                .entry(worker.connection_mode().clone())
+                .or_default();
+            if !ids.contains(&worker_id) {
+                ids.push(worker_id.clone());
+            }
+        }
 
         // Sync to mesh if enabled (no-op if mesh is not enabled)
         if let Some(ref mesh_sync) = *self.mesh_sync.read().unwrap() {
@@ -299,6 +339,7 @@ impl WorkerRegistry {
     /// Reserve (or retrieve) a stable UUID for a worker URL.
     /// Uses atomic entry API to avoid race conditions between check and insert.
     pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        let _update = self.update_lock.lock();
         self.url_to_id.entry(url.to_string()).or_default().clone()
     }
 
@@ -314,6 +355,11 @@ impl WorkerRegistry {
 
     /// Remove a worker by ID
     pub fn remove(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
+        let _update = self.update_lock.lock();
+        self.remove_locked(worker_id)
+    }
+
+    fn remove_locked(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         if let Some((_, worker)) = self.workers.remove(worker_id) {
             // Remove from URL mapping
             self.url_to_id.remove(worker.url());
@@ -362,8 +408,9 @@ impl WorkerRegistry {
 
     /// Remove a worker by URL
     pub fn remove_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
+        let _update = self.update_lock.lock();
         if let Some((_, worker_id)) = self.url_to_id.remove(url) {
-            self.remove(&worker_id)
+            self.remove_locked(&worker_id)
         } else {
             None
         }
@@ -769,6 +816,132 @@ mod tests {
         // Remove worker
         registry.remove(&worker_id);
         assert!(registry.get(&worker_id).is_none());
+    }
+
+    #[test]
+    fn concurrent_replacements_publish_the_canonical_instance_in_every_index() {
+        let registry = WorkerRegistry::new();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let registry = &registry;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..50 {
+                        registry.register(Arc::new(
+                            BasicWorkerBuilder::new("http://replaced")
+                                .labels(HashMap::from([(
+                                    "model_id".to_string(),
+                                    format!("model{index}"),
+                                )]))
+                                .build(),
+                        ));
+                    }
+                });
+            }
+        });
+        assert_eq!(registry.len(), 1);
+        let current = registry.get_by_url("http://replaced").unwrap();
+        for index in 0..4 {
+            let model = format!("model{index}");
+            let candidates = registry.get_by_model(&model);
+            if model == current.model_id() {
+                assert_eq!(candidates.len(), 1);
+                assert!(Arc::ptr_eq(&candidates[0], &current));
+            } else {
+                assert!(candidates.is_empty());
+            }
+        }
+        assert_eq!(registry.get_by_type(&WorkerType::Regular).len(), 1);
+        assert_eq!(registry.get_by_connection(&ConnectionMode::Http).len(), 1);
+    }
+
+    #[test]
+    fn concurrent_metadata_updates_keep_decode_and_connection_indexes_available() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+        let registry = WorkerRegistry::new();
+        let make_worker = || -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("http://decode")
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            )
+        };
+        registry.register(make_worker());
+        let start = Barrier::new(2);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..1000 {
+                    registry.register(make_worker());
+                }
+                done.store(true, Ordering::Release);
+            });
+            start.wait();
+            while !done.load(Ordering::Acquire) {
+                assert_eq!(registry.get_decode_workers().len(), 1);
+                assert_eq!(registry.get_by_connection(&ConnectionMode::Http).len(), 1);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn replacement_updates_model_candidates_without_poisoning_token_routing() {
+        use crate::policies::{
+            LeastTokensPolicy, LoadBalancingPolicy, SelectWorkerInfo, WorkerLoadSample,
+        };
+        let registry = WorkerRegistry::new();
+        let make_worker = |url, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .labels(HashMap::from([("model_id".to_string(), model.to_string())]))
+                    .build(),
+            )
+        };
+        let old = make_worker("http://replaced", "model");
+        let peer = make_worker("http://peer", "model");
+        let id = registry.register(old.clone());
+        registry.register(peer.clone());
+        let policy = LeastTokensPolicy::new();
+        let report = |worker: &Arc<dyn Worker>, tokens| {
+            policy.update_worker_load(
+                worker,
+                Some(WorkerLoadSample {
+                    tokens,
+                    observed_at: std::time::Instant::now(),
+                    changed: true,
+                }),
+            )
+        };
+        report(&old, 0);
+        report(&peer, 50);
+        peer.increment_load();
+        for _ in 0..3 {
+            let replacement = make_worker(old.url(), "model");
+            assert_eq!(registry.register(replacement.clone()), id);
+            report(&replacement, 1000);
+            policy.remove_worker_load(&old);
+            let candidates = registry.get_by_model("model");
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(registry.get_by_type(&WorkerType::Regular).len(), 2);
+            assert_eq!(registry.get_by_connection(&ConnectionMode::Http).len(), 2);
+            let selected = policy
+                .select_worker(&candidates, &SelectWorkerInfo::default())
+                .await
+                .unwrap();
+            assert_eq!(candidates[selected].url(), peer.url());
+        }
+        let moved = make_worker(old.url(), "new-model");
+        assert_eq!(registry.register(moved.clone()), id);
+        assert_eq!(registry.get_by_model("model").len(), 1);
+        let candidates = registry.get_by_model("new-model");
+        assert_eq!(candidates.len(), 1);
+        assert!(Arc::ptr_eq(&candidates[0], &moved));
     }
 
     #[test]

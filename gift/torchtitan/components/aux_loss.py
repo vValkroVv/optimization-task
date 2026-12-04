@@ -1,32 +1,30 @@
 """Per-step lifecycle of every term the step's loss decomposes into."""
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.distributed_c10d as c10d
 from torch import nn
-from torch.distributed.tensor import DTensor
 
 from torchtitan.distributed import ParallelDims
-from torchtitan.models.common.regularization import wire_aux_loss
+from torchtitan.models.common.regularization import (
+    aux_loss_args,
+    record_aux_loss,
+    wire_aux_loss,
+)
 
 __all__ = ["AuxLossTracker"]
 
 
 class AuxLossTracker:
-    """Reset, weigh and report every term the step's loss decomposes into.
+    """Reset, scale and report every term the step's loss decomposes into.
 
-    Two producers, one owner: the grad-only aux/z splices of every model part,
-    and the loss object's own components (CE, and the MTP terms when there are
-    heads). They are kept apart inside because they are weighed differently --
-    a splice is scaled by the microbatch's share of the token count, while a
-    loss component arrives already divided by ``global_valid_tokens`` -- but
-    they open, reduce and get named in one place.
+    Two producers, one owner: model-side aux/z terms and the loss object's
+    components (CE and optional MTP terms). Local invocation objectives share
+    the executor's averaging weight; loss components arrive already scaled.
+    Both open, reduce and get named in one place.
 
-    ``microbatch_splits`` is the division ``build_pipeline_schedule`` made (torch
-    exposes it only as ``_n_microbatches``): under PP the schedule cuts ``labels``
-    again and each cut fires the splices once.
     """
 
     def __init__(
@@ -35,15 +33,15 @@ class AuxLossTracker:
         *,
         parallel_dims: ParallelDims,
         device: torch.device,
-        microbatch_splits: int = 1,
         loss_fn: Any = None,
     ) -> None:
-        if microbatch_splits < 1:
-            raise ValueError(
-                f"microbatch_splits must be >= 1, got {microbatch_splits}."
-            )
+        self._final_hidden_modules = [
+            m
+            for part in model_parts
+            for m in part.modules()
+            if "final_hidden_z_loss" in getattr(m, "_aux_loss_kinds", ())
+        ]
         self._parallel_dims = parallel_dims
-        self._splits = microbatch_splits
         self._loss_fn = loss_fn
         # Declared, not discovered: see BaseLoss.declared_components.
         self._loss_names: tuple[str, ...] = (
@@ -60,6 +58,31 @@ class AuxLossTracker:
             )
             for part in model_parts
         ]
+        if self._final_hidden_modules:
+            if loss_fn is None:
+                raise ValueError(
+                    "Final hidden z-loss requires a built-in language loss."
+                )
+            loss_fn.bind_final_hidden_z_loss(self._consume_final_hidden_z_loss)
+
+    def _consume_final_hidden_z_loss(self) -> torch.Tensor:
+        """Consume the final hidden-state penalty exactly once."""
+        penalties: list[torch.Tensor] = []
+        for module in self._final_hidden_modules:
+            value = getattr(module, "final_hidden_z_loss_value", None)
+            if value is None:
+                raise RuntimeError("Final hidden penalty was already consumed.")
+            if not isinstance(value, torch.Tensor):
+                raise TypeError("Final hidden penalty must be a tensor.")
+            scale, total = aux_loss_args(module, "final_hidden_z_loss")
+            if scale is None:
+                raise RuntimeError("Final hidden loss scale is not wired.")
+            penalty = value * scale
+            penalties.append(penalty)
+            recorded = penalty.detach()
+            record_aux_loss(total, recorded.to(total.dtype))
+            module.final_hidden_z_loss_value = None
+        return cast(torch.Tensor, sum(penalties))
 
     def begin_step(self) -> None:
         """Open a step: zero the splices and the loss's own decomposition.
@@ -85,14 +108,20 @@ class AuxLossTracker:
         if self._loss_fn is not None:
             self._loss_fn.keep_microbatches(losses)
 
-    def weigh(
-        self, *, valid_tokens: torch.Tensor, global_valid_tokens: torch.Tensor
-    ) -> None:
-        """Weigh by this microbatch's share of the global token count -- the
-        denominator the main loss uses."""
-        share = valid_tokens / global_valid_tokens / self._splits
+    def set_execution_scale(self, scale: float) -> None:
+        """Set the executor's averaging weight before forward or internal backward."""
         for state in self._states:
-            state.scale.copy_(share)
+            state.execution_scale.fill_(scale)
+        if self._loss_fn is not None:
+            self._loss_fn.execution_scale = scale
+
+    @property
+    def needs_target_counts(self) -> bool:
+        return bool(self._final_hidden_modules)
+
+    def set_target_counts(self, counts: torch.Tensor) -> None:
+        for module in self._final_hidden_modules:
+            module.pre_shift_target_counts = counts
 
     def _loss_metrics(self) -> dict[str, float]:
         """Reduce the loss components together over the loss mesh.
@@ -117,14 +146,6 @@ class AuxLossTracker:
         local_values = []
         for name in names:
             value = produced[name].detach()
-            if isinstance(value, DTensor):
-                assert all(
-                    p.is_replicate() or p.is_partial() for p in value.placements
-                ), (
-                    "Loss metrics require Replicate/Partial DTensors, "
-                    f"got {value.placements}"
-                )
-                value = value.to_local()
             local_values.append(value.reshape(()))
         values = funcol.all_reduce(
             torch.stack(local_values), reduceOp=c10d.ReduceOp.SUM.name, group=mesh
@@ -136,10 +157,10 @@ class AuxLossTracker:
     def metrics(self) -> dict[str, float]:
         """Reduce every term of the step's loss and name it.
 
-        Both halves of the decomposition leave through here: the grad-only
-        splices (``aux/*``, never added to ``loss`` -- the sum over microbatches
-        and ranks is what the gradient saw) and the loss's own components
-        (``loss/train/*``, already normalized by ``global_valid_tokens``).
+        Both halves of the decomposition leave through here: model-side
+        totals (``aux/*``) and the loss object's already normalized components
+        (``loss/train/*``). The final hidden penalty contributes to the main scalar
+        and is also reported among the model-side totals.
 
         Deliberately published through the trainer's ``metrics_processor``,
         not the callback emitter: these are core telemetry of the loss, they
@@ -152,9 +173,8 @@ class AuxLossTracker:
         for state in self._states:
             if not state.names:
                 continue
-            # Two groups: no mesh spans dp and pp but not tp, and the scalar is
-            # already replicated across tp. Over pp the sum gathers -- each name
-            # is non-zero on one stage. (dist_sum takes a lone scalar, not a vector.)
+            # Reduce data ranks, then gather names across pipeline stages.
+            # Each name is non-zero only on its owning stage.
             groups = (
                 [parallel_dims.get_optional_mesh("loss")]
                 if parallel_dims.dp_cp_enabled

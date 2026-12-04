@@ -2,11 +2,11 @@ import json
 from pathlib import Path
 
 import pytest
-from node_runner.src.job_dispatcher import JD
 
-from node_runner.src.logger import Logger
 from node_runner.src.config_model import ModelInfoConfig, TerminalBenchEvaluatorConfig
-from node_runner.src.metrics.evaluators import terminal_bench as terminal_bench_module
+from node_runner.src.job_dispatcher import JD
+from node_runner.src.logger import Logger
+from node_runner.src.metrics.evaluators import harbor_rli as harbor_module
 from node_runner.src.metrics.evaluators.terminal_bench import TerminalBenchEvaluator
 
 pytestmark = pytest.mark.unit
@@ -18,7 +18,11 @@ def model_info() -> ModelInfoConfig:
 
 
 @pytest.fixture
-def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig):
+def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig, monkeypatch):
+    version_file = tmp_path / "harbor_rli_version.txt"
+    version_file.write_text("revision-a\n")
+    monkeypatch.setattr(TerminalBenchEvaluator, "VERSION_FILE", str(version_file))
+
     def _build(
         config_payload: TerminalBenchEvaluatorConfig | dict | None = None,
     ) -> TerminalBenchEvaluator:
@@ -27,17 +31,23 @@ def evaluator_factory(tmp_path: Path, model_info: ModelInfoConfig):
             config = config_payload
         else:
             config = TerminalBenchEvaluatorConfig.model_validate(
-                config_payload
-                or {
-                    "n-concurrent": 3,
-                    "task-name": "adaptive-rejection-sampler",
-                    "env-api-base": "https://rli.example.test",
+                {
+                    "backend": "rli",
+                    **(
+                        config_payload
+                        or {
+                            "n-concurrent": 3,
+                            "task-name": "adaptive-rejection-sampler",
+                            "env-api-base": "https://rli.example.test",
+                        }
+                    ),
                 }
             )
         config.apply_defaults(
             inference_instances=1,
             base_url="http://127.0.0.1:29999",
         )
+        config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
         evaluator.setup(
             config,
             artifacts_path=tmp_path / "artifacts",
@@ -59,7 +69,8 @@ class TestConfigPayload:
             base_url="http://127.0.0.1:31234",
         )
 
-        payload = cfg.to_dict()
+        cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+        payload = cfg.to_shooter_config()
 
         assert payload["model-api-base"] == "http://127.0.0.1:31234/v1"
         assert payload["n-concurrent"] == 1
@@ -67,12 +78,12 @@ class TestConfigPayload:
         assert payload["agent"] == "terminus-2"
         assert "agent-timeout" not in payload
         assert payload["max-tokens"] == 32768
-        assert payload["dataset"] == "/home/user/terminal-bench-2"
-        assert payload["env-prefix"] == "terminal-bench"
+        assert "dataset" not in payload
+        assert "env-prefix" not in payload
         assert payload["request-retries"] == 1
         assert payload["transfer-retries"] == 10
         assert payload["enable-probe-warmup"] is True
-        assert payload["create-session-jitter-max-sec"] == 180.0
+        assert payload["create-session-jitter-max-sec"] == 0.0
         assert payload["probe-retry-backoff-sec"] == 2.0
         assert "api-port" not in payload
         assert "venv-python" not in payload
@@ -93,7 +104,8 @@ class TestConfigPayload:
             base_url="http://127.0.0.1:31234",
         )
 
-        payload = cfg.to_dict()
+        cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+        payload = cfg.to_shooter_config()
 
         assert payload["request-retries"] == 5
         assert payload["enable-probe-warmup"] is False
@@ -109,7 +121,8 @@ class TestConfigPayload:
             base_url="http://127.0.0.1:31234",
         )
 
-        payload = cfg.to_dict()
+        cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
+        payload = cfg.to_shooter_config()
 
         assert payload["model-api-base"] == "https://api.external.test/v1"
 
@@ -127,13 +140,10 @@ class TestConfigPayload:
 
 
 class TestBuildCommand:
-    def test_requires_model_api_base(self, evaluator_factory) -> None:
-        cfg = TerminalBenchEvaluatorConfig.model_validate({"n-concurrent": 1})
-        evaluator = evaluator_factory(cfg)
+    def test_omits_unset_model_api_base(self, evaluator_factory) -> None:
+        evaluator = evaluator_factory()
         evaluator.autometric_runs_config.model_api_base = None
-
-        with pytest.raises(ValueError, match="model_api_base must be set"):
-            evaluator._build_cmd()
+        assert "model-api-base" not in json.loads(evaluator._build_cmd()[-1])
 
     def test_uses_cli_module_and_metrics_dir(self, evaluator_factory) -> None:
         cfg = TerminalBenchEvaluatorConfig.model_validate(
@@ -143,13 +153,26 @@ class TestBuildCommand:
 
         cmd = evaluator._build_cmd()
 
-        assert cmd[:4] == ["python", "-m", "terminal_bench.cli", "run"]
+        assert cmd[:6] == [
+            "python",
+            "-m",
+            "harbor_rli.cli",
+            "run",
+            "--benchmark",
+            "terminal-bench-2.0",
+        ]
+        assert evaluator.metrics_dir == (
+            evaluator.artifacts_path
+            / "metrics"
+            / "terminal_bench"
+            / "terminal-bench-2.0"
+        )
         assert "--metrics-dir" in cmd
         assert str(evaluator.metrics_dir) in cmd
 
 
 class TestBuildEnv:
-    def test_points_pythonpath_at_repo_gigarli_and_contrib(
+    def test_points_pythonpath_at_harbor_environment(
         self,
         evaluator_factory,
         monkeypatch,
@@ -165,9 +188,7 @@ class TestBuildEnv:
         env = evaluator._build_env()
         pythonpath = env["PYTHONPATH"].split(":")
 
-        assert pythonpath[0].endswith("/contrib/gigarli/src")
-        assert pythonpath[1].endswith("/contrib")
-        assert len(pythonpath) == 2
+        assert pythonpath == ["/home/user/harbor_rli_env"]
         assert env["RLI_API_BASE"] == "https://gym.static.space"
 
     def test_appends_to_existing_pythonpath(
@@ -186,10 +207,7 @@ class TestBuildEnv:
         env = evaluator._build_env()
         pythonpath = env["PYTHONPATH"].split(":")
 
-        assert pythonpath[0].endswith("/contrib/gigarli/src")
-        assert pythonpath[1].endswith("/contrib")
-        assert pythonpath[-1] == "/existing/path"
-        assert len(pythonpath) == 3
+        assert pythonpath == ["/home/user/harbor_rli_env", "/existing/path"]
         assert env["RLI_API_BASE"] == "https://rli.sberdevices.ru"
 
 
@@ -213,9 +231,7 @@ class TestRun:
             def log_error(self):
                 calls.append("log_error")
 
-        monkeypatch.setattr(
-            terminal_bench_module, "SubprocessManager", FakeSubprocessManager
-        )
+        monkeypatch.setattr(harbor_module, "SubprocessManager", FakeSubprocessManager)
 
         evaluator.run()
 
@@ -225,14 +241,17 @@ class TestRun:
         self, evaluator_factory, monkeypatch, tmp_path
     ) -> None:
         evaluator = evaluator_factory()
+        assert evaluator._capture_fingerprint()
         evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.5}), encoding="utf-8"
+            json.dumps({"complete": True, "metrics": {"score": 0.5}}),
+            encoding="utf-8",
         )
+        evaluator._save_fingerprint()
 
         def _fail(*args, **kwargs):
             raise AssertionError("SubprocessManager must not run when calculated")
 
-        monkeypatch.setattr(terminal_bench_module, "SubprocessManager", _fail)
+        monkeypatch.setattr(harbor_module, "SubprocessManager", _fail)
 
         evaluator.run()
 
@@ -243,7 +262,7 @@ class TestRun:
         calls = {}
 
         class FakeSubprocessManager:
-            def __init__(self, cmd, log, cwd, run_name, env):
+            def __init__(self, cmd, log, cwd, run_name, env, timeout=None):
                 calls["init"] = {
                     "cmd": cmd,
                     "log": log,
@@ -261,16 +280,14 @@ class TestRun:
             def log_error(self):
                 calls["raised"] = True
 
-        monkeypatch.setattr(
-            terminal_bench_module, "SubprocessManager", FakeSubprocessManager
-        )
+        monkeypatch.setattr(harbor_module, "SubprocessManager", FakeSubprocessManager)
 
         evaluator.run()
 
         assert calls["init"]["cmd"][:4] == [
             evaluator.autometric_runs_config.venv_python,
             "-m",
-            "terminal_bench.cli",
+            "harbor_rli.cli",
             "run",
         ]
         assert calls["init"]["cwd"] == str(evaluator.node_runner_root)
@@ -287,10 +304,11 @@ class TestGetMetrics:
         evaluator.metrics_path.write_text(
             json.dumps(
                 {
+                    "complete": True,
                     "metrics": {
                         "TERMINAL_BENCH_TERMINUS_2_MAX_TOKENS_16384_TIMEOUT_14400": 0.375,
                         "metadata": "ignored",
-                    }
+                    },
                 }
             ),
             encoding="utf-8",
@@ -300,45 +318,31 @@ class TestGetMetrics:
             "TERMINAL_BENCH_TERMINUS_2_MAX_TOKENS_16384_TIMEOUT_14400": 0.375
         }
 
-    def test_returns_pass_rate(self, evaluator_factory) -> None:
+    def test_legacy_payload_without_completion_is_not_published(
+        self, evaluator_factory
+    ) -> None:
         evaluator = evaluator_factory()
-        evaluator.metrics_path.write_text(
-            json.dumps({"pass_rate": 0.375}),
-            encoding="utf-8",
-        )
-
-        assert evaluator.get_metrics() == {"terminal_bench/resolved_percent": 0.375}
+        evaluator.metrics_path.write_text(json.dumps({"pass_rate": 0.375}))
+        assert evaluator.get_metrics() == {}
 
     def test_returns_pass_at_k(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
-        evaluator.metrics_path.write_text(
-            json.dumps(
-                {
-                    "pass_rate": 0.375,
-                    "pass_at_k": {"k": 3, "score": 0.625, "complete": True},
-                }
-            ),
-            encoding="utf-8",
-        )
-
-        assert evaluator.get_metrics() == {
+        metrics = {
             "terminal_bench/resolved_percent": 0.375,
             "terminal_bench/pass@3": 0.625,
         }
+        evaluator.metrics_path.write_text(
+            json.dumps({"complete": True, "metrics": metrics})
+        )
+        assert evaluator.get_metrics() == metrics
 
     def test_does_not_duplicate_pass_at_1(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
+        metrics = {"terminal_bench/resolved_percent": 0.375}
         evaluator.metrics_path.write_text(
-            json.dumps(
-                {
-                    "pass_rate": 0.375,
-                    "pass_at_k": {"k": 1, "score": 0.375, "complete": True},
-                }
-            ),
-            encoding="utf-8",
+            json.dumps({"complete": True, "metrics": metrics})
         )
-
-        assert evaluator.get_metrics() == {"terminal_bench/resolved_percent": 0.375}
+        assert evaluator.get_metrics() == metrics
 
     def test_ignores_missing_or_invalid_file(self, evaluator_factory) -> None:
         evaluator = evaluator_factory()
@@ -416,7 +420,12 @@ class TestAfterRun:
         self, evaluator_factory, monkeypatch, tmp_path
     ) -> None:
         evaluator = evaluator_factory()
-        evaluator.metrics_path.write_text("{}", encoding="utf-8")
+        evaluator.metrics_path.write_text(
+            json.dumps(
+                {"complete": True, "metrics": {"terminal_bench/resolved_percent": 50.0}}
+            ),
+            encoding="utf-8",
+        )
         calls = {}
 
         monkeypatch.setattr(
@@ -455,7 +464,13 @@ class TestAfterRun:
     ) -> None:
         evaluator = evaluator_factory()
         evaluator.metrics_path.write_text(
-            json.dumps({"pass_at_k": {"k": 3, "score": 0.5, "complete": False}}),
+            json.dumps(
+                {
+                    "complete": False,
+                    "metrics": {"score": 0.5},
+                    "pass_at_k": {"k": 3, "score": 0.5, "complete": False},
+                }
+            ),
             encoding="utf-8",
         )
         calls = []

@@ -63,7 +63,16 @@ dataloader=HuggingFaceTextDataLoader.Config(
 
 ---
 
-## Instruction-tuning / SFT datasets (chat)
+## Legacy HF chat datasets
+
+Trainer supports SFT only through `StreamingTextDataLoader` with stored
+`tokens`/`labels`; see [SFT](sft.md). It rejects both `hf_chat` and
+`hf_chat_interleaved`. The examples below describe retained legacy components,
+not supported training configurations.
+
+TODO: Remove the HF chat schemas, loaders, processors and their specialized tests.
+This cleanup is deferred beyond MR !92 and its follow-ups to keep those changes
+small. The legacy components and config-system test examples remain until then.
 
 The `ChatDataLoader` handles single-turn `[user, assistant]` message pairs. It tokenizes samples using the model's chat template, masks prompt tokens in labels so loss is computed on the assistant response only, and packs multiple short samples into each sequence.
 
@@ -81,7 +90,7 @@ dataloader=ChatDataLoader.Config(
 ),
 ```
 
-The same loader in a YAML experiment config:
+The same legacy loader expressed as YAML:
 
 ```yaml
 dataloader:
@@ -133,7 +142,7 @@ dataloader=InterleavedHuggingFaceTextDataLoader.Config(
 ),
 ```
 
-### Interleaved SFT
+### Legacy interleaved HF chat (unsupported by Trainer)
 
 ```python
 from torchtitan.datasets.hf.chat_processors import QuestionAnswerProcessor
@@ -183,6 +192,6 @@ Interleaved dataloaders are fully stateful. The interleaver RNG and the state of
 |---|---|
 | Single pre-training source | `HuggingFaceTextDataLoader` |
 | Multiple pre-training sources | `InterleavedHuggingFaceTextDataLoader` |
-| Single SFT source | `ChatDataLoader` |
-| Multiple SFT sources | `InterleavedChatDataLoader` |
+| Single SFT source | `StreamingTextDataLoader` with `sft_mode: true` and stored `tokens`/`labels` |
+| Multiple SFT sources | `StreamingTextDataLoader` with multiple streams, `sft_mode: true` and stored `tokens`/`labels` |
 | Multimodal (vision + text) | `MMDataLoader` |

@@ -9,6 +9,8 @@ from typing import Optional, TextIO
 
 from .logger import Logger
 
+SHOOTER_TIMEOUT_SECONDS = 24 * 60 * 60
+
 
 class SubprocessManagerError(Exception):
     pass
@@ -22,6 +24,7 @@ class SubprocessManager:
         cwd: Optional[str],
         run_name: str = "",
         env: Optional[dict[str, str]] = None,
+        timeout: Optional[float] = None,
     ):
         self.bash_cmd = bash_cmd
         self.process: Optional[subprocess.Popen] = None
@@ -31,7 +34,9 @@ class SubprocessManager:
         self.run_name = run_name
         self._log_fp: Optional[TextIO] = None
         self.env = env
+        self.timeout = timeout
         self._started_at: Optional[float] = None
+        self._group_stopped = False
 
     def _return_last_lines_of_log_file(self, filepath: Optional[Path], n: int = 100):
         if not filepath:
@@ -50,6 +55,7 @@ class SubprocessManager:
             return f"Log file {filepath} does not exist"
 
     def start(self):
+        self._group_stopped = False
         if self.log_file:
             self._log_fp = self.log_file.open("a", encoding="utf-8", errors="ignore")
             self.process = subprocess.Popen(
@@ -114,13 +120,73 @@ class SubprocessManager:
         self.exit_code = self.process.returncode
         self._cleanup()
 
+    def terminate_parent(self, timeout: float) -> None:
+        if self.process is None:
+            return
+        if self.process.returncode is not None:
+            self.process_group_stopped()
+            return
+        os.kill(self.process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + timeout
+        # Keep the PID reserved until coordinated group cleanup can reap the launcher.
+        while (
+            os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            is None
+        ):
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(self.bash_cmd, timeout)
+            time.sleep(0.1)
+
+    def process_group_stopped(self) -> bool:
+        if self.process is None or self._group_stopped:
+            return True
+        if self.process.poll() is None:
+            return False
+        try:
+            os.killpg(self.process.pid, 0)
+        except ProcessLookupError:
+            self._group_stopped = True
+            self.exit_code = self.process.returncode
+            self._cleanup()
+            return True
+        return False
+
+    def kill_process_group(self) -> None:
+        if self.process is None or self._group_stopped:
+            return
+        if self.process.returncode is not None:
+            if self.process_group_stopped():
+                return
+            raise SubprocessManagerError(
+                f"Cannot signal process group {self.process.pid}: launcher already reaped"
+            )
+        # Do not reap the launcher until after the last signal to its group.
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.exit_code = self.process.wait(timeout=20)
+        deadline = time.monotonic() + 20
+        while not self.process_group_stopped():
+            if time.monotonic() >= deadline:
+                raise SubprocessManagerError(
+                    f"Process group {self.process.pid} did not exit"
+                )
+            time.sleep(0.1)
+
     def wait_for_completion(self):
         if not self.process:
             return
 
-        self.process.wait()
-        self.exit_code = self.process.returncode
-        self._cleanup()
+        try:
+            self.process.wait(timeout=self._remaining_timeout())
+        except subprocess.TimeoutExpired:
+            self._stop_on_timeout()
+        else:
+            if self.exit_code is None:
+                self.exit_code = self.process.returncode
+        finally:
+            self._cleanup()
 
         Logger.info(
             f"Process {self.run_name} completed with exit code {self.exit_code} in {self._format_runtime()}"
@@ -148,4 +214,23 @@ class SubprocessManager:
             Logger.info(f"Process {self.run_name} completed successfully")
 
     def is_alive(self):
-        return bool(self.process and self.process.poll() is None)
+        if not self.process or self.process.poll() is not None:
+            return False
+        remaining = self._remaining_timeout()
+        if remaining is not None and remaining <= 0:
+            self._stop_on_timeout()
+            return False
+        return True
+
+    def _remaining_timeout(self) -> Optional[float]:
+        if self.timeout is None or self._started_at is None:
+            return self.timeout
+        return max(0.0, self.timeout - (time.monotonic() - self._started_at))
+
+    def _stop_on_timeout(self) -> None:
+        Logger.error(
+            f"Process {self.run_name or self.bash_cmd} timed out after {self.timeout}s"
+        )
+        self.kill()
+        self.exit_code = 124
+        self._cleanup()

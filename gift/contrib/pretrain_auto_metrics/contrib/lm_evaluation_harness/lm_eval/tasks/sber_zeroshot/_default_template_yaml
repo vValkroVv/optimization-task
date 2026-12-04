@@ -1,0 +1,14 @@
+dataset_name: default
+test_split: test
+output_type: multiple_choice
+num_fewshot: 0
+doc_to_text: "{{messages[0].content}}\nОтвет:"
+doc_to_target: "{{answer}}"
+doc_to_choice: ["A", "B", "C", "D"]
+target_delimiter: " "
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

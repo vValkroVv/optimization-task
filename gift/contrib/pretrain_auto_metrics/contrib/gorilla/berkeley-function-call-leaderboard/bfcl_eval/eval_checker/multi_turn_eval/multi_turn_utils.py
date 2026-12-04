@@ -8,6 +8,9 @@ from bfcl_eval.constants.executable_backend_config import (
     CLASS_FILE_PATH_MAPPING,
     STATELESS_CLASSES,
 )
+from bfcl_eval.eval_checker.multi_turn_eval.func_source_code.web_search import (
+    SearchInfrastructureError,
+)
 
 
 def execute_multi_turn_func_call(
@@ -94,6 +97,8 @@ def execute_multi_turn_func_call(
                 func_call_result = str(func_call_result)
 
             execution_results.append(func_call_result)
+        except SearchInfrastructureError:
+            raise
         except Exception as e:
             execution_results.append(f"Error during execution: {str(e)}")
 

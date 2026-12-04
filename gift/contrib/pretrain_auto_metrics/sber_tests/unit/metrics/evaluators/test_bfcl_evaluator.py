@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from node_runner.src.job_dispatcher import JD
 
 from node_runner.src.config_model import (
@@ -13,6 +14,11 @@ from node_runner.src.config_model import (
 from node_runner.src.metrics.evaluators.bfcl import BfclEvaluator
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def internet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(JD, "internet_is_available", lambda: True)
 
 
 def _build_evaluator(tmp_path: Path, **cfg_overrides) -> BfclEvaluator:
@@ -30,7 +36,19 @@ def _build_evaluator(tmp_path: Path, **cfg_overrides) -> BfclEvaluator:
         hf_checkpoint_path=tmp_path / "hf_ckpt",
         model_info=ModelInfo(model_class="sft", size="lite", username="u"),
     )
+    cfg.egress_root_urls = {
+        "rli": "http://127.0.0.2:29999",
+        "search": "http://127.0.0.3:29999",
+        "rli_gateway": "http://127.0.0.4:29999",
+        "gateway": "http://127.0.0.5:29999",
+    }
     return evaluator
+
+
+def _write_matching_setup(evaluator: BfclEvaluator) -> None:
+    evaluator._setup_path.write_text(
+        json.dumps(evaluator._setup_fingerprint(), indent=2), encoding="utf-8"
+    )
 
 
 class TestBfclEvaluatorSetup:
@@ -98,6 +116,83 @@ class TestBfclMetricParsing:
 
 
 class TestBfclEnvAndRun:
+    @pytest.mark.parametrize("runtime_key", [None, "", "override-fixture"])
+    def test_xandex_uses_builtin_key_unless_runtime_key_is_set(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runtime_key: str | None
+    ):
+        monkeypatch.setattr(
+            BfclEvaluator,
+            "GATEWAY_SEARCH_API_KEY_ENCODED",
+            "YnVpbHRpbi1maXh0dXJl",
+            raising=False,
+        )
+        if runtime_key is None:
+            monkeypatch.delenv("WEBSEARCH_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("WEBSEARCH_API_KEY", runtime_key)
+        evaluator = _build_evaluator(tmp_path, **{"web-search": "xandex"})
+
+        args = evaluator.autometric_runs_config.to_generate_bash_list(
+            evaluator._result_dir
+        )
+        env = evaluator._build_bfcl_env("http://localhost/v1")
+
+        assert args[args.index("--web-search") + 1] == "xandex"
+        assert env["WEBSEARCH_API_KEY"] == (runtime_key or "builtin-fixture")
+        assert env["WEBSEARCH_API_KEY"] not in " ".join(args)
+
+    def test_xandex_backend_receives_runtime_secret_and_cli_selection(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        monkeypatch.setenv("WEBSEARCH_API_KEY", "gateway-fixture")
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/fixture/ca.pem")
+        evaluator = _build_evaluator(tmp_path)
+
+        args = evaluator.autometric_runs_config.to_generate_bash_list(
+            evaluator._result_dir
+        )
+        targets = evaluator.egress_targets()
+        env = evaluator._build_bfcl_env("http://localhost/v1")
+
+        assert "gateway" in targets
+        assert args[args.index("--web-search") + 1] == "xandex"
+        assert env["WEBSEARCH_API_KEY"] == "gateway-fixture"
+        assert env["BFCL_GATEWAY_URL"] == "http://127.0.0.5:29999/unified/v1/search"
+        assert env["REQUESTS_CA_BUNDLE"] == "/fixture/ca.pem"
+        assert "gateway-fixture" not in " ".join(args)
+        assert (
+            "WEBSEARCH_API_KEY"
+            not in evaluator.autometric_runs_config.model_dump_json()
+        )
+
+    def test_unknown_search_backend_fails_config_validation(self):
+        with pytest.raises(ValidationError, match="web-search"):
+            BfclEvaluatorConfig.model_validate(
+                {
+                    "model": "gigachat-FC",
+                    "test_category": "web_search",
+                    "web-search": "gateway",
+                }
+            )
+
+    def test_xandex_backend_routes_via_rli_egress_without_internet(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        monkeypatch.setattr(JD, "internet_is_available", lambda: False)
+        monkeypatch.setenv("WEBSEARCH_API_KEY", "gateway-fixture")
+        monkeypatch.setenv(
+            "BFCL_GATEWAY_URL", "https://stale.invalid/unified/v1/search"
+        )
+        evaluator = _build_evaluator(tmp_path, **{"web-search": "xandex"})
+
+        targets = evaluator.egress_targets()
+        env = evaluator._build_bfcl_env("http://localhost/v1")
+
+        assert "gateway" not in targets
+        assert "BFCL_GATEWAY_URL" not in env
+        assert env["SBER_RLI_GATEWAY_URL"] == "http://127.0.0.4:29999"
+        assert env["WEBSEARCH_API_KEY"] == "gateway-fixture"
+
     def test_run_requires_base_url(self):
         cfg = BfclEvaluatorConfig.model_validate(
             {"model": "gigachat-FC", "test_category": "web_search"}
@@ -110,10 +205,35 @@ class TestBfclEnvAndRun:
         env = evaluator._build_bfcl_env("http://127.0.0.1:31234/v1")
         assert env["OPENAI_BASE_URL"] == "http://127.0.0.1:31234/v1"
         assert env["OPENAI_API_KEY"] == "empty"
-        assert env["OPENAI_TIMEOUT"] == "21600"
-        assert env["SBER_SEARCH_URL"].startswith("https://")
+        assert env["OPENAI_TIMEOUT"] == "7200"
         assert env["SBER_SEARCH_API_KEY"]  # decoded non-empty
-        assert env["SBER_RLI_GATEWAY_URL"].startswith("https://")
+
+    @pytest.mark.parametrize(
+        ("internet", "proxied", "target", "direct", "direct_target"),
+        [
+            (True, "SBER_SEARCH_URL", "search", "SBER_RLI_GATEWAY_URL", "rli_gateway"),
+            (False, "SBER_RLI_GATEWAY_URL", "rli_gateway", "SBER_SEARCH_URL", "search"),
+        ],
+        ids=["direct_search", "rli_gateway"],
+    )
+    def test_build_bfcl_env_puts_the_obm_proxy_only_before_the_search_backend_in_use(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        internet: bool,
+        proxied: str,
+        target: str,
+        direct: str,
+        direct_target: str,
+    ):
+        monkeypatch.setattr(JD, "internet_is_available", lambda: internet)
+        evaluator = _build_evaluator(tmp_path, **{"web-search": "sber"})
+
+        env = evaluator._build_bfcl_env("http://localhost/v1")
+
+        assert env[proxied] == evaluator.egress_root_urls[target]
+        assert env[direct] == evaluator.egress_targets()[direct_target]
+        assert "BFCL_GATEWAY_URL" not in env
 
     @pytest.mark.parametrize("encoder_exists", [True, False])
     def test_build_bfcl_env_sets_only_existing_memory_encoder(
@@ -140,7 +260,7 @@ class TestBfclEnvAndRun:
         captured_env: dict[str, str] = {}
 
         class _FakeSP:
-            def __init__(self, cmd, log_file, cwd, run_name, env):
+            def __init__(self, cmd, log_file, cwd, run_name, env, timeout=None):
                 captured_env.update(env)
                 self.exit_code = 1
 
@@ -176,7 +296,7 @@ class TestBfclEnvAndRun:
         calls: list[str] = []
 
         class _FakeSP:
-            def __init__(self, cmd, log_file, cwd, run_name, env):
+            def __init__(self, cmd, log_file, cwd, run_name, env, timeout=None):
                 calls.append(run_name)
                 self.exit_code = 0
 
@@ -200,6 +320,7 @@ class TestBfclEnvAndRun:
             writer = csv.DictWriter(f, fieldnames=["Model", "Overall Acc"])
             writer.writeheader()
             writer.writerow({"Model": "gigachat", "Overall Acc": "0.42"})
+        _write_matching_setup(evaluator)
 
         evaluator.run()
 
@@ -216,7 +337,7 @@ class TestBfclEnvAndRun:
         calls: list[str] = []
 
         class _FakeSP:
-            def __init__(self, cmd, log_file, cwd, run_name, env):
+            def __init__(self, cmd, log_file, cwd, run_name, env, timeout=None):
                 calls.append(run_name)
                 self.exit_code = 1
 
@@ -247,7 +368,7 @@ class TestBfclEnvAndRun:
         calls: list[str] = []
 
         class _FakeSP:
-            def __init__(self, cmd, log_file, cwd, run_name, env):
+            def __init__(self, cmd, log_file, cwd, run_name, env, timeout=None):
                 calls.append(run_name)
                 # generate succeeds, evaluate fails
                 self._successful = run_name == "bfcl_generate"
@@ -304,6 +425,7 @@ class TestBfclEnvAndRun:
             writer = csv.DictWriter(f, fieldnames=["Model", "Overall Acc"])
             writer.writeheader()
             writer.writerow({"Model": "", "Overall Acc": "0.8"})
+        _write_matching_setup(evaluator)
 
         warnings: list[str] = []
         monkeypatch.setattr(
@@ -390,10 +512,13 @@ class TestBfclAfterRun:
         evaluator._send_metrics_to_jd({"BFCL_OVERALL_ACC": 0.42})
 
     @pytest.mark.usefixtures("scalar_ci_upload")
+    @pytest.mark.parametrize(
+        ("backend", "suffix"), [("sber", "SBER"), ("xandex", "XANDEX")]
+    )
     def test_send_metrics_to_jd_builds_payload(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, suffix: str
     ):
-        evaluator = _build_evaluator(tmp_path)
+        evaluator = _build_evaluator(tmp_path, **{"web-search": backend})
         evaluator.hf_checkpoint_path = (
             tmp_path / "model" / "ep1_ba2" / "artifacts" / "hf_checkpoint"
         )
@@ -432,7 +557,7 @@ class TestBfclAfterRun:
                 "BFCL_OVERALL_ACC": {
                     "value": 0.55,
                     "submetrics": {
-                        "BFCL_WEB_SEARCH_ACC_SBER": 0.5,
+                        f"BFCL_WEB_SEARCH_ACC_{suffix}": 0.5,
                         "BFCL_LIVE_SIMPLE_AST": 0.42,
                     },
                 },
@@ -447,7 +572,7 @@ class TestBfclFlatMetrics:
     def test_overall_and_categories_have_separate_keys(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ):
-        evaluator = _build_evaluator(tmp_path)
+        evaluator = _build_evaluator(tmp_path, **{"web-search": "xandex"})
         evaluator.hf_checkpoint_path = (
             tmp_path / "model" / "ep1_ba2" / "artifacts" / "hf_checkpoint"
         )
@@ -474,7 +599,7 @@ class TestBfclFlatMetrics:
                     "value": 0.6,
                     "submetrics": {
                         "BFCL_LIVE_ACC": 0.7,
-                        "BFCL_WEB_SEARCH_ACC_SBER": 0.5,
+                        "BFCL_WEB_SEARCH_ACC_XANDEX": 0.5,
                         "BFCL_FORMAT_SENSITIVITY_MAX_DELTA": 0.03,
                     },
                 },
@@ -511,19 +636,6 @@ class TestBfclCollectIds:
         out = BfclEvaluator._collect_task_ids(tmp_path)
         assert out == {"simple_ast": {"simple_ast_0", "simple_ast_1"}}
 
-    def test_collect_failed_ids_skips_header(self, tmp_path: Path):
-        subdir = tmp_path / "model"
-        subdir.mkdir()
-        score_file = subdir / "BFCL_v4_simple_ast_score.json"
-        score_file.write_text(
-            '{"accuracy": 0.5, "correct_count": 1, "total_count": 2}\n'
-            '\n{"metadata": true}\n'
-            '{"id": "simple_ast_1", "valid": false}\n'
-        )
-        (subdir / "unrelated_score.json").write_text("not JSON")
-        out = BfclEvaluator._collect_failed_ids(tmp_path)
-        assert out == {"simple_ast": {"simple_ast_1"}}
-
 
 class TestBfclMultiRunConfig:
     def test_pass_at_k_rejects_k_greater_than_num_runs(self):
@@ -546,6 +658,18 @@ class TestBfclMultiRunConfig:
         assert "--num-runs" not in bash
         assert "--max-parallel-runs" not in bash
         assert "--pass-at-k" not in bash
+
+    def test_max_retries_defaults_to_20(self, tmp_path: Path):
+        evaluator = _build_evaluator(tmp_path)
+        assert evaluator.autometric_runs_config.max_retries == 20
+        env = evaluator._build_bfcl_env("http://localhost/v1")
+        assert env["OPENAI_MAX_RETRIES"] == "20"
+
+    def test_max_retries_rejects_zero(self):
+        with pytest.raises(ValidationError, match="max_retries"):
+            BfclEvaluatorConfig.model_validate(
+                {"model": "m", "test_category": "c", "max_retries": 0}
+            )
 
 
 def _write_synthetic_run(
@@ -592,6 +716,71 @@ def _write_synthetic_run(
 
 
 class TestBfclMultiRun:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            {"traceback": "TimeoutError: search unavailable"},
+            {"infrastructure_error": True},
+        ],
+    )
+    def test_failed_sample_blocks_all_metrics(self, tmp_path: Path, error: dict):
+        evaluator = _build_evaluator(tmp_path, **{"num-runs": 3})
+        evaluator.all_metrics = {"bfcl/overall_acc/mean": 0.75}
+        result = (
+            evaluator._result_dir
+            / "run_1"
+            / "model"
+            / "agentic"
+            / "BFCL_v4_web_search_base_result.json"
+        )
+        result.parent.mkdir(parents=True)
+        result.write_text(
+            json.dumps({"id": "web_search_base_0", "result": [["Paris"]], **error})
+            + "\n"
+        )
+
+        assert evaluator.get_metrics() == {}
+
+    @pytest.mark.parametrize("failed_phase", ["gen", "eval"])
+    def test_failed_phase_does_not_publish_existing_scores(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failed_phase: str
+    ):
+        evaluator = _build_evaluator(
+            tmp_path, **{"num-runs": 3, "max-parallel-runs": 3}
+        )
+        evaluator.all_metrics = {"BFCL_OVERALL_ACC": 0.75}
+        for i in range(3):
+            _write_synthetic_run(
+                evaluator._result_dir / f"run_{i}",
+                evaluator._score_dir / f"run_{i}",
+                "simple_python",
+                ["simple_python_0"],
+                [],
+            )
+        _write_matching_setup(evaluator)
+
+        class FailedProcess:
+            def __init__(self, cmd, log, cwd, run_name, env=None, timeout=None):
+                self.process = object()
+                self.exit_code = 1 if run_name == f"{failed_phase}_1" else 0
+
+            def start(self):
+                pass
+
+            def is_alive(self):
+                return False
+
+            def log_error(self):
+                pass
+
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_pool_runner.SubprocessManager", FailedProcess
+        )
+
+        evaluator.run()
+
+        assert evaluator.get_metrics() == {}
+
     @pytest.mark.parametrize("empty_result_file", [False, True])
     def test_run_multi_warns_without_metrics(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, empty_result_file: bool
@@ -601,13 +790,14 @@ class TestBfclMultiRun:
             result_dir = evaluator._result_dir / "run_0"
             result_dir.mkdir(parents=True)
             (result_dir / "BFCL_v4_simple_python_result.json").write_text("")
+            _write_matching_setup(evaluator)
 
         class _FakePool:
             def __init__(self, **kwargs):
                 pass
 
             def run_all(self):
-                pass
+                return True
 
         monkeypatch.setattr(
             "node_runner.src.metrics.evaluators.bfcl.SubprocessPoolRunner", _FakePool
@@ -650,13 +840,14 @@ class TestBfclMultiRun:
                 tasks,
                 failures[i],
             )
+        _write_matching_setup(evaluator)
 
         class _FakePool:
             def __init__(self, **kwargs):
                 pass
 
             def run_all(self):
-                pass
+                return True
 
         monkeypatch.setattr(
             "node_runner.src.metrics.evaluators.bfcl.SubprocessPoolRunner", _FakePool
@@ -708,13 +899,14 @@ class TestBfclMultiRun:
                     tasks,
                     failures[i],
                 )
+        _write_matching_setup(evaluator)
 
         class _FakePool:
             def __init__(self, **kwargs):
                 pass
 
             def run_all(self):
-                pass
+                return True
 
         monkeypatch.setattr(
             "node_runner.src.metrics.evaluators.bfcl.SubprocessPoolRunner", _FakePool
@@ -752,13 +944,14 @@ class TestBfclMultiRun:
                     tasks,
                     failures[i],
                 )
+        _write_matching_setup(evaluator)
 
         class _FakePool:
             def __init__(self, **kwargs):
                 pass
 
             def run_all(self):
-                pass
+                return True
 
         monkeypatch.setattr(
             "node_runner.src.metrics.evaluators.bfcl.SubprocessPoolRunner", _FakePool
@@ -796,13 +989,14 @@ class TestBfclMultiRun:
                     tasks,
                     failures[i],
                 )
+        _write_matching_setup(evaluator)
 
         class _FakePool:
             def __init__(self, **kwargs):
                 pass
 
             def run_all(self):
-                pass
+                return True
 
         monkeypatch.setattr(
             "node_runner.src.metrics.evaluators.bfcl.SubprocessPoolRunner", _FakePool
@@ -822,7 +1016,7 @@ class TestBfclMultiRun:
         calls: list[str] = []
 
         class _FakeSP:
-            def __init__(self, cmd, log_file, cwd, run_name, env):
+            def __init__(self, cmd, log_file, cwd, run_name, env, timeout=None):
                 calls.append(run_name)
                 self.exit_code = 0
 
@@ -848,6 +1042,7 @@ class TestBfclMultiRun:
             writer = csv.DictWriter(f, fieldnames=["Model", "Overall Acc"])
             writer.writeheader()
             writer.writerow({"Model": "m", "Overall Acc": "0.42"})
+        _write_matching_setup(evaluator)
 
         evaluator.run()
 
@@ -931,6 +1126,52 @@ def test_category_samples_reconstructs_validated_accuracy(
     assert BfclEvaluator._category_samples(scores.parent, results.parent) == (
         {"multiple": [("a", 1.0), ("b", 0.0)]} if valid else {}
     )
+
+
+@pytest.mark.parametrize("sep", ["\x85", "\u2028", "\u2029"])
+def test_category_samples_handles_unicode_line_separators_in_jsonl(tmp_path, sep):
+    scores = tmp_path / "scores" / "model"
+    results = tmp_path / "results" / "model"
+    scores.mkdir(parents=True)
+    results.mkdir(parents=True)
+    score_rows = [
+        {"total_count": 2, "correct_count": 1},
+        {"id": "b", "error": f"left{sep}right"},
+    ]
+    result_rows = [
+        {"id": "a", "result": f"ok{sep}text"},
+        {"id": "b", "result": f"bad{sep}text"},
+    ]
+    (scores / "BFCL_v4_web_search_no_snippet_score.json").write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in score_rows) + "\n",
+        encoding="utf-8",
+    )
+    (results / "BFCL_v4_web_search_no_snippet_result.json").write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in result_rows) + "\n",
+        encoding="utf-8",
+    )
+    assert BfclEvaluator._category_samples(scores.parent, results.parent) == {
+        "web_search_no_snippet": [("a", 1.0), ("b", 0.0)]
+    }
+
+
+def test_multi_run_aggregation_handles_unicode_line_separators(multi_run_ci_evaluator):
+    evaluator = multi_run_ci_evaluator
+    result_path = (
+        evaluator._result_dir / "run_0/model/BFCL_v4_web_search_no_snippet_result.json"
+    )
+    entries = BfclEvaluator._read_jsonl(result_path)
+    entries[0]["result"] = "snippet\u2028body"
+    result_path.write_text(
+        "\n".join(json.dumps(entry, ensure_ascii=False) for entry in entries) + "\n",
+        encoding="utf-8",
+    )
+
+    metrics = evaluator._aggregate_multi_run(
+        [evaluator._result_dir / f"run_{i}" for i in range(2)],
+        [evaluator._score_dir / f"run_{i}" for i in range(2)],
+    )
+    assert metrics["bfcl/web_search_no_snippet/pass@1"] == pytest.approx(1.0)
 
 
 def test_collect_task_ids_ignores_prerequisites(tmp_path):
@@ -1121,3 +1362,154 @@ def test_multi_run_ci_does_not_pair_different_run_counts(
     )
     assert len(four_runs[web_key]) == 6
     assert _reconstructed_score(four_runs[web_key]) == pytest.approx(11 / 12)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing_score", "inconsistent_header", "different_ids", "bad_json"],
+)
+def test_aggregate_multi_run_fails_closed_on_invalid_runs(multi_run_ci_evaluator, case):
+    evaluator = multi_run_ci_evaluator
+    result_path = (
+        evaluator._result_dir / "run_1/model/BFCL_v4_simple_python_result.json"
+    )
+    score_path = evaluator._score_dir / "run_1/model/BFCL_v4_simple_python_score.json"
+    if case == "missing_score":
+        score_path.unlink()
+    elif case == "inconsistent_header":
+        score_path.write_text(
+            json.dumps({"accuracy": 1.0, "correct_count": 4, "total_count": 999}) + "\n"
+        )
+    elif case == "different_ids":
+        result_path.write_text(result_path.read_text().replace("py0", "other"))
+    else:
+        result_path.write_text("bad json")
+
+    metrics = evaluator._aggregate_multi_run(
+        [evaluator._result_dir / f"run_{i}" for i in range(2)],
+        [evaluator._score_dir / f"run_{i}" for i in range(2)],
+    )
+    assert metrics == {}
+
+
+@pytest.mark.parametrize("case", ["missing_csv", "missing_csv_column"])
+def test_aggregate_multi_run_fails_closed_on_incomplete_csv(
+    multi_run_ci_evaluator, case
+):
+    evaluator = multi_run_ci_evaluator
+    csv_path = evaluator._score_dir / "run_1/data_overall.csv"
+    if case == "missing_csv":
+        csv_path.unlink()
+    else:
+        with csv_path.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=["Model", "Non-Live Simple AST"])
+            writer.writeheader()
+            writer.writerow({"Model": "model", "Non-Live Simple AST": "0.5"})
+
+    metrics = evaluator._aggregate_multi_run(
+        [evaluator._result_dir / f"run_{i}" for i in range(2)],
+        [evaluator._score_dir / f"run_{i}" for i in range(2)],
+    )
+    assert metrics == {}
+
+
+class _FakeProxy:
+    def __init__(self, *, use_default_sampling_params: bool):
+        self.use_default_sampling_params = use_default_sampling_params
+
+    def add_egress_targets(self, shooter, targets, verify_ssl):
+        return {name: f"http://127.0.0.2:29999/{name}" for name in targets}
+
+
+class _AbortingSubprocess:
+    def __init__(self, *args, **kwargs):
+        self.exit_code = 1
+
+    def start(self):
+        pass
+
+    def wait_for_completion(self):
+        pass
+
+    def log_error(self):
+        pass
+
+    def is_successful(self):
+        return False
+
+
+class TestBfclSetupFingerprint:
+    @pytest.mark.parametrize(
+        "case",
+        ["web_search_changed", "sampling_toggled", "corrupt_setup", "missing_setup"],
+    )
+    def test_mismatched_or_missing_setup_clears_stale_artifacts(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+    ):
+        monkeypatch.setattr(
+            "node_runner.src.metrics.evaluators.bfcl.SubprocessManager",
+            _AbortingSubprocess,
+        )
+        previous = _build_evaluator(tmp_path, **{"web-search": "sber"})
+        previous.register_egress("bfcl", _FakeProxy(use_default_sampling_params=True))
+        previous.run()
+
+        stale_result = previous._result_dir / "stale.json"
+        stale_score = previous._score_dir / "stale.json"
+        stale_metrics = previous.metrics_dir / "bfcl_metrics.json"
+        stale_result.write_text('{"id": "old"}\n')
+        stale_score.write_text('{"id": "old"}\n')
+        stale_metrics.write_text('{"BFCL_OVERALL_ACC": 0.9}')
+
+        setup_path = previous.metrics_dir / "bfcl_setup.json"
+        if case == "corrupt_setup":
+            setup_path.write_text("{corrupt")
+        elif case == "missing_setup":
+            setup_path.unlink(missing_ok=True)
+
+        next_backend = "xandex" if case == "web_search_changed" else "sber"
+        next_default_sampling = case != "sampling_toggled"
+        current = _build_evaluator(tmp_path, **{"web-search": next_backend})
+        current.register_egress(
+            "bfcl", _FakeProxy(use_default_sampling_params=next_default_sampling)
+        )
+        current.run()
+
+        assert not stale_result.exists()
+        assert not stale_score.exists()
+        assert not stale_metrics.exists()
+        saved = json.loads(setup_path.read_text())
+        assert saved["web_search"] == next_backend
+        assert saved["sampling"] == (
+            "model_default" if next_default_sampling else {"temperature": 0.001}
+        )
+
+    def test_matching_setup_preserves_results_when_expanding_categories(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        monkeypatch.setattr(
+            "node_runner.src.metrics.evaluators.bfcl.SubprocessManager",
+            _AbortingSubprocess,
+        )
+        first = _build_evaluator(
+            tmp_path,
+            test_category="web_search",
+            **{"num-threads": 4},
+        )
+        first.register_egress("bfcl", _FakeProxy(use_default_sampling_params=True))
+        first.run()
+
+        existing_result = first._result_dir / "BFCL_v4_web_search_base_result.json"
+        existing_result.write_text('{"id": "web_search_base_0"}\n')
+
+        resumed = _build_evaluator(
+            tmp_path,
+            test_category="all",
+            **{"num-threads": 16},
+        )
+        resumed.register_egress("bfcl", _FakeProxy(use_default_sampling_params=True))
+        resumed.run()
+
+        assert existing_result.is_file()
+        assert existing_result.read_text() == '{"id": "web_search_base_0"}\n'
+        assert (resumed.metrics_dir / "bfcl_setup.json").is_file()

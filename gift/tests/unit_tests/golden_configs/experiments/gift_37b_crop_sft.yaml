@@ -1,0 +1,2053 @@
+materialized_model:
+  __type__: model:gift_3_5
+  blocks: &mapping_cfdfb75a5c15c640
+    gdn_dense:
+      __type__: transformer_block:residual
+      attention: &attention_gdn_a2eebc2964a5c4d1
+        __type__: attention:gdn
+        allow_neg_eigval: false
+        ba_proj: null
+        conv_size: 4
+        dim: null
+        head_k_dim: 128
+        head_v_dim: 128
+        hidden_z_loss: null
+        init_role: null
+        mask_type: null
+        num_k_heads: 16
+        num_v_heads: 32
+        o_norm:
+          __type__: torchtitan.config.schema.models.common.norms.fused_gated_rmsnorm.FusedRMSNormGatedConfig
+          activation: GatedNormActivation.SIGMOID
+          eps: 1.0e-06
+          hidden_size: null
+          hidden_z_loss: null
+          init_role: null
+          param_init: null
+          sharding_config: null
+          zero_centered: false
+        o_norm_output_multiplier: 2.0
+        o_proj: null
+        param_init: null
+        qkv: null
+        sharding_config: null
+        z_proj: null
+      attention_norm: &norm_gated_rmsnorm_e2e37b80afda6d7d
+        __type__: norm:gated_rmsnorm
+        eps: 1.0e-06
+        gate_rank: 16
+        gating_weight: 2.0
+        hidden_z_loss: null
+        init_role: null
+        norm_backend: compile
+        normalized_shape: null
+        param_init: null
+        sharding_config: null
+        zero_centered: false
+      attn_residual_scale: null
+      dim: null
+      feed_forward: &feed_forward_swiglu_6f278dacb8ec6946
+        __type__: feed_forward:swiglu
+        dense_fused_swiglu_quant: true
+        dim: null
+        hidden_dim: 8192
+        hidden_z_loss: null
+        init_role: null
+        param_init: null
+        sharding_config: null
+        swiglu_limit: 10.0
+        use_shared_quantizer: false
+        w1: null
+        w2: null
+        w3: null
+      ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      ffn_residual_scale: null
+      hidden_z_loss: null
+      init_role: null
+      layer_id: null
+      moe: null
+      param_init: null
+      post_attn_norm: &norm_gated_rmsnorm_8c9c6f66871453ce
+        __type__: norm:gated_rmsnorm
+        eps: 1.0e-06
+        gate_rank: 16
+        gating_weight: 2.0
+        hidden_z_loss: null
+        init_role: null
+        norm_backend: compile
+        normalized_shape: null
+        param_init:
+          weight:
+            __type__: param_init:zeros
+        sharding_config: null
+        zero_centered: false
+      post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      sharding_config: null
+    gdn_first_moe:
+      __type__: transformer_block:residual
+      attention: *attention_gdn_a2eebc2964a5c4d1
+      attention_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      attn_residual_scale: null
+      dim: null
+      feed_forward: null
+      ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      ffn_residual_scale: null
+      hidden_z_loss: null
+      init_role: null
+      layer_id: null
+      moe:
+        __type__: moe:token_choice
+        experts: &GroupedExpertsConfig_5ffa43ac9d945bd0
+          __type__: torchtitan.config.schema.models.common.moe.experts.gmm.GroupedExpertsConfig
+          deep_gemm_num_sms: 116
+          dim: null
+          hidden_dim: 768
+          hidden_z_loss: null
+          init_role: null
+          num_experts: 192
+          param_init: null
+          score_before_experts: false
+          sharding_config: null
+          sparse_fused_swiglu_quant: true
+          swiglu_limit: 10.0
+          token_dispatcher: &token_dispatcher_hybridep_ec7680917fb3416a
+            __type__: token_dispatcher:hybridep
+            comm_stream: false
+            fuse_permute: true
+            non_blocking_capacity_factor: null
+            num_sms_combine: 16
+            num_sms_dispatch: 16
+            pad_multiple: 128
+            token_drop:
+              __type__: torchtitan.config.moe.TokenDropConfig
+              branchless_capacity_drop: false
+              drop_by_group_capacity: true
+              expert_capacity_factor: null
+              expert_capacity_tokens: 11008
+              strategy: fixed_capacity
+          use_float8_grouped_gemm: false
+          w1_hidden_z_loss_coef: 0.0
+          w3_hidden_z_loss_coef: 0.0
+        hidden_z_loss: null
+        init_role: null
+        load_balance_coeff: 0.0015
+        load_balance_strategy: adaptive
+        param_init: null
+        router: &TokenChoiceTopKRouterConfig_65c278ccd6dcb108
+          __type__: torchtitan.config.schema.models.common.moe.router.TokenChoiceTopKRouterConfig
+          _debug_force_first_group: false
+          _debug_force_load_balance: false
+          gate: null
+          hidden_z_loss: null
+          init_role: null
+          num_expert_groups: null
+          num_limited_groups: null
+          param_init: null
+          route_norm: true
+          route_scale: 2.5
+          score_func: ScoreFunc.SIGMOID
+          sharding_config: null
+          top_k: 8
+        router_aux_loss_coef: 0.0001
+        router_balance_without_prefix: false
+        router_z_loss_coef: 0.0
+        sharding_config: null
+        shared_experts: &feed_forward_swiglu_3242aec7a298d310
+          __type__: feed_forward:swiglu
+          dense_fused_swiglu_quant: true
+          dim: null
+          hidden_dim: 768
+          hidden_z_loss: null
+          init_role: null
+          param_init: null
+          sharding_config: null
+          swiglu_limit: 10.0
+          use_shared_quantizer: false
+          w1: null
+          w2: null
+          w3: null
+      param_init: null
+      post_attn_norm: *norm_gated_rmsnorm_8c9c6f66871453ce
+      post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      sharding_config: null
+    gdn_moe:
+      __type__: transformer_block:residual
+      attention: *attention_gdn_a2eebc2964a5c4d1
+      attention_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      attn_residual_scale: null
+      dim: null
+      feed_forward: null
+      ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      ffn_residual_scale: null
+      hidden_z_loss: null
+      init_role: null
+      layer_id: null
+      moe: &moe_token_choice_fa666e750da16cc9
+        __type__: moe:token_choice
+        experts: *GroupedExpertsConfig_5ffa43ac9d945bd0
+        hidden_z_loss: null
+        init_role: null
+        load_balance_coeff: 0.001
+        load_balance_strategy: adaptive
+        param_init: null
+        router: *TokenChoiceTopKRouterConfig_65c278ccd6dcb108
+        router_aux_loss_coef: 0.0001
+        router_balance_without_prefix: false
+        router_z_loss_coef: 0.0
+        sharding_config: null
+        shared_experts: *feed_forward_swiglu_3242aec7a298d310
+      param_init: null
+      post_attn_norm: *norm_gated_rmsnorm_8c9c6f66871453ce
+      post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      sharding_config: null
+    mla_last:
+      __type__: transformer_block:residual
+      attention: &attention_mla_57b08c62e1f3bed5
+        __type__: attention:mla
+        dim: null
+        gate: &SigmoidGateConfig_87b51692309221d5
+          __type__: torchtitan.config.schema.models.common.attention.softmax.gate.SigmoidGateConfig
+          gate_proj: null
+          hidden_z_loss: null
+          init_role: null
+          param_init: null
+          sharding_config: null
+        hidden_z_loss: null
+        init_role: null
+        inner_attention:
+          __type__: inner_attention:flash_varlen_fa3
+          hidden_z_loss: null
+          init_role: null
+          param_init: null
+          sharding_config: null
+          softcap: 1000.0
+          window_size:
+          - -1
+          - -1
+        kv_latent_hidden_z_loss_abs_zero_grad: 0
+        kv_latent_hidden_z_loss_coef: 0.0
+        kv_lora_rank: 512
+        kv_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+        mask_type: null
+        mscale: 1.0
+        n_heads: 32
+        param_init: null
+        q_latent_hidden_z_loss_abs_zero_grad: 0
+        q_latent_hidden_z_loss_coef: 0.0
+        q_lora_rank: 1536
+        q_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+        qk_nope_head_dim: 128
+        qk_rope_head_dim: 64
+        sharding_config: null
+        use_mla_scaling_factor: true
+        v_head_dim: 128
+        wkv_a: null
+        wkv_b: null
+        wo: null
+        wq: null
+        wq_a: null
+        wq_b: null
+        yarn_factor: null
+      attention_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      attn_residual_scale: null
+      dim: null
+      feed_forward: null
+      ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      ffn_residual_scale: null
+      hidden_z_loss: null
+      init_role: null
+      layer_id: null
+      moe: *moe_token_choice_fa666e750da16cc9
+      param_init: null
+      post_attn_norm: *norm_gated_rmsnorm_8c9c6f66871453ce
+      post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      sharding_config: null
+    mla_moe:
+      __type__: transformer_block:residual
+      attention:
+        __type__: attention:mla
+        dim: null
+        gate: *SigmoidGateConfig_87b51692309221d5
+        hidden_z_loss: null
+        init_role: null
+        inner_attention:
+          __type__: inner_attention:flash_varlen_fa3
+          hidden_z_loss: null
+          init_role: null
+          param_init: null
+          sharding_config: null
+          softcap: 0.0
+          window_size:
+          - -1
+          - -1
+        kv_latent_hidden_z_loss_abs_zero_grad: 0
+        kv_latent_hidden_z_loss_coef: 0.0
+        kv_lora_rank: 512
+        kv_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+        mask_type: null
+        mscale: 1.0
+        n_heads: 32
+        param_init: null
+        q_latent_hidden_z_loss_abs_zero_grad: 0
+        q_latent_hidden_z_loss_coef: 0.0
+        q_lora_rank: 1536
+        q_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+        qk_nope_head_dim: 128
+        qk_rope_head_dim: 64
+        sharding_config: null
+        use_mla_scaling_factor: true
+        v_head_dim: 128
+        wkv_a: null
+        wkv_b: null
+        wo: null
+        wq: null
+        wq_a: null
+        wq_b: null
+        yarn_factor: null
+      attention_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      attn_residual_scale: null
+      dim: null
+      feed_forward: null
+      ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      ffn_residual_scale: null
+      hidden_z_loss: null
+      init_role: null
+      layer_id: null
+      moe: *moe_token_choice_fa666e750da16cc9
+      param_init: null
+      post_attn_norm: *norm_gated_rmsnorm_8c9c6f66871453ce
+      post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      sharding_config: null
+    mtp:
+      __type__: transformer_block:residual
+      attention: *attention_mla_57b08c62e1f3bed5
+      attention_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      attn_residual_scale: null
+      dim: null
+      feed_forward: *feed_forward_swiglu_6f278dacb8ec6946
+      ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      ffn_residual_scale: null
+      hidden_z_loss: null
+      init_role: null
+      layer_id: null
+      moe: null
+      param_init: null
+      post_attn_norm: *norm_gated_rmsnorm_8c9c6f66871453ce
+      post_ffn_norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+      sharding_config: null
+  converters: []
+  dim: 2560
+  hidden_z_loss: null
+  hidden_z_loss_eps: 0.0
+  hidden_z_loss_patterns: &mapping_75d3dd3bb9494abc
+    layers.*.post_attn_norm:
+      __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+      abs_zero_grad: 0
+      coef: 1.0e-07
+      'on': input
+    layers.*.post_ffn_norm:
+      __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+      abs_zero_grad: 0
+      coef: 1.0e-07
+      'on': input
+    layers.11.attention.kv_latent:
+      __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+      abs_zero_grad: 0
+      coef: 1.0e-08
+      'on': output
+    mtp.layers.0.block.attention.kv_latent:
+      __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+      abs_zero_grad: 0
+      coef: 1.0e-08
+      'on': output
+  init: &InitPolicy_5f5caaa2f4147bec
+    __type__: torchtitan.config.schema.models.common.init_policy.InitPolicy
+    conv:
+      weight:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.1
+    embedding:
+      weight:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+    experts: &mapping_aced31dd6c5cc705
+      w13_E2FD:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+      w2_EDF:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+    gated_delta:
+      A_log:
+        __type__: param_init:gated_delta_a_log
+      dt_bias:
+        __type__: param_init:gated_delta_dt_bias
+    gated_norm:
+      gate_down_weight:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+      gate_up_weight:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+      weight:
+        __type__: param_init:norm_unit_scale
+    linear:
+      bias:
+        __type__: param_init:zeros
+      weight:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+    linear_out: null
+    lm_head: null
+    norm:
+      bias:
+        __type__: param_init:zeros
+      weight:
+        __type__: param_init:ones
+    o_norm:
+      weight:
+        __type__: param_init:norm_unit_scale
+    router_gate: &mapping_5cbffe42d432653c
+      bias:
+        __type__: param_init:zeros
+      weight:
+        __type__: param_init:renorm_keep_std
+        init:
+          __type__: param_init:normal
+          mean: 0.0
+          std: 0.01976423537605237
+    sinks: null
+  init_role: null
+  layers:
+  - __type__: transformer_block:residual
+    attention: &attention_gdn_68c1c262cf28fbc3
+      __type__: attention:gdn
+      allow_neg_eigval: false
+      ba_proj:
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 2560
+        init_role: linear
+        out_features: 64
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      conv_size: 4
+      dim: 2560
+      head_k_dim: 128
+      head_v_dim: 128
+      hidden_z_loss: null
+      init_role: gated_delta
+      mask_type: MaskType.BLOCK_CAUSAL
+      num_k_heads: 16
+      num_v_heads: 32
+      o_norm:
+        __type__: torchtitan.config.schema.models.common.norms.fused_gated_rmsnorm.FusedRMSNormGatedConfig
+        activation: GatedNormActivation.SIGMOID
+        eps: 1.0e-06
+        hidden_size: 128
+        hidden_z_loss: null
+        init_role: o_norm
+        param_init:
+          weight:
+            __type__: param_init:ones
+        sharding_config: null
+        zero_centered: false
+      o_norm_output_multiplier: 2.0
+      o_proj:
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 4096
+        init_role: linear
+        out_features: 2560
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      param_init:
+        A_log:
+          __type__: param_init:gated_delta_a_log
+        dt_bias:
+          __type__: param_init:gated_delta_dt_bias
+      qkv:
+        __type__: torchtitan.config.schema.models.common.attention.qkv.LinearAttnQKVConfig
+        conv:
+          __type__: torchtitan.config.schema.models.common.nn_modules.Conv1dConfig
+          bias: false
+          groups: 8192
+          hidden_z_loss: null
+          in_channels: 8192
+          init_role: conv
+          kernel_size: 4
+          out_channels: 8192
+          padding: 3
+          param_init:
+            weight:
+              __type__: param_init:normal
+              mean: 0.0
+              std: 0.1
+          sharding_config: null
+          stride: 1
+        eps: 1.0e-06
+        head_k_dim: 128
+        head_v_dim: 128
+        hidden_z_loss: null
+        init_role: ''
+        normalize_qk: true
+        num_k_heads: 16
+        num_v_heads: 32
+        param_init: null
+        qkv_proj: &linear_linear_5db07efefcc02e5f
+          __type__: linear:linear
+          bias: false
+          hidden_z_loss: null
+          in_features: 2560
+          init_role: linear
+          out_features: 8192
+          param_init:
+            bias:
+              __type__: param_init:zeros
+            weight:
+              __type__: param_init:normal
+              mean: 0.0
+              std: 0.006
+          sharding_config: null
+        sharding_config: null
+      sharding_config: null
+      z_proj: &linear_linear_7ea7e8e16711ed7f
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 2560
+        init_role: linear
+        out_features: 4096
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+    attention_norm: &norm_gated_rmsnorm_65c2cd92c9f13e07
+      __type__: norm:gated_rmsnorm
+      eps: 1.0e-06
+      gate_rank: 16
+      gating_weight: 2.0
+      hidden_z_loss: null
+      init_role: gated_norm
+      norm_backend: compile
+      normalized_shape: 2560
+      param_init: &mapping_7b0633b326b1037a
+        gate_down_weight:
+          __type__: param_init:normal
+          mean: 0.0
+          std: 0.006
+        gate_up_weight:
+          __type__: param_init:normal
+          mean: 0.0
+          std: 0.006
+        weight:
+          __type__: param_init:ones
+      sharding_config: null
+      zero_centered: false
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: &feed_forward_swiglu_c215e93aaaf2f509
+      __type__: feed_forward:swiglu
+      dense_fused_swiglu_quant: true
+      dim: 2560
+      hidden_dim: 8192
+      hidden_z_loss: null
+      init_role: ''
+      param_init: null
+      sharding_config: null
+      swiglu_limit: 10.0
+      use_shared_quantizer: false
+      w1: *linear_linear_5db07efefcc02e5f
+      w2:
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 8192
+        init_role: linear_out
+        out_features: 2560
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      w3:
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 2560
+        init_role: linear_out
+        out_features: 8192
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 0
+    moe: null
+    param_init: null
+    post_attn_norm: &norm_gated_rmsnorm_da61070650409a45
+      __type__: norm:gated_rmsnorm
+      eps: 1.0e-06
+      gate_rank: 16
+      gating_weight: 2.0
+      hidden_z_loss:
+        __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+        abs_zero_grad: 0
+        coef: 1.0e-07
+        'on': input
+      init_role: gated_norm
+      norm_backend: compile
+      normalized_shape: 2560
+      param_init: &mapping_e4928c761bde0426
+        gate_down_weight:
+          __type__: param_init:normal
+          mean: 0.0
+          std: 0.006
+        gate_up_weight:
+          __type__: param_init:normal
+          mean: 0.0
+          std: 0.006
+        weight:
+          __type__: param_init:zeros
+      sharding_config: null
+      zero_centered: false
+    post_ffn_norm: &norm_gated_rmsnorm_f722b01887e763a0
+      __type__: norm:gated_rmsnorm
+      eps: 1.0e-06
+      gate_rank: 16
+      gating_weight: 2.0
+      hidden_z_loss:
+        __type__: torchtitan.config.schema.models.common.regularization.HiddenZLoss
+        abs_zero_grad: 0
+        coef: 1.0e-07
+        'on': input
+      init_role: gated_norm
+      norm_backend: compile
+      normalized_shape: 2560
+      param_init: *mapping_7b0633b326b1037a
+      sharding_config: null
+      zero_centered: false
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 1
+    moe:
+      __type__: moe:token_choice
+      experts: &GroupedExpertsConfig_08b6f59a3c3a79f6
+        __type__: torchtitan.config.schema.models.common.moe.experts.gmm.GroupedExpertsConfig
+        deep_gemm_num_sms: 116
+        dim: 2560
+        hidden_dim: 768
+        hidden_z_loss: null
+        init_role: experts
+        num_experts: 192
+        param_init: *mapping_aced31dd6c5cc705
+        score_before_experts: false
+        sharding_config: null
+        sparse_fused_swiglu_quant: true
+        swiglu_limit: 10.0
+        token_dispatcher: *token_dispatcher_hybridep_ec7680917fb3416a
+        use_float8_grouped_gemm: false
+        w1_hidden_z_loss_coef: 0.0
+        w3_hidden_z_loss_coef: 0.0
+      hidden_z_loss: null
+      init_role: ''
+      load_balance_coeff: 0.0015
+      load_balance_strategy: adaptive
+      param_init: null
+      router: &TokenChoiceTopKRouterConfig_84fa752cebbec5f8
+        __type__: torchtitan.config.schema.models.common.moe.router.TokenChoiceTopKRouterConfig
+        _debug_force_first_group: false
+        _debug_force_load_balance: false
+        gate:
+          __type__: linear:linear
+          bias: false
+          hidden_z_loss: null
+          in_features: 2560
+          init_role: router_gate
+          out_features: 192
+          param_init: *mapping_5cbffe42d432653c
+          sharding_config: null
+        hidden_z_loss: null
+        init_role: ''
+        num_expert_groups: null
+        num_limited_groups: null
+        param_init: null
+        route_norm: true
+        route_scale: 2.5
+        score_func: ScoreFunc.SIGMOID
+        sharding_config: null
+        top_k: 8
+      router_aux_loss_coef: 0.0001
+      router_balance_without_prefix: false
+      router_z_loss_coef: 0.0
+      sharding_config: null
+      shared_experts: &feed_forward_swiglu_d2b1916f77cb7b87
+        __type__: feed_forward:swiglu
+        dense_fused_swiglu_quant: true
+        dim: 2560
+        hidden_dim: 768
+        hidden_z_loss: null
+        init_role: ''
+        param_init: null
+        sharding_config: null
+        swiglu_limit: 10.0
+        use_shared_quantizer: false
+        w1:
+          __type__: linear:linear
+          bias: false
+          hidden_z_loss: null
+          in_features: 2560
+          init_role: linear
+          out_features: 768
+          param_init:
+            bias:
+              __type__: param_init:zeros
+            weight:
+              __type__: param_init:normal
+              mean: 0.0
+              std: 0.006
+          sharding_config: null
+        w2:
+          __type__: linear:linear
+          bias: false
+          hidden_z_loss: null
+          in_features: 768
+          init_role: linear_out
+          out_features: 2560
+          param_init:
+            bias:
+              __type__: param_init:zeros
+            weight:
+              __type__: param_init:normal
+              mean: 0.0
+              std: 0.006
+          sharding_config: null
+        w3:
+          __type__: linear:linear
+          bias: false
+          hidden_z_loss: null
+          in_features: 2560
+          init_role: linear_out
+          out_features: 768
+          param_init:
+            bias:
+              __type__: param_init:zeros
+            weight:
+              __type__: param_init:normal
+              mean: 0.0
+              std: 0.006
+          sharding_config: null
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 2
+    moe: &moe_token_choice_fa2dd5c7822d8927
+      __type__: moe:token_choice
+      experts: *GroupedExpertsConfig_08b6f59a3c3a79f6
+      hidden_z_loss: null
+      init_role: ''
+      load_balance_coeff: 0.001
+      load_balance_strategy: adaptive
+      param_init: null
+      router: *TokenChoiceTopKRouterConfig_84fa752cebbec5f8
+      router_aux_loss_coef: 0.0001
+      router_balance_without_prefix: false
+      router_z_loss_coef: 0.0
+      sharding_config: null
+      shared_experts: *feed_forward_swiglu_d2b1916f77cb7b87
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: &attention_mla_1f8ba78bd170b1bf
+      __type__: attention:mla
+      dim: 2560
+      gate: &SigmoidGateConfig_bf24b58bce5c2d43
+        __type__: torchtitan.config.schema.models.common.attention.softmax.gate.SigmoidGateConfig
+        gate_proj: *linear_linear_7ea7e8e16711ed7f
+        hidden_z_loss: null
+        init_role: ''
+        param_init: null
+        sharding_config: null
+      hidden_z_loss: null
+      init_role: ''
+      inner_attention:
+        __type__: inner_attention:flash_varlen_fa3
+        hidden_z_loss: null
+        init_role: ''
+        param_init: null
+        sharding_config: null
+        softcap: 0.0
+        window_size:
+        - -1
+        - -1
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
+      kv_latent_hidden_z_loss_coef: 0.0
+      kv_lora_rank: 512
+      kv_norm: &norm_gated_rmsnorm_f77ed3e9c5f34d33
+        __type__: norm:gated_rmsnorm
+        eps: 1.0e-06
+        gate_rank: 16
+        gating_weight: 2.0
+        hidden_z_loss: null
+        init_role: gated_norm
+        norm_backend: compile
+        normalized_shape: 512
+        param_init: *mapping_7b0633b326b1037a
+        sharding_config: null
+        zero_centered: false
+      mask_type: MaskType.BLOCK_CAUSAL
+      mscale: 1.0
+      n_heads: 32
+      param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
+      q_latent_hidden_z_loss_coef: 0.0
+      q_lora_rank: 1536
+      q_norm: &norm_gated_rmsnorm_ce88bb6c855ea148
+        __type__: norm:gated_rmsnorm
+        eps: 1.0e-06
+        gate_rank: 16
+        gating_weight: 2.0
+        hidden_z_loss: null
+        init_role: gated_norm
+        norm_backend: compile
+        normalized_shape: 1536
+        param_init: *mapping_7b0633b326b1037a
+        sharding_config: null
+        zero_centered: false
+      qk_nope_head_dim: 128
+      qk_rope_head_dim: 64
+      sharding_config: null
+      use_mla_scaling_factor: true
+      v_head_dim: 128
+      wkv_a: &linear_linear_99fbea7ba8193014
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 2560
+        init_role: linear
+        out_features: 576
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      wkv_b: &linear_linear_14fa4806bd3c2ffb
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 512
+        init_role: linear
+        out_features: 8192
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      wo: &linear_linear_2ee794fec803d409
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 4096
+        init_role: linear_out
+        out_features: 2560
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      wq: null
+      wq_a: &linear_linear_87f4fe9e96628114
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 2560
+        init_role: linear
+        out_features: 1536
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      wq_b: &linear_linear_30733112d8faaf64
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 1536
+        init_role: linear
+        out_features: 6144
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      yarn_factor: 32.0
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 3
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 4
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 5
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 6
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_mla_1f8ba78bd170b1bf
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 7
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 8
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 9
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: *attention_gdn_68c1c262cf28fbc3
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 10
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  - __type__: transformer_block:residual
+    attention: &attention_mla_ec9661e7b1c5b3d3
+      __type__: attention:mla
+      dim: 2560
+      gate: *SigmoidGateConfig_bf24b58bce5c2d43
+      hidden_z_loss: null
+      init_role: ''
+      inner_attention:
+        __type__: inner_attention:flash_varlen_fa3
+        hidden_z_loss: null
+        init_role: ''
+        param_init: null
+        sharding_config: null
+        softcap: 1000.0
+        window_size:
+        - -1
+        - -1
+      kv_latent_hidden_z_loss_abs_zero_grad: 0
+      kv_latent_hidden_z_loss_coef: 1.0e-08
+      kv_lora_rank: 512
+      kv_norm: *norm_gated_rmsnorm_f77ed3e9c5f34d33
+      mask_type: MaskType.BLOCK_CAUSAL
+      mscale: 1.0
+      n_heads: 32
+      param_init: null
+      q_latent_hidden_z_loss_abs_zero_grad: 0
+      q_latent_hidden_z_loss_coef: 0.0
+      q_lora_rank: 1536
+      q_norm: *norm_gated_rmsnorm_ce88bb6c855ea148
+      qk_nope_head_dim: 128
+      qk_rope_head_dim: 64
+      sharding_config: null
+      use_mla_scaling_factor: true
+      v_head_dim: 128
+      wkv_a: *linear_linear_99fbea7ba8193014
+      wkv_b: *linear_linear_14fa4806bd3c2ffb
+      wo: *linear_linear_2ee794fec803d409
+      wq: null
+      wq_a: *linear_linear_87f4fe9e96628114
+      wq_b: *linear_linear_30733112d8faaf64
+      yarn_factor: 32.0
+    attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    attn_residual_scale: null
+    dim: 2560
+    feed_forward: null
+    ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    ffn_residual_scale: null
+    hidden_z_loss: null
+    init_role: ''
+    layer_id: 11
+    moe: *moe_token_choice_fa2dd5c7822d8927
+    param_init: null
+    post_attn_norm: *norm_gated_rmsnorm_da61070650409a45
+    post_ffn_norm: *norm_gated_rmsnorm_f722b01887e763a0
+    sharding_config: null
+  lm_head:
+    __type__: linear:unembedding
+    bias: false
+    hidden_z_loss: null
+    in_features: 2560
+    init_role: lm_head
+    logit_softcap: 30.0
+    out_features: 128256
+    param_init:
+      bias:
+        __type__: param_init:zeros
+      weight:
+        __type__: param_init:zeros
+    sharding_config: null
+  mtp:
+    __type__: torchtitan.config.schema.models.common.decoder_blocks.mtp.MTPConfig
+    draft_input_postnorm: true
+    hidden_z_loss: null
+    init_role: ''
+    layers:
+    - __type__: torchtitan.config.schema.models.common.decoder_blocks.mtp.MTPBlockConfig
+      block:
+        __type__: transformer_block:residual
+        attention: *attention_mla_ec9661e7b1c5b3d3
+        attention_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+        attn_residual_scale: null
+        dim: 2560
+        feed_forward: *feed_forward_swiglu_c215e93aaaf2f509
+        ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+        ffn_residual_scale: null
+        hidden_z_loss: null
+        init_role: ''
+        layer_id: 12
+        moe: null
+        param_init: null
+        post_attn_norm:
+          __type__: norm:gated_rmsnorm
+          eps: 1.0e-06
+          gate_rank: 16
+          gating_weight: 2.0
+          hidden_z_loss: null
+          init_role: gated_norm
+          norm_backend: compile
+          normalized_shape: 2560
+          param_init: *mapping_e4928c761bde0426
+          sharding_config: null
+          zero_centered: false
+        post_ffn_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+        sharding_config: null
+      dim: 2560
+      final_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+      hidden_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+      hidden_z_loss: null
+      init_role: ''
+      input_proj:
+        __type__: linear:linear
+        bias: false
+        hidden_z_loss: null
+        in_features: 5120
+        init_role: linear
+        out_features: 2560
+        param_init:
+          bias:
+            __type__: param_init:zeros
+          weight:
+            __type__: param_init:normal
+            mean: 0.0
+            std: 0.006
+        sharding_config: null
+      param_init: null
+      sharding_config: null
+      token_norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+    param_init: null
+    sharding_config: null
+  norm: *norm_gated_rmsnorm_65c2cd92c9f13e07
+  param_init: null
+  rope:
+    __type__: rope:complex
+    cache_len: null
+    dim: 64
+    hidden_z_loss: null
+    init_role: ''
+    max_seq_len: 32768
+    param_init: null
+    scaling:
+      __type__: rope_scaling:yarn
+      beta_fast: 32.0
+      beta_slow: 1.0
+      original_seq_len: 32768
+      rope_factor: 32.0
+    sharding_config: null
+    theta: 100000.0
+  sharding_config: null
+  tok_embeddings:
+    __type__: torchtitan.config.schema.models.common.embeddings.token_embeddings.EmbeddingConfig
+    embedding_dim: 2560
+    hidden_z_loss: null
+    init_role: embedding
+    num_embeddings: 128256
+    padding_idx: null
+    param_init:
+      weight:
+        __type__: param_init:normal
+        mean: 0.0
+        std: 0.006
+    sharding_config: null
+    zero_padded_inputs: true
+  vocab_size: 128256
+model:
+  __type__: torchtitan.config.sections.ModelSection
+  config:
+    __type__: model:gift_3_5
+    blocks: *mapping_cfdfb75a5c15c640
+    converters: []
+    dim: 2560
+    hidden_z_loss: null
+    hidden_z_loss_eps: 0.0
+    hidden_z_loss_patterns: *mapping_75d3dd3bb9494abc
+    init: *InitPolicy_5f5caaa2f4147bec
+    init_role: null
+    layers:
+    - __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+      block: gdn_dense
+      cycle: null
+      repeat: 1
+    - __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+      block: gdn_first_moe
+      cycle: null
+      repeat: 1
+    - __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+      block: gdn_moe
+      cycle: null
+      repeat: 1
+    - &LayerGroupConfig_b27609801e62c866
+      __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+      block: mla_moe
+      cycle: null
+      repeat: 1
+    - &LayerGroupConfig_cc337ea1db1d0dce
+      __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+      block: gdn_moe
+      cycle: null
+      repeat: 3
+    - *LayerGroupConfig_b27609801e62c866
+    - *LayerGroupConfig_cc337ea1db1d0dce
+    - __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+      block: mla_last
+      cycle: null
+      repeat: 1
+    lm_head:
+      __type__: linear:unembedding
+      bias: false
+      hidden_z_loss: null
+      in_features: null
+      init_role: null
+      logit_softcap: 30.0
+      out_features: null
+      param_init:
+        weight:
+          __type__: param_init:zeros
+      sharding_config: null
+    mtp:
+      __type__: torchtitan.config.schema.models.common.decoder_blocks.mtp.MTPConfig
+      draft_input_postnorm: true
+      hidden_z_loss: null
+      init_role: null
+      layers:
+      - __type__: torchtitan.config.schema.models.common.decoder_blocks.layer_group.LayerGroupConfig
+        block: mtp
+        cycle: null
+        repeat: 1
+      param_init: null
+      sharding_config: null
+    norm: *norm_gated_rmsnorm_e2e37b80afda6d7d
+    param_init: null
+    rope:
+      __type__: rope:complex
+      cache_len: null
+      dim: 64
+      hidden_z_loss: null
+      init_role: null
+      max_seq_len: 32768
+      param_init: null
+      scaling:
+        __type__: rope_scaling:yarn
+        beta_fast: 32.0
+        beta_slow: 1.0
+        original_seq_len: 32768
+        rope_factor: 32.0
+      sharding_config: null
+      theta: 100000.0
+    sharding_config: null
+    tok_embeddings:
+      __type__: torchtitan.config.schema.models.common.embeddings.token_embeddings.EmbeddingConfig
+      embedding_dim: null
+      hidden_z_loss: null
+      init_role: null
+      num_embeddings: null
+      padding_idx: null
+      param_init: null
+      sharding_config: null
+      zero_padded_inputs: true
+    vocab_size: 128256
+  label: gift_37b_crop_sft
+trainer:
+  __type__: torchtitan.config.schema.trainer.TrainerConfig
+  activation_checkpoint:
+    __type__: torchtitan.config.configs.ActivationCheckpointConfig
+    debug: false
+    determinism_check: default
+    early_stop: false
+    memory_budget: 0.5
+    mode: full
+    per_op_sac_force_recompute_mm_shapes_by_fqns:
+    - moe.router.gate
+    preserve_rng_state: true
+    visualize_memory_budget_pareto: false
+  callbacks:
+    ema:
+      __type__: callback:ema
+      decay: 0.99
+      start_step: 400
+      update_period: 8
+      use_ema: true
+    monitoring:
+      __type__: callback:monitoring
+      debug_full_tensor: false
+      empty_cuda_cache_before_optimizer: true
+      log_interval: 25
+      sources:
+        data:
+          __type__: monitor source:data
+          emit_batch_stats: true
+        dispatcher:
+          __type__: monitor source:dispatcher
+          exclude_patterns: []
+          global_tokens_metrics: &sequence_9293bc5a195c2ec6
+          - &MetricConfig_7250ed14e2e05613
+            __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: sum
+            pipeline:
+            - &StatOpConfig_089d070965ad51c3
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: sum
+              p: null
+              q: null
+              threshold: null
+            reduce: &ReduceConfig_c8091b2592b441f4
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceConfig
+              group: null
+              mode: ReduceMode.online
+              op: ReduceOp.mean
+              stages: []
+            steps: []
+          - &MetricConfig_d2b05a7c27d6c677
+            __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: mean
+            pipeline:
+            - &StatOpConfig_d00ceb15065b035d
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: mean
+              p: null
+              q: null
+              threshold: null
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          - &MetricConfig_43b8d8f7bc799eb6
+            __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: max
+            pipeline:
+            - &StatOpConfig_89dbb7591c58a7f5
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: max
+              p: null
+              q: null
+              threshold: null
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          - &MetricConfig_22550f47a19a679c
+            __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: min
+            pipeline:
+            - &StatOpConfig_5acfc472d3a91f66
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: min
+              p: null
+              q: null
+              threshold: null
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          include_patterns: []
+          local_tokens_metrics: *sequence_9293bc5a195c2ec6
+          max_vio:
+          - __type__: torchtitan.config.schema.callbacks.sources.dispatcher_source.MaxVioConfig
+            level: MaxVioLevel.microbatch
+            name: experts_max_vio_microbatch_avg
+            window: MaxVioWindow.global_
+          - __type__: torchtitan.config.schema.callbacks.sources.dispatcher_source.MaxVioConfig
+            level: MaxVioLevel.batch
+            name: experts_max_vio_batch_avg
+            window: MaxVioWindow.global_
+          - __type__: torchtitan.config.schema.callbacks.sources.dispatcher_source.MaxVioConfig
+            level: MaxVioLevel.batch
+            name: experts_max_vio_batch_no_pad_avg
+            window: MaxVioWindow.no_pad
+          - __type__: torchtitan.config.schema.callbacks.sources.dispatcher_source.MaxVioConfig
+            level: MaxVioLevel.batch
+            name: experts_max_vio_batch_no_pad_no_prefix_avg
+            window: MaxVioWindow.no_pad_no_prefix
+          - __type__: torchtitan.config.schema.callbacks.sources.dispatcher_source.MaxVioConfig
+            level: MaxVioLevel.ep_group
+            name: ep_ranks_max_vio_microbatch_avg
+            window: MaxVioWindow.global_
+          model_level_leaf: dispatcher_sum
+          namespace: moe/token_dispatcher
+        modelling:
+          __type__: monitor source:modelling
+          axes:
+          - batch
+          - sequence
+          - hidden
+          capture_backward: true
+          capture_forward: true
+          capture_grad_inputs: false
+          capture_inputs: true
+          capture_swiglu_clips: true
+          exclude_patterns: []
+          include_patterns: []
+          metrics:
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: amax
+            pipeline: &sequence_04a34ab4a23db0ce
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: abs_max
+              p: null
+              q: null
+              threshold: null
+            reduce:
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceConfig
+              group: null
+              mode: ReduceMode.online
+              op: ReduceOp.mean
+              stages:
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
+                group: dp
+                op: ReduceOp.max
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
+                group: cp
+                op: ReduceOp.max
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: amean
+            pipeline: &sequence_3940212972d94d46
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: abs
+              p: null
+              q: null
+              threshold: null
+            - *StatOpConfig_d00ceb15065b035d
+            reduce: &ReduceConfig_656a4d08e9afb77f
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceConfig
+              group: null
+              mode: ReduceMode.online
+              op: ReduceOp.mean
+              stages:
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
+                group: dp
+                op: ReduceOp.mean
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
+                group: cp
+                op: ReduceOp.mean
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: rms
+            pipeline: &sequence_449e90f24d2e78db
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: rms
+              p: null
+              q: null
+              threshold: null
+            reduce: *ReduceConfig_656a4d08e9afb77f
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: finite_ratio
+            pipeline: &sequence_26ef5ea8e58178f5
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: finite_ratio
+              p: null
+              q: null
+              threshold: null
+            reduce: *ReduceConfig_656a4d08e9afb77f
+            steps: []
+          moe:
+            __type__: torchtitan.config.schema.callbacks.sources.modelling_source.MoECaptureConfig
+            bias_metrics:
+            - *MetricConfig_7250ed14e2e05613
+            - *MetricConfig_d2b05a7c27d6c677
+            - *MetricConfig_43b8d8f7bc799eb6
+            - *MetricConfig_22550f47a19a679c
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: std
+              pipeline: &sequence_54e76e436fe76b38
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                cmp: ThresholdCmp.gt
+                dim: null
+                minlength: null
+                op: std
+                p: null
+                q: null
+                threshold: null
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: max_min
+              pipeline:
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                cmp: ThresholdCmp.gt
+                dim: null
+                minlength: null
+                op: max_min
+                p: null
+                q: null
+                threshold: null
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            expert_weights: true
+            namespace: moe/expert_balancing
+            norm_metric_name: weights_l2norm
+            per_expert_tokens: true
+            score_metrics:
+            - &MetricConfig_8681a5043e62faa8
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: sum
+              pipeline: []
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps:
+              - &MetricStepConfig_37ec717c06078690
+                __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.reduce
+                reduce:
+                  __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
+                  group: loss
+                  op: ReduceOp.mean
+                stat: null
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.stat
+                reduce: null
+                stat: *StatOpConfig_089d070965ad51c3
+            - &MetricConfig_4266f66fe93dd350
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: mean
+              pipeline: []
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps:
+              - *MetricStepConfig_37ec717c06078690
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.stat
+                reduce: null
+                stat: *StatOpConfig_d00ceb15065b035d
+            - &MetricConfig_71cab99f6627a586
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: max
+              pipeline: []
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps:
+              - *MetricStepConfig_37ec717c06078690
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.stat
+                reduce: null
+                stat: *StatOpConfig_89dbb7591c58a7f5
+            - &MetricConfig_29b95a5e1ad7f6ed
+              __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: min
+              pipeline: []
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps:
+              - *MetricStepConfig_37ec717c06078690
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.stat
+                reduce: null
+                stat: *StatOpConfig_5acfc472d3a91f66
+            token_metrics:
+            - *MetricConfig_8681a5043e62faa8
+            - *MetricConfig_4266f66fe93dd350
+            - *MetricConfig_71cab99f6627a586
+            - *MetricConfig_29b95a5e1ad7f6ed
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: max_vio
+              pipeline: []
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps:
+              - *MetricStepConfig_37ec717c06078690
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.stat
+                reduce: null
+                stat:
+                  __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                  cmp: ThresholdCmp.gt
+                  dim: null
+                  minlength: null
+                  op: max_vio
+                  p: null
+                  q: null
+                  threshold: null
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: utilization
+              pipeline: []
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps:
+              - *MetricStepConfig_37ec717c06078690
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricStepConfig
+                kind: MetricStepKind.stat
+                reduce: null
+                stat:
+                  __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                  cmp: ThresholdCmp.gt
+                  dim: null
+                  minlength: null
+                  op: positive_ratio
+                  p: null
+                  q: null
+                  threshold: null
+            weight_spread:
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: norm_std
+              pipeline: *sequence_54e76e436fe76b38
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: norm_max_min_ratio
+              pipeline:
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                cmp: ThresholdCmp.gt
+                dim: null
+                minlength: null
+                op: max_min_ratio
+                p: null
+                q: null
+                threshold: null
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: norm_min_median_ratio
+              pipeline:
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                cmp: ThresholdCmp.gt
+                dim: null
+                minlength: null
+                op: min_median_ratio
+                p: null
+                q: null
+                threshold: null
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            weight_stats:
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: weights_amax
+              pipeline: *sequence_04a34ab4a23db0ce
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: weights_amean
+              pipeline: *sequence_3940212972d94d46
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+              dtensor_mode: DTensorMode.partial_stats
+              name: weights_l2norm
+              pipeline: &sequence_c2c157e6e5c7073a
+              - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+                cmp: ThresholdCmp.gt
+                dim: null
+                minlength: null
+                op: norm
+                p: null
+                q: null
+                threshold: null
+              reduce: *ReduceConfig_c8091b2592b441f4
+              steps: []
+          output: CaptureOutput.all_tensors
+          swiglu_clip_namespace: swiglu_clip
+        optimizer:
+          __type__: monitor source:optimizer
+          exclude_patterns: []
+          gradients: true
+          include_patterns: []
+          metrics:
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: abs_max
+            pipeline: *sequence_04a34ab4a23db0ce
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: finite_ratio
+            pipeline: *sequence_26ef5ea8e58178f5
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: l2_norm
+            pipeline: *sequence_c2c157e6e5c7073a
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: rms
+            pipeline: *sequence_449e90f24d2e78db
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
+            dtensor_mode: DTensorMode.partial_stats
+            name: nan_count
+            pipeline:
+            - __type__: torchtitan.config.schema.callbacks.metrics.sample.StatOpConfig
+              cmp: ThresholdCmp.gt
+              dim: null
+              minlength: null
+              op: nan_count
+              p: null
+              q: null
+              threshold: null
+            reduce: *ReduceConfig_c8091b2592b441f4
+            steps: []
+          optimizer_states: true
+          parameters: true
+          per_expert_metrics: false
+        trainer:
+          __type__: monitor source:trainer
+          include_parameter_lr_tags: true
+          log_lr: true
+          log_remaining_estimate: true
+          log_throughput: true
+          logits_module_pattern: lm_head$
+          remaining_estimate_skip_steps: 1
+          throughput_log_interval: 1
+          throughput_window_size: 10
+          topk_accuracy:
+          - 1
+          - 5
+          - 20
+      store:
+        __type__: torchtitan.config.schema.callbacks.metrics.stores.MetricStoreConfig
+        directory: monitoring_metrics
+        mode: StoreMode.none
+    system_metrics:
+      __type__: callback:system_monitor
+      host_log_interval: 25
+      memory_log_interval: 1
+    timers:
+      __type__: callback:timers_monitor
+      interval: 25
+      timers_threshold: 2
+  checkpoint:
+    __type__: checkpoint:default
+    async_mode: disabled
+    create_seed_checkpoint: false
+    ema_folder: ema_checkpoint
+    enable: true
+    enable_first_step_checkpoint: true
+    exclude_from_loading: []
+    export_dtype: float32
+    folder: checkpoint
+    hf_remote_code_dir: ''
+    initial_load_in_hf: false
+    initial_load_in_hf_quantized: false
+    initial_load_model_only: true
+    initial_load_path: null
+    interval: 100
+    keep_latest_k: 3
+    last_save_ema_model_also: false
+    last_save_in_hf: false
+    last_save_model_only: false
+    load_only: false
+    load_step: -1
+    save_in_hf: false
+  comm:
+    __type__: torchtitan.config.configs.CommConfig
+    init_timeout_seconds: 3600
+    mode: default
+    save_traces_file_prefix: rank_
+    save_traces_folder: comm_traces
+    trace_buf_size: 20000
+    train_timeout_seconds: 1800
+  compile:
+    __type__: torchtitan.config.configs.CompileConfig
+    backend: inductor
+    components:
+    - model
+    - loss
+    enable: true
+    recompile_limit: 64
+  dataloader:
+    __type__: dataloader:streaming_text
+    dataset:
+      __type__: torchtitan.config.schema.datasets.streaming.text.configs.StreamingTextDatasetConfig
+      batching_method: random
+      cache_limit: null
+      enable_syntax_aware_fim: false
+      epoch_size: null
+      fim_rates: null
+      legacy: true
+      ncn_multiplier: null
+      num_canonical_nodes: 1
+      partition_algo: orig
+      predownload: null
+      sampling_method: balanced
+      shuffle: false
+      shuffle_algo: py1br
+      shuffle_block_size: 262144
+      shuffle_seed: 131072
+      streams:
+      - __type__: torchtitan.config.schema.datasets.streaming.text.configs.TextStreamConfig
+        choose: null
+        download_retry: null
+        download_timeout: null
+        fim_rates: null
+        keep_zip: null
+        local: /workspace-SR008.nfs2/vkropotin/mr95-sft-10b-20261028/mds
+        name: ''
+        proportion: null
+        remote: null
+        repeat: null
+        split: ''
+        validate_hash: null
+    dataset_path: null
+    drop_last: true
+    infinite: true
+    labels_field: labels
+    logical_batch_size: 6
+    num_workers: 0
+    packed_sft: true
+    pad_token_id: 0
+    padding_multiple: 32768
+    persistent_workers: false
+    pin_memory: true
+    prefetch_factor: null
+    sft_mode: true
+    token_field: tokens
+    transforms_epoch: null
+  debug:
+    __type__: torchtitan.config.configs.DebugConfig
+    batch_invariant: false
+    detect_anomaly: false
+    deterministic: false
+    deterministic_warn_only: false
+    enable_structured_logging: true
+    moe_force_first_group: false
+    moe_force_load_balance: false
+    print_config: false
+    seed: 131072
+  dump_folder: ./outputs
+  fp8:
+    __type__: torchtitan.config.configs.FP8Config
+    deep_gemm_warmup_on_start: false
+    dense_fused_swiglu_quant: true
+    dense_include_linear_layers: .*\.(w1|w2|w3|wo|o_proj|qkv_proj|z_proj)$
+    dense_use_shared_quantizer: true
+    sparse_deep_gemm_num_sms: 116
+    sparse_fused_swiglu_quant: true
+    sparse_use_grouped_gemm: true
+  hf_assets_path: /workspace-SR008.nfs2/vkropotin/mr95-sft-10b-20261028/tokenizer_v5.1
+  loss:
+    __type__: loss:mtp
+    loss_weights:
+    - 0.1
+    num_chunks: 16
+    z_loss_eps: 0.0
+  lr_scheduler:
+    __type__: torchtitan.config.schema.components.lr_scheduler.LRSchedulersContainerConfig
+    decay_ratio: 0.0
+    decay_type: linear
+    min_lr_factor: 0.0
+    total_steps: 6000
+    warmup_start_factor: 0.0
+    warmup_steps: 333
+  metrics:
+    __type__: torchtitan.config.schema.components.metrics.MetricsProcessorConfig
+    disable_color_printing: false
+    enable_tensorboard: true
+    enable_wandb: false
+    log_freq: 1
+    save_for_all_ranks: false
+    save_tb_folder: tb
+    tb_folder_per_launch: false
+    tb_rotate_mib: 64
+  model_spec: null
+  optimizer:
+    __type__: optimizer:default
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-20
+    implementation: fused
+    lr: 2.82842712474619e-05
+    name: AdamW
+    param_groups: []
+    weight_decay: 0.0862670273047588
+  parallelism:
+    __type__: torchtitan.config.configs.ParallelismConfig
+    context_parallel_degree: 1
+    context_parallel_load_balancer: headtail
+    data_parallel_replicate_degree: 1
+    data_parallel_shard_degree: 8
+    disable_loss_parallel: false
+    enable_async_tensor_parallel: false
+    enable_fsdp_symm_mem: false
+    enable_sequence_parallel: true
+    expert_parallel_degree: 8
+    fsdp_backend: gfsdp2
+    fsdp_reshard_after_forward: default
+    full_dtensor: false
+    gfsdp_match_fsdp2_init: true
+    module_fqns_per_model_part: null
+    pipeline_parallel_balancing: layer_count
+    pipeline_parallel_degree: 1
+    pipeline_parallel_first_stage_less_layers: 1
+    pipeline_parallel_grad_reduce: 'off'
+    pipeline_parallel_last_stage_less_layers: 1
+    pipeline_parallel_layers_per_stage: null
+    pipeline_parallel_microbatch_size: 1
+    pipeline_parallel_module_costs_ms: {}
+    pipeline_parallel_num_stages_per_rank: null
+    pipeline_parallel_pool_recv_buffers: false
+    pipeline_parallel_schedule: 1F1B
+    pipeline_parallel_schedule_csv: ''
+    tensor_parallel_degree: 1
+  profiler:
+    __type__: torchtitan.config.schema.tools.profiler.ProfilerConfig
+    enable_memory_snapshot: false
+    enable_profiling: false
+    memory_end_step: 5
+    memory_start_step: 1
+    profile_all_ranks: false
+    profile_freq: 10
+    profiler_active: 1
+    profiler_repeat: null
+    profiler_skip_first: null
+    profiler_skip_first_wait: null
+    profiler_warmup: 3
+    save_memory_snapshot_folder: profiling/memory_snapshot
+    save_traces_folder: profiling/traces
+    trace_post_processor: null
+  tokenizer:
+    __type__: tokenizer:huggingface
+  training:
+    __type__: torchtitan.config.configs.TrainingConfig
+    dtype: float32
+    enable_cpu_offload: false
+    gc_debug: false
+    gc_freq: 50
+    global_batch_size: 48
+    local_batch_size: 1
+    max_norm: 1.0
+    mixed_precision_param: bfloat16
+    mixed_precision_reduce: float32
+    seq_len: 32768
+    steps: 6000
+  validator:
+    __type__: validator:default
+    dataloader:
+      __type__: dataloader:hf_text
+      dataset: c4_validation
+      dataset_path: null
+      infinite: false
+      num_workers: 0
+      persistent_workers: false
+      pin_memory: false
+      prefetch_factor: null
+    enable: false
+    freq: 10
+    steps: -1

@@ -48,15 +48,13 @@ def make_fwd_bwd_step(model, loss_fn):
     to thread its parameters/buffers as static graph inputs.
     """
 
-    def fwd_bwd_step(inputs, labels, global_valid_tokens, extra_inputs, extra_kwargs):
+    def fwd_bwd_step(inputs, labels, extra_inputs, extra_kwargs):
         pred = model(inputs, **extra_inputs, **extra_kwargs)
         # The loss function is not a submodule of the model, so
         # annotate_module_fqns won't tag it. Annotate it here so that
         # downstream passes (bucketing, SAC, kernel annotations) can
         # attribute loss nodes in the traced graph.
-        loss = annotate_fn({_MODULE_FQN: "loss"})(loss_fn)(
-            pred, labels, global_valid_tokens
-        )
+        loss = annotate_fn({_MODULE_FQN: "loss"})(loss_fn)(pred, labels)
         params = [
             p
             for _, p in model.named_parameters(remove_duplicate=False)
@@ -103,13 +101,11 @@ class GraphTrainer(Trainer):
         *,
         input_dict: dict[str, torch.Tensor],
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor,
     ) -> torch.Tensor:
         if not self.config.compile.enable or self.config.compile.mode != "aot_fx_trace":
             return super().forward_backward_step(
                 input_dict=input_dict,
                 labels=labels,
-                global_valid_tokens=global_valid_tokens,
             )
 
         assert len(self.model_parts) == 1
@@ -129,7 +125,6 @@ class GraphTrainer(Trainer):
             model,
             inputs,
             labels,
-            global_valid_tokens,
             params,
             extra_inputs,
             extra_kwargs,
@@ -168,7 +163,6 @@ class GraphTrainer(Trainer):
         model: nn.Module,
         inputs: torch.Tensor,
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor,
         params: list[torch.Tensor],
         extra_inputs: dict[str, torch.Tensor],
         extra_kwargs: dict[str, Any],
@@ -183,7 +177,6 @@ class GraphTrainer(Trainer):
                     self._traced_step = minimal_fx_tracer(fwd_bwd_fn, module=model)(
                         inputs,
                         labels,
-                        global_valid_tokens,
                         extra_inputs,
                         extra_kwargs,
                     )
@@ -205,7 +198,6 @@ class GraphTrainer(Trainer):
             outputs = run_traced(self._traced_step, module=model)(
                 inputs,
                 labels,
-                global_valid_tokens,
                 extra_inputs,
                 extra_kwargs,
             )

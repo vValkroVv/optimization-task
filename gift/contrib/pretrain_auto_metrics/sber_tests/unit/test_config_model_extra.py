@@ -6,14 +6,15 @@ import yaml
 from pydantic import ValidationError
 
 from node_runner.src.config_model import (
-    AutometricsConfig,
-    GlobalsConfig,
-    BfclEvaluatorConfig,
     DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE,
+    AutometricsConfig,
+    BfclEvaluatorConfig,
     DreddEvaluatorConfig,
     ExternalApiInferenceConfig,
     ForgeEvaluatorConfig,
     GigaMetricJudgedEvaluatorConfig,
+    GlobalsConfig,
+    HarborRliEvaluatorConfig,
     InferenceConfig,
     LmEvalPretrainTaskConfig,
     MeraTaskConfig,
@@ -131,13 +132,68 @@ class TestTau2EvaluatorConfig:
             _ = cfg.secondary_model_names
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use-pip-proxy": True},
+        {"use_pip_proxy": True},
+        {"benchmark-kwargs": {"use-pip-proxy": True}},
+        {"benchmark-kwargs": {"use_pip_proxy": True}},
+        {"agent-kwargs": {"enable_web_fetch": "true", "web_policy_path": "p"}},
+        {"agent-kwargs": {"enable_web_fetch": True}},
+        {"agent-kwargs": {"enable_web_fecth": True, "web_policy_path": "p"}},
+    ],
+)
+def test_harbor_web_fetch_checks_effective_network_config(overrides) -> None:
+    config = {
+        "benchmark": "swe-bench-verified",
+        "agent": "openhands",
+        "allow-internet-access": False,
+        "agent-kwargs": {"enable_web_fetch": True, "web_policy_path": "p"},
+    }
+    assert HarborRliEvaluatorConfig.model_validate(config).agent == "openhands"
+    with pytest.raises(ValidationError):
+        HarborRliEvaluatorConfig.model_validate(config | overrides)
+
+
+@pytest.mark.parametrize("key", ["use-pip-proxy", "use_pip_proxy"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_harbor_pip_proxy_is_canonicalized(key, nested, enabled) -> None:
+    value = {key: enabled}
+    config = {"benchmark": "swe-bench-verified"}
+    config.update({"benchmark-kwargs": value} if nested else value)
+
+    result = HarborRliEvaluatorConfig.model_validate(config)
+    assert result.use_pip_proxy is enabled
+    assert result.to_dict()["use-pip-proxy"] is enabled
+    assert "use_pip_proxy" not in result.to_dict()
+    assert not result.benchmark_kwargs
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use-pip-proxy": "false"},
+        {"use-pip-proxy": False, "use_pip_proxy": True},
+        {"use_pip_proxy": False, "benchmark-kwargs": {"use-pip-proxy": True}},
+        {"benchmark-kwargs": {"use-pip-proxy": False, "use_pip_proxy": True}},
+    ],
+)
+def test_harbor_rejects_invalid_or_duplicate_pip_proxy(overrides) -> None:
+    with pytest.raises(ValidationError):
+        HarborRliEvaluatorConfig.model_validate(
+            {"benchmark": "swe-bench-verified", **overrides}
+        )
+
+
 class TestNl2RepoEvaluatorConfig:
     def test_serializes_public_benchmark_fields(self) -> None:
         cfg = Nl2RepoEvaluatorConfig.model_validate(
             {
                 "pass_at_k": 3,
                 "n_tasks": 5,
-                "include_task_name": "aiofiles",
+                "task_name": "aiofiles",
                 "exclude_task_name": ["tqdm"],
                 "verifier_timeout": 1200,
                 "max_retries": 2,
@@ -466,6 +522,71 @@ class TestExternalApiInferenceConfigAuth:
             )
 
 
+class TestExternalApiTraceArgs:
+    def _args(self, **overrides) -> dict[str, str]:
+        cfg = ExternalApiInferenceConfig.model_validate(
+            {
+                "formatting": "openai",
+                "base_url": "https://api.example.com/v1",
+                "model": "gpt-4o-mini",
+                "api_key": "k3y",
+                **overrides,
+            }
+        )
+        return cfg.trace_args()
+
+    @pytest.mark.parametrize(
+        ("base_url", "expected"),
+        [
+            (
+                "https://user:pw@api.example.com:8443/giga/deploy-A/v1?token=abc",
+                "https://api.example.com:8443/giga/deploy-A",
+            ),
+            ("https://user:p@ss@[::1]:8080/giga/v1", "https://[::1]:8080/giga"),
+            ("https://api.example.com:80a0/v1", "https://api.example.com:80a0"),
+        ],
+    )
+    def test_the_url_keeps_the_deployment_path_but_not_the_credentials(
+        self, base_url: str, expected: str
+    ):
+        args = self._args(base_url=base_url)
+
+        assert args["base-url"] == expected
+        for secret in ("pw", "p@ss", "k3y", "abc"):
+            assert secret not in str(args)
+
+    def test_customization_values_are_in_the_dump_with_secrets_masked(self):
+        args = self._args(
+            request_customization={
+                "temperature": 0.1,
+                "model_options": {"preset": "web"},
+                "auth_token": "zzz",
+            },
+            max_concurrency=32,
+        )
+
+        assert args["engine"] == "external_api"
+        assert args["max-concurrency"] == "32"
+        assert args["request-customization.temperature"] == "0.1"
+        assert args["request-customization.model_options.preset"] == "web"
+        assert args["request-customization.auth_token"] == "***"
+        assert "zzz" not in str(args)
+
+    def test_deeply_nested_customization_still_names_every_key(self):
+        args = self._args(
+            request_customization={
+                "extra_body": {"adapter": {"name": "lora", "hf_token": "deep"}},
+                "plugins": [{"api_key": "listed"}],
+            }
+        )
+
+        assert args["request-customization.extra_body.adapter.name"] == "lora"
+        assert args["request-customization.extra_body.adapter.hf_token"] == "***"
+        assert args["request-customization.plugins.0.api_key"] == "***"
+        for secret in ("deep", "listed"):
+            assert secret not in str(args)
+
+
 class TestNodeRunnerConfigApplyDefaultsBfclAndTau2:
     def test_apply_defaults_propagates_obm_proxy_port_to_bfcl_and_tau2(
         self, tmp_path: Path
@@ -620,12 +741,12 @@ class TestNodeRunnerApplyDefaultsForge:
 
 
 def _make_judged_cfg(**overrides) -> OpenaiObmJudgedEvaluatorConfig:
-    kwargs = dict(
-        obm_config="openai",
-        all=ObmAllConfig(tasks=["t"]),
-        judges={"ds1": "j-a"},
-        n_threads=8,
-    )
+    kwargs = {
+        "obm_config": "openai",
+        "all": ObmAllConfig(tasks=["t"]),
+        "judges": {"ds1": "j-a"},
+        "n_threads": 8,
+    }
     kwargs.update(overrides)
     return OpenaiObmJudgedEvaluatorConfig(**kwargs)
 
@@ -775,10 +896,10 @@ class TestObmJudgedMixinRunnerConfig:
             "base_url"
         ].startswith("http://127.0.0.1:")
         # Large default request timeout reaches both shooters.
-        assert rc["benchmark"]["runner"]["shooter"]["openai"]["api"]["timeout"] == 21600
+        assert rc["benchmark"]["runner"]["shooter"]["openai"]["api"]["timeout"] == 7200
         assert (
             rc["benchmark"]["runner"]["llm_judge_shooter"]["openai"]["api"]["timeout"]
-            == 21600
+            == 7200
         )
 
 
@@ -832,12 +953,12 @@ class TestBaseConfigContracts:
         assert cfg.to_dict() == {
             "judge": {
                 "model_name": "judge-v1",
-                "request_timeout": 21600,
+                "request_timeout": 7200,
                 "max_tokens": 16384,
                 "pam_mode": True,
             },
             "model": {
-                "request_timeout": 21600,
+                "request_timeout": 7200,
                 "api_base": "http://localhost:29999/v1",
             },
         }
@@ -978,7 +1099,9 @@ class TestAutometricsConfigValidation:
         with pytest.raises(ValueError, match="lm_eval.instruct requires"):
             _load_dumped_model(tmp_path, config)
 
-    @pytest.mark.parametrize("benchmark", ["harness-bench-lite", "harness-bench-medium"])
+    @pytest.mark.parametrize(
+        "benchmark", ["harness-bench-lite", "harness-bench-medium"]
+    )
     def test_harness_bench_requires_chat_formatting(self, benchmark):
         with pytest.raises(ValueError, match="harbor_rli"):
             self._build(
@@ -1100,8 +1223,8 @@ class TestAutometricsConfigValidation:
 
 
 def _make_gigametric_judged_cfg(**overrides) -> GigaMetricJudgedEvaluatorConfig:
-    kwargs = dict(
-        validation_config={
+    kwargs = {
+        "validation_config": {
             "benchmarks": {"hle": {"name": "hle-adapter"}},
             "models": [
                 {
@@ -1111,10 +1234,10 @@ def _make_gigametric_judged_cfg(**overrides) -> GigaMetricJudgedEvaluatorConfig:
                 }
             ],
         },
-        base_dir="/tmp/gigametric_runs",
-        local_model_id="local",
-        judges={"judge-a": ["hle"]},
-    )
+        "base_dir": "/tmp/gigametric_runs",
+        "local_model_id": "local",
+        "judges": {"judge-a": ["hle"]},
+    }
     kwargs.update(overrides)
     return GigaMetricJudgedEvaluatorConfig(**kwargs)
 
@@ -1216,7 +1339,7 @@ class TestGigaMetricJudgedJudgeLlmConfig:
             "api_key": "not-needed",
             "max_retries": 20,
             "retry_wait_sec": 10,
-            "parameters": {"timeout": 21600},
+            "parameters": {"timeout": 7200},
         }
         assert parameters["num_trials"] == 1
         assert entry["parameters"]["user_llm_config"] == external_user
@@ -1247,7 +1370,7 @@ class TestGigaMetricJudgedJudgeLlmConfig:
         assert judge["api_url"] == "http://x:8000/v1"
         assert judge["model"] == "openai"
         assert judge["name"] == "judge-a"
-        assert judge["parameters"] == {"timeout": 21600}
+        assert judge["parameters"] == {"timeout": 7200}
 
 
 class TestNodeRunnerConfigGigaMetricJudged:

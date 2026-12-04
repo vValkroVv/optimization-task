@@ -132,7 +132,10 @@ class Logger:
             cls.logger.addHandler(stream_handler)
 
         cls._assert_setup()
-        cls.logger.info("Logger initialized successfully")
+        pam_version = (
+            (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip()
+        )
+        cls.logger.info("PAM version: %s", pam_version)
 
     @classmethod
     def _clean_log_message(cls, message: str) -> str:

@@ -66,6 +66,13 @@ class MambaAttnBackendBase(AttentionBackend):
             forward_batch.mamba_cow_src_indices is not None
             and len(forward_batch.mamba_cow_src_indices) > 0
         ):
+            # COW reads all state layers before their normal per-layer load waits.
+            counter = self.req_to_token_pool.layer_transfer_counter
+            if counter is not None:
+                counter.wait_until(
+                    max(self.req_to_token_pool.mamba_map)
+                    - self.req_to_token_pool.start_layer
+                )
             ckpt_pool = getattr(self.req_to_token_pool, "mamba_ckpt_pool", None)
             if ckpt_pool is not None:
                 # int8 checkpoints: dequantize the cached state (src = int8 ckpt slot)
@@ -738,6 +745,11 @@ class HybridLinearAttnBackend(AttentionBackend):
         assert layer_id is not None, "either layer or layer_id must be provided"
         return layer_id in self.full_attn_layers
 
+    def dense_backend_for(self, layer_id: int) -> Optional[AttentionBackend]:
+        if self.dense_full_attn_backend is not None and layer_id in self.dense_full_layers:
+            return self.dense_full_attn_backend
+        return None
+
     def _full_attn_backend_for(
         self, layer: Optional[RadixAttention], layer_id: Optional[int] = None
     ) -> AttentionBackend:
@@ -745,9 +757,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         (dense) backend for dense_full_layers, else the (DSA) full_attn_backend."""
         if layer is not None:
             layer_id = layer.layer_id
-        if self.dense_full_attn_backend is not None and layer_id in self.dense_full_layers:
-            return self.dense_full_attn_backend
-        return self.full_attn_backend
+        dense_backend = self.dense_backend_for(layer_id)
+        return dense_backend if dense_backend is not None else self.full_attn_backend
 
     def init_forward_metadata_out_graph(
         self,

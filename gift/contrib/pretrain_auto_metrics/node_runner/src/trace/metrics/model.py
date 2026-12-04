@@ -192,9 +192,16 @@ NVIDIA_SMI_METRICS: dict[str, str] = {
 }
 
 
+EGRESS_DURATION = "pam_egress_request_duration_seconds"
+
+OBM_PROXY_METRICS: dict[str, MetricKind] = {
+    EGRESS_DURATION: "histogram",
+}
+
+
 @dataclass(frozen=True)
 class ScrapeTarget:
-    source: Literal["engine", "router"]
+    source: Literal["engine", "router", "obm_proxy"]
     endpoint: str
     url: str
 
@@ -204,7 +211,11 @@ class ScrapeTarget:
 
     @property
     def metrics(self) -> dict[str, MetricKind]:
-        return ENGINE_METRICS if self.source == "engine" else ROUTER_METRICS
+        if self.source == "engine":
+            return ENGINE_METRICS
+        if self.source == "router":
+            return ROUTER_METRICS
+        return OBM_PROXY_METRICS
 
 
 class MetricSample(BaseModel):
@@ -212,7 +223,7 @@ class MetricSample(BaseModel):
 
     log_profile: str
     model_name: Optional[str]
-    source: Literal["engine", "router", "nvidia_smi"]
+    source: Literal["engine", "router", "obm_proxy", "nvidia_smi"]
     endpoint: str
     metric: str
     kind: MetricKind

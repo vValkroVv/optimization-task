@@ -6,6 +6,8 @@ Bundle contents and layout: docs/config.md, "Reproducibility".
 import dataclasses
 import os
 import platform
+from pathlib import Path
+import re
 import secrets
 import shlex
 import sys
@@ -63,10 +65,16 @@ def write_yaml(data: Any, path: str) -> None:
 
 def collect_metadata(*, command: list[str], runtime: RuntimeInfo) -> dict[str, Any]:
     """Provenance for a run: code version, invocation, environment."""
+    hostname = platform.node()
+    cloud_job = re.fullmatch(
+        r"(lm-mpi-job-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+        r"-(?:mpimaster|mpiworker)-[0-9]+",
+        hostname,
+    )
     return {
         "config_version": CONFIG_VERSION,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "hostname": platform.node(),
+        "hostname": hostname,
         "python": platform.python_version(),
         "command": shlex.join(command),
         "argv": list(command),
@@ -84,30 +92,56 @@ def collect_metadata(*, command: list[str], runtime: RuntimeInfo) -> dict[str, A
             )
             if key in os.environ
         },
-        # imports.yaml records paths relative to this directory when shorter.
         "working_directory": os.getcwd(),
+        "job_id": os.environ.get("TORCHTITAN_JOB_ID")
+        or os.environ.get("SLURM_JOB_ID")
+        or (cloud_job[1] if cloud_job else None),
+        "cluster": os.environ.get("TORCHTITAN_CLUSTER")
+        or os.environ.get("SLURM_CLUSTER_NAME")
+        or os.environ.get("CLUSTER_NAME")
+        or os.environ.get("CLUSTER_KEY"),
+        "image": os.environ.get("TORCHTITAN_IMAGE")
+        or os.environ.get("CONTAINER_IMAGE")
+        or os.environ.get("JS_BASE_IMAGE"),
         "git": _get_git_info(),
         "packages": _get_package_versions(),
         "runtime": runtime.to_dict(),
     }
 
 
-def _get_git_info() -> dict[str, str]:
-    def run(*args: str) -> str:
+def _get_git_info() -> dict[str, Any]:
+    # Inspect the imported code, even when training was launched from elsewhere.
+    source_dir = Path(__file__).resolve().parent
+    errors = {}
+
+    def run(*args: str) -> str | None:
         try:
             return subprocess.check_output(
-                args, stderr=subprocess.DEVNULL, text=True, timeout=5
+                ("git", "--no-optional-locks", *args),
+                cwd=source_dir,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
             ).strip()
-        except (subprocess.SubprocessError, OSError):
-            return ""
+        except (subprocess.SubprocessError, OSError) as error:
+            errors[args[0]] = str(error)
+            return None
 
-    # A status killed by the timeout mid index refresh (slow NFS) would leave
-    # ``.git/index.lock`` behind; ``--no-optional-locks`` makes it read-only.
-    porcelain_status = run("git", "--no-optional-locks", "status", "--porcelain")
+    root = run("rev-parse", "--show-toplevel")
+    if root is None:
+        return {"commit": None, "branch": None, "dirty": "unknown", "errors": errors}
+    # Do not walk untracked output trees on a shared filesystem.
+    porcelain_status = run("status", "--porcelain", "--untracked-files=no")
     return {
-        "commit": run("git", "rev-parse", "HEAD"),
-        "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD"),
-        "dirty": "true" if porcelain_status else "false",
+        "root": root,
+        "commit": run("rev-parse", "HEAD"),
+        "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
+        "dirty": (
+            "unknown"
+            if porcelain_status is None
+            else str(bool(porcelain_status)).lower()
+        ),
+        "errors": errors,
     }
 
 
@@ -132,9 +166,6 @@ def _get_package_versions() -> dict[str, str]:
         except PackageNotFoundError:
             continue
     return package_versions
-
-
-LAUNCHES_DIR = "launches"
 
 
 def _model_section(value: dict[str, Any] | ModelSection) -> ModelSection:
@@ -187,12 +218,11 @@ def get_typed_document(
 
 
 def save_loaded_run_bundle(loaded: "LoadedConfig", *, logger: Any) -> str | None:
-    """Validate on every rank, then save launch provenance on rank zero.
+    """Validate on all ranks before PG init; rank 0 writes the bundle.
 
-    This runs before process-group initialization: failures stop the worker and
-    its launcher must terminate sibling workers, rather than using collectives.
+    On failure the launcher must terminate sibling workers.
     """
-    dest = os.path.join(loaded.trainer_config.dump_folder, "config")
+    dest = os.path.join(loaded.trainer_config.dump_folder, "profiling", "config")
     try:
         section = _model_section(loaded.source_document["model"])
         resolved = get_typed_document(
@@ -209,14 +239,10 @@ def save_loaded_run_bundle(loaded: "LoadedConfig", *, logger: Any) -> str | None
         if loaded.runtime.rank != 0:
             return None
         result = _write_run_bundle(
-            loaded.source_document,
             resolved,
             dest=dest,
             command=list(sys.orig_argv),
             runtime=loaded.runtime,
-            overrides=loaded.applied_overrides,
-            imports=loaded.import_graph.to_dict(),
-            preflight_report=loaded.preflight_report.to_dict(),
         )
     except (ConfigError, OSError) as error:
         logger.error("Cannot save run configuration: %s", error)
@@ -236,10 +262,10 @@ def save_run_bundle(
     imports: dict[str, Any] | None = None,
     preflight_report: dict[str, Any] | None = None,
 ) -> str:
-    """Write the reproducibility bundle; return ``<dest>/resolved_config.yaml``.
+    """Write the bundle; return ``<dest>/resolved_config.yaml``.
 
-    The round-trip check runs on the serialized text in memory: reading the
-    file back from disk could see another replica group's copy.
+    Check round-trip in memory to avoid replica write races. Legacy overrides,
+    imports and preflight_report arguments are accepted but not saved.
     """
     section = _model_section(source_document["model"])
     resolved_document = get_typed_document(trainer_config, section)
@@ -247,49 +273,51 @@ def save_run_bundle(
         trainer_config, source_document, resolved_document, dest, model_section=section
     )
     return _write_run_bundle(
-        source_document,
         resolved_document,
         dest=dest,
         command=command,
         runtime=runtime,
-        overrides=overrides,
-        imports=imports,
-        preflight_report=preflight_report,
     )
 
 
 def _write_run_bundle(
-    source_document,
     resolved_document,
     *,
     dest,
     command,
     runtime,
-    overrides=None,
-    imports=None,
-    preflight_report=None,
 ) -> str:
     """Write an already validated bundle; all ranks validate before rank zero calls it."""
 
     bundle_files: dict[str, Any] = {
         "resolved_config.yaml": resolved_document,
-        "source_config.yaml": source_document,
-        "overrides.yaml": overrides or {},
-        "imports.yaml": imports or {},
     }
-    if preflight_report is not None:
-        bundle_files["preflight_report.yaml"] = preflight_report
-    bundle_files["metadata.yaml"] = collect_metadata(command=command, runtime=runtime)
-
-    launch_dir = os.path.join(
-        dest,
-        LAUNCHES_DIR,
-        f"{time.strftime('%Y%m%d-%H%M%S')}-{platform.node()}-{secrets.token_hex(3)}",
-    )
-    os.makedirs(launch_dir)
-    for bundle_dir in (launch_dir, dest):
-        for file_name, file_content in bundle_files.items():
-            write_yaml(file_content, os.path.join(bundle_dir, file_name))
+    bundle_dir = os.path.abspath(dest)
+    os.makedirs(bundle_dir, exist_ok=True)
+    for obsolete in (
+        "source_config.yaml",
+        "overrides.yaml",
+        "imports.yaml",
+        "preflight_report.yaml",
+    ):
+        Path(bundle_dir, obsolete).unlink(missing_ok=True)
+    metadata = collect_metadata(command=command, runtime=runtime)
+    dump_folder = os.path.abspath(resolved_document["dump_folder"])
+    profiler = resolved_document["profiler"]
+    metadata["paths"] = {
+        "dump_folder": dump_folder,
+        "config_dir": bundle_dir,
+        "config": os.path.join(bundle_dir, "resolved_config.yaml"),
+        "traces": os.path.abspath(
+            os.path.join(dump_folder, profiler["save_traces_folder"])
+        ),
+        "memory_snapshots": os.path.abspath(
+            os.path.join(dump_folder, profiler["save_memory_snapshot_folder"])
+        ),
+    }
+    bundle_files["metadata.yaml"] = metadata
+    for file_name, file_content in bundle_files.items():
+        write_yaml(file_content, os.path.join(bundle_dir, file_name))
     return os.path.join(dest, "resolved_config.yaml")
 
 

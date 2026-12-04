@@ -30,9 +30,12 @@ class HiddenZLoss:
 
     coef: float
     on: str = "output"
+    abs_zero_grad: int = 0
 
     def __post_init__(self):
         validate_z_loss_coef(self.coef, "coef")
+        if self.abs_zero_grad not in (0, 1):
+            raise ValueError("HiddenZLoss.abs_zero_grad must be 0 or 1")
         if self.on not in ("output", "input"):
             raise ValueError(
                 f"HiddenZLoss.on must be 'output' or 'input', got {self.on!r}"
@@ -73,6 +76,12 @@ def set_hidden_z_loss(
                         f"skips {fqn}.{name}: a projection only has an output."
                     )
                     continue
+                zero_grad = spec.abs_zero_grad if isinstance(spec, HiddenZLoss) else 0
+                zero_grad_field = f"{name}_hidden_z_loss_abs_zero_grad"
+                if hasattr(config, zero_grad_field):
+                    setattr(config, zero_grad_field, zero_grad)
+                elif zero_grad:
+                    raise ValueError(f"{fqn}.{name} does not support abs_zero_grad")
                 coef = spec.coef if isinstance(spec, HiddenZLoss) else spec
                 setattr(config, coef_field, float(coef))
 

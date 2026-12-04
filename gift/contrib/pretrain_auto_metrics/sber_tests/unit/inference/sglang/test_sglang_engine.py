@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -20,13 +21,21 @@ def _engine(
     nodes: dict[int, str] | None = None,
     tp: int = 1,
     pp: int = 1,
+    dp: int = 1,
+    enable_dp_attention: bool = False,
+    model_name: str | None = None,
     gpus_per_node: int = 8,
     enable_metrics: bool = True,
     router_config: RouterConfig | None = None,
     record_generations_dir: str | None = None,
 ) -> SglangEngine:
     inference_config = SglangInferenceConfig(
-        tp=tp, pp=pp, sglang_communication_port=61000, enable_metrics=enable_metrics
+        tp=tp,
+        pp=pp,
+        dp=dp,
+        enable_dp_attention=enable_dp_attention,
+        sglang_communication_port=61000,
+        enable_metrics=enable_metrics,
     )
     return SglangEngine(
         hf_checkpoint_path=Path("/tmp/model"),
@@ -36,6 +45,7 @@ def _engine(
         gpus_per_node=gpus_per_node,
         router_config=router_config or RouterConfig(port=30000, prometheus_port=29000),
         record_generations_dir=record_generations_dir,
+        model_name=model_name,
     )
 
 
@@ -100,9 +110,10 @@ class TestSglangEngineUnits:
 
         assert engine.worker_urls == ["http://10.0.0.1:30001", "http://10.0.0.2:30001"]
 
-    def test_nodes_not_divisible_by_group_size_are_rejected(self):
+    @pytest.mark.parametrize("enable_dp_attention", [False, True])
+    def test_nodes_not_divisible_by_group_size_are_rejected(self, enable_dp_attention):
         with pytest.raises(ValueError, match="divisible"):
-            _engine(nodes=THREE_NODES, tp=16)
+            _engine(nodes=THREE_NODES, tp=16, enable_dp_attention=enable_dp_attention)
 
     @pytest.mark.parametrize(
         ("nnodes", "tp", "pp", "gpus_per_node", "expected"),
@@ -153,6 +164,18 @@ class TestSglangEngineWorkerLaunch:
 
 
 class TestSglangEngineWorkerLifecycle:
+    @pytest.mark.parametrize(
+        "worker_stopped,expected", [(None, True), (False, False), (True, True)]
+    )
+    def test_probe_confirms_the_local_process_group(self, worker_stopped, expected):
+        engine = _engine()
+        if worker_stopped is not None:
+            process = Mock()
+            process.process_group_stopped.return_value = worker_stopped
+            engine.inference.subprocess_manager = process
+
+        assert engine.is_stopped() is expected
+
     @pytest.mark.parametrize(
         ("rank", "expected"),
         [
@@ -256,9 +279,13 @@ class TestSglangEngineRouterMembership:
             "router_start",
             "recorder_start",
             "obm_start",
+            "scraper_start:obm_proxy",
             "scraper_start:router",
         ]
-        assert scrapers == [("router", "http://127.0.0.1:29000/metrics")]
+        assert scrapers == [
+            ("obm_proxy", "http://127.0.0.1:0/metrics/egress"),
+            ("router", "http://127.0.0.1:29000/metrics"),
+        ]
 
     def test_attaching_every_unit_at_once_launches_the_router_once(
         self, router, scrapers
@@ -317,7 +344,7 @@ class TestSglangEngineRouterMembership:
         "detached",
         [pytest.param(2, id="exactly_attached"), pytest.param(3, id="superset")],
     )
-    def test_detaching_every_attached_unit_stops_the_router_and_proxies(
+    def test_detaching_every_attached_unit_stops_the_router_but_not_the_obm_proxy(
         self, router, scrapers, proxies, events, detached
     ):
         engine = _engine(nodes=THREE_NODES)
@@ -329,12 +356,7 @@ class TestSglangEngineRouterMembership:
         engine.detach(units[:detached])
 
         assert router.mutations() == []
-        assert events == [
-            "scraper_stop:router",
-            "obm_stop",
-            "recorder_stop",
-            "router_stop",
-        ]
+        assert events == ["scraper_stop:router", "recorder_stop", "router_stop"]
         assert not router.alive
 
     def test_reattach_after_full_detach_restarts_router_with_only_new_units(
@@ -351,11 +373,39 @@ class TestSglangEngineRouterMembership:
 
         assert router.launches[-1][-2:] == ["--worker-urls", "http://h1:30001"]
         assert router.served == ["http://h1:30001"]
+        assert events == ["router_start", "recorder_start", "scraper_start:router"]
+
+    def test_an_obm_proxy_that_failed_to_start_is_stopped_before_the_next_attach(
+        self, router, scrapers, proxies, events
+    ):
+        engine = _engine(nodes=THREE_NODES)
+        proxies(engine)
+        engine.obm_proxy_manager.failing_starts = 1
+        first, second, _ = engine.units()
+
+        with pytest.raises(RuntimeError, match="obm is not ready"):
+            engine.attach([first])
+        engine.detach([first])
+        engine.attach([second])
+        engine.close()
+
         assert events == [
             "router_start",
             "recorder_start",
             "obm_start",
+            "obm_stop",
+            "recorder_stop",
+            "router_stop",
+            "router_start",
+            "recorder_start",
+            "obm_start",
+            "scraper_start:obm_proxy",
             "scraper_start:router",
+            "scraper_stop:obm_proxy",
+            "obm_stop",
+            "scraper_stop:router",
+            "recorder_stop",
+            "router_stop",
         ]
 
     def test_drain_timeout_puts_the_unit_back_without_restarting_the_router(
@@ -546,8 +596,9 @@ class TestSglangEngineClose:
         engine.close()
 
         assert events == [
-            "scraper_stop:router",
+            "scraper_stop:obm_proxy",
             "obm_stop",
+            "scraper_stop:router",
             "recorder_stop",
             "router_stop",
             "scraper_stop:engine",
@@ -593,3 +644,223 @@ class TestSglangEngineRecorder:
 
     def test_without_a_dump_dir_callers_reach_the_router_directly(self):
         assert _engine().direct_base_url == "http://127.0.0.1:30000"
+
+
+@pytest.fixture
+def packed_engine():
+    return _engine(tp=4, dp=4, enable_dp_attention=True)
+
+
+class TestSglangEngineLocalDpa:
+    @pytest.mark.parametrize(
+        "tp,pp,dp,enabled,model_name,gpus_per_node,expected_bases",
+        [
+            pytest.param(1, 1, 1, True, None, 8, list(range(8)), id="one-gpu"),
+            pytest.param(4, 1, 4, True, None, 8, [0, 4], id="tp-dp"),
+            pytest.param(2, 2, 2, True, None, 8, [0, 4], id="tp-pp"),
+            pytest.param(1, 3, 1, True, None, 8, [0, 3], id="unused-gpus"),
+            pytest.param(2, 1, 2, True, None, 4, [0, 2], id="four-gpu-node"),
+            pytest.param(8, 1, 8, True, None, 8, [None], id="full-node"),
+            pytest.param(16, 1, 16, True, None, 8, [None], id="multinode"),
+            pytest.param(4, 1, 1, False, None, 8, [None], id="disabled"),
+            pytest.param(4, 1, 4, True, "judge", 8, [None], id="judge"),
+        ],
+    )
+    def test_layout_assigns_disjoint_gpu_and_port_blocks_without_changing_config(
+        self, tp, pp, dp, enabled, model_name, gpus_per_node, expected_bases
+    ):
+        engine = _engine(
+            rank=2,
+            nodes={3: "h3", 2: "h2", 1: "h1", 0: "h0"},
+            tp=tp,
+            pp=pp,
+            dp=dp,
+            enable_dp_attention=enabled,
+            model_name=model_name,
+            gpus_per_node=gpus_per_node,
+        )
+        configs_before = engine.inference_config.model_dump()
+
+        assert [worker.base_gpu_id for worker in engine.inferences] == expected_bases
+        assert engine.inference is engine.inferences[0]
+        assert engine.unit.worker_urls == tuple(
+            f"http://h2:{30001 + replica}" for replica in range(len(expected_bases))
+        )
+        for replica, (worker, base) in enumerate(
+            zip(engine.inferences, expected_bases)
+        ):
+            args = worker.bash_cmd_list
+            assert args[args.index("--port") + 1] == str(30001 + replica)
+            assert args[args.index("--tp-size") + 1] == str(tp)
+            assert args[args.index("--pp-size") + 1] == str(pp)
+            assert args[args.index("--dp-size") + 1] == str(dp)
+            if base is None:
+                assert "--base-gpu-id" not in args
+                assert "--nccl-port" not in args
+            else:
+                assert args[args.index("--base-gpu-id") + 1] == str(base)
+                assert (
+                    args[args.index("--dist-init-addr") + 1]
+                    == f"h2:{61000 + 16 * replica}"
+                )
+                assert args[args.index("--nccl-port") + 1] == str(61015 + 16 * replica)
+                assert "--nnodes" not in args
+                assert base + tp * pp <= gpus_per_node
+        assert "nccl-port" not in configs_before
+        assert engine.inference_config.model_dump() == configs_before
+
+    def test_all_nodes_agree_on_packed_units_and_reverse_only_the_node_order(self):
+        nodes = {3: "h3", 1: "h1"}
+        engines = [
+            _engine(rank=rank, nodes=nodes, tp=4, enable_dp_attention=True)
+            for rank in nodes
+        ]
+        expected = [
+            EngineUnit(ranks=(1,), worker_urls=("http://h1:30001", "http://h1:30002")),
+            EngineUnit(ranks=(3,), worker_urls=("http://h3:30001", "http://h3:30002")),
+        ]
+
+        for engine in engines:
+            assert engine.units() == expected
+            assert engine.units(from_tail=True) == expected[::-1]
+            assert engine.worker_urls == [
+                url for unit in expected for url in unit.worker_urls
+            ]
+
+    @pytest.mark.parametrize("tp,pp,expected", [(4, 1, 6), (1, 3, 6), (1, 1, 24)])
+    def test_evaluator_instance_count_counts_replicas_on_each_node(
+        self, tp, pp, expected
+    ):
+        engine = _engine(nodes=THREE_NODES, tp=tp, pp=pp, enable_dp_attention=True)
+
+        assert engine.inference_instances == expected
+        assert len(engine.worker_urls) == expected
+
+    @pytest.mark.parametrize("enable_metrics", [True, False])
+    def test_start_waits_for_every_replica_before_scraping_and_stop_allows_restart(
+        self, record_worker, scrapers, events, enable_metrics
+    ):
+        engine = _engine(tp=4, enable_dp_attention=True, enable_metrics=enable_metrics)
+        record_worker(engine)
+        ready = [
+            "inference_start",
+            "inference_start",
+            "inference_ready",
+            "dg_copy",
+            "inference_ready",
+            "dg_copy",
+        ]
+        expected = ready + (["scraper_start:engine"] * 2 if enable_metrics else [])
+
+        engine.start()
+        assert events == expected
+        assert scrapers == (
+            [
+                ("engine", "http://127.0.0.1:30001/metrics"),
+                ("engine", "http://127.0.0.1:30002/metrics"),
+            ]
+            if enable_metrics
+            else []
+        )
+        events.clear()
+
+        engine.stop()
+        assert (
+            events
+            == (["scraper_stop:engine"] * 2 if enable_metrics else [])
+            + ["inference_stop"] * 2
+        )
+        assert engine.scraper is None
+        events.clear()
+
+        engine.start()
+        assert events == expected
+
+    @pytest.mark.parametrize(
+        "stage", ["start_inference", "wait_for_inference_to_initialize"]
+    )
+    def test_later_replica_failure_propagates_and_all_replicas_can_be_cleaned_up(
+        self, packed_engine, record_worker, scrapers, events, monkeypatch, stage
+    ):
+        record_worker(packed_engine)
+        failed = Mock(side_effect=RuntimeError("second replica died"))
+        monkeypatch.setattr(packed_engine.inferences[1], stage, failed)
+
+        with pytest.raises(RuntimeError, match="second replica died"):
+            packed_engine.start()
+
+        failed.assert_called_once_with()
+        assert scrapers == []
+        events.clear()
+        packed_engine.stop()
+        assert events == ["inference_stop", "inference_stop"]
+
+    @pytest.mark.parametrize(
+        "states,expected",
+        [
+            ([None, None], True),
+            ([True, False], False),
+            ([None, False], False),
+            ([False, True], False),
+            ([True, None], True),
+            ([True, True], True),
+        ],
+    )
+    def test_shutdown_probes_every_replica_including_partial_starts(
+        self, packed_engine, states, expected
+    ):
+        for worker, stopped in zip(packed_engine.inferences, states):
+            if stopped is not None:
+                worker.subprocess_manager = Mock()
+                worker.subprocess_manager.process_group_stopped.return_value = stopped
+
+        packed_engine.prepare_stop()
+
+        for worker in packed_engine.inferences:
+            if worker.subprocess_manager is not None:
+                worker.subprocess_manager.terminate_parent.assert_called_once_with(
+                    timeout=1800
+                )
+        assert packed_engine.is_stopped() is expected
+
+    def test_router_attaches_and_detaches_whole_packed_nodes(self, router, scrapers):
+        engine = _engine(nodes={0: "h0", 1: "h1"}, tp=4, enable_dp_attention=True)
+        first, second = engine.units()
+
+        engine.attach([first])
+        assert router.served == ["http://h0:30001", "http://h0:30002"]
+        engine.attach([second])
+        assert router.served == [
+            "http://h0:30001",
+            "http://h0:30002",
+            "http://h1:30001",
+            "http://h1:30002",
+        ]
+        engine.detach([first])
+        assert router.served == ["http://h1:30001", "http://h1:30002"]
+        assert router.alive
+        engine.detach([second])
+        assert not router.alive
+
+    @pytest.mark.parametrize("second_fails", [False, True])
+    def test_load_includes_later_local_replicas_and_propagates_unknown_load(
+        self, packed_engine, workers, second_fails
+    ):
+        workers.replies = {
+            "http://127.0.0.1:30001": [dp_load(1, 2, capacity=32, usage=0.3)],
+            "http://127.0.0.1:30002": (
+                requests.ConnectionError("replica down")
+                if second_fails
+                else [dp_load(3, 4, capacity=64, usage=0.8)]
+            ),
+        }
+
+        assert packed_engine.load(packed_engine.units()) == (
+            None
+            if second_fails
+            else EngineLoad(running=4, waiting=6, capacity=96, token_usage=0.8)
+        )
+        assert [url for url, _ in workers.calls] == [
+            "http://127.0.0.1:30001/v1/loads",
+            "http://127.0.0.1:30002/v1/loads",
+        ]

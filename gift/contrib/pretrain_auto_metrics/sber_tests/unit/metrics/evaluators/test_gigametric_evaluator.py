@@ -73,6 +73,7 @@ def _build_evaluator(
     model_info: ModelInfoConfig,
 ) -> GigaMetricEvaluator:
     ev = GigaMetricEvaluator()
+    cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
     ev.setup(
         autometric_runs_config=cfg,
         artifacts_path=artifacts_path,
@@ -165,7 +166,7 @@ def test_config_inline_only_ok(tmp_path: Path) -> None:
         target=target, example_full=tmp_path / "unused.yaml", model_name="model"
     )
     loaded = yaml.safe_load(target.read_text())
-    assert loaded["defaults"]["llm_config"]["parameters"]["timeout"] == 21600
+    assert loaded["defaults"]["llm_config"]["parameters"]["timeout"] == 7200
     assert "timeout" not in loaded["defaults"]["llm_config"]
 
 
@@ -481,7 +482,7 @@ def test_materialise_config_from_minimal_writes_yaml(
     assert target.exists()
     loaded = yaml.safe_load(target.read_text())
     assert set(loaded["benchmarks"]) == {"mmlu_pro"}
-    assert loaded["defaults"]["llm_config"]["parameters"]["timeout"] == 21600
+    assert loaded["defaults"]["llm_config"]["parameters"]["timeout"] == 7200
     assert "timeout" not in loaded["defaults"]["llm_config"]
 
 
@@ -729,7 +730,11 @@ def test_run_subprocess_env_merges_config_env(
     cfg = GigaMetricEvaluatorConfig(
         validation_config={"validation_name": "x"},
         base_dir=base_dir,
-        env={"OPENAI_API_KEY": "sk-test-123"},
+        env={
+            "OPENAI_API_KEY": "sk-test-123",
+            "NO_PROXY": "config.internal",
+            "no_proxy": "lower.internal",
+        },
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
 
@@ -745,6 +750,11 @@ def test_run_subprocess_env_merges_config_env(
     _args, kwargs = mock_sm.call_args
     env = kwargs["env"]
     assert env["OPENAI_API_KEY"] == "sk-test-123"
+    assert (
+        env["NO_PROXY"]
+        == env["no_proxy"]
+        == ("config.internal,lower.internal,127.0.0.2")
+    )
     assert env["UNRELATED_VAR"] == "value-from-os"  # os.environ passthrough
     assert env["UV_OFFLINE"] == "1"
     assert env["GZIP_ARTIFACTS"] == "1"
@@ -765,6 +775,7 @@ def test_build_env_adds_uv_bin_when_present(
     )
     ev = GigaMetricEvaluator()
     ev.autometric_runs_config = cfg
+    cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
 
     assert ev._build_env()["PATH"] == f"/usr/bin:{uv_bin}"
 
@@ -789,6 +800,7 @@ def test_build_env_preserves_pythonpath(
     ev.autometric_runs_config = GigaMetricEvaluatorConfig(
         validation_config={"validation_name": "x"},
     )
+    ev.autometric_runs_config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
 
     assert ev._build_env()["PYTHONPATH"] == expected
 
@@ -857,6 +869,7 @@ def test_run_preserves_archives_but_does_not_reuse_previous_run(
     tmp_path,
     monkeypatch,
 ):
+    monkeypatch.setattr(GigaMetricEvaluator, "CONFIG_ROOT", tmp_path / "configs")
     monkeypatch.setattr(
         GigaMetricEvaluator, "RUNTIME_ROOT", tmp_path / "pod" / "source"
     )
@@ -873,6 +886,10 @@ def test_run_preserves_archives_but_does_not_reuse_previous_run(
     def finish(*args):
         for archive in archives:
             archive.write_bytes(b"native scoring archive")
+            archive.chmod(0o600)
+            run_archive = base_dir / archive.name
+            run_archive.write_bytes(b"validation state archive")
+            run_archive.chmod(0o600)
         if process_outcome == "exception":
             raise RuntimeError("process failed after archiving")
         return process_outcome == "success"
@@ -884,6 +901,10 @@ def test_run_preserves_archives_but_does_not_reuse_previous_run(
     else:
         ev.run()
     for archive in archives:
+        run_archive = base_dir / archive.name
+        assert run_archive.read_bytes() == b"validation state archive"
+        assert run_archive.stat().st_mode & 0o777 == 0o644
+        assert (base_dir / "scoring" / archive.name).stat().st_mode & 0o044 == 0o044
         assert (
             base_dir / "scoring" / archive.name
         ).read_bytes() == b"native scoring archive"
@@ -962,7 +983,9 @@ def test_run_persists_only_anonymized_subprocess_log(
     ev.log_file.write_text("previous\n", encoding="utf-8")
 
     class _SP:
-        def __init__(self, cmd, log_file, cwd=None, env=None, run_name=None):
+        def __init__(
+            self, cmd, log_file, cwd=None, env=None, run_name=None, timeout=None
+        ):
             self.log_file = log_file
 
         def start(self):
@@ -1007,7 +1030,9 @@ def test_run_anonymizes_subprocess_log_when_wait_fails(
     monkeypatch.setattr(ev, "_validate_runtime", lambda: None)
 
     class _SP:
-        def __init__(self, cmd, log_file, cwd=None, env=None, run_name=None):
+        def __init__(
+            self, cmd, log_file, cwd=None, env=None, run_name=None, timeout=None
+        ):
             self.log_file = log_file
 
         def start(self):

@@ -50,7 +50,7 @@ def _current_workspace() -> Optional[str]:
     return os.environ.get("MLS_JOB_WORKSPACE_NAME") or os.environ.get("MLS_NTB_WORKSPACE_NAME")
 
 
-def _is_internet_available(timeout: int = 3) -> bool:
+def _is_internet_available(timeout: int = 7) -> bool:
     try:
         with socket.create_connection(("1.1.1.1", 53), timeout=timeout):
             return True

@@ -65,14 +65,12 @@ def _measure_step(
 ) -> StepResult:
     model = trainer.model_parts[0]
     model.zero_grad(set_to_none=True)
-    global_valid_tokens = torch.tensor(labels.numel(), dtype=torch.float, device="cuda")
 
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     loss = trainer.forward_backward_step(
         input_dict={"input": tokens},
         labels=labels,
-        global_valid_tokens=global_valid_tokens,
     )
     torch.cuda.synchronize()
 

@@ -23,7 +23,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -53,6 +54,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_class,
     is_mla_backend,
     poll_and_all_reduce,
+    poll_and_all_reduce_pp,
     poll_and_all_reduce_with_staging,
     prepare_abort,
     setup_state_kv_args,
@@ -268,6 +270,7 @@ class DecodeRequest:
     kv_receiver: CommonKVReceiver
     waiting_for_input: bool = False
     metadata_buffer_index: int = -1
+    prealloc_start_time: float = field(default_factory=time.monotonic)
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -329,6 +332,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.bootstrap_port = bootstrap_port
         self.max_total_num_tokens = max_total_num_tokens
         self.pp_rank = pp_rank
+        self.pp_size = scheduler.ps.pp_size
         self.num_reserved_decode_tokens = num_reserved_decode_tokens
         self.transfer_backend = transfer_backend
         # Queue for requests pending pre-allocation
@@ -339,6 +343,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._max_ensure_retries: int = 15  # scheduling cycles
         self._ensure_last_attempt_time: Dict[str, float] = {}
         self._ensure_retry_interval: float = 1.0  # seconds
+        self._last_prefill_failure_check = 0.0
+        self._prefill_failure_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="prefill-status"
+        )
+        self._prefill_failure_future = None
+        self._prefill_rank_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="prefill-rank"
+        )
+        self._prefill_rank_future = None
+        self._prefill_dp_ranks = {}
+        self._last_handshake_waiter_check = 0.0
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         if self.enable_staging and self.is_mla_backend:
             raise RuntimeError(
@@ -650,32 +665,134 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         return resumed_reqs
 
-    def _update_handshake_waiters(
-        self, rids_to_check: Optional[List[str]] = None
-    ) -> None:
-        if not self.queue:
-            return
+    @staticmethod
+    def _query_prefill_status(addr_to_reqs):
+        resolved = {}
+        for addr, reqs in addr_to_reqs.items():
+            ranks = CommonKVReceiver.query_prefill_dp_ranks(
+                addr, [room for room, _ in reqs]
+            )
+            resolved.update(
+                (receiver, int(ranks[str(room)]))
+                for room, receiver in reqs
+                if str(room) in ranks
+            )
+        return resolved
 
-        # Still poll if any receiver was aborted, otherwise it stays stuck.
-        if all(decode_req.waiting_for_input for decode_req in self.queue) and not any(
-            decode_req.kv_receiver.conclude_state == KVPoll.Failed
-            for decode_req in self.queue
+    def _refresh_handshake_waiters(self) -> bool:
+        if not self.queue and self._prefill_failure_future is None:
+            return False
+
+        now = time.monotonic()
+        failed = set()
+        if (
+            self._prefill_failure_future is not None
+            and self._prefill_failure_future.done()
         ):
-            return
+            try:
+                failed = {
+                    receiver
+                    for receiver, rank in self._prefill_failure_future.result().items()
+                    if rank == -1
+                }
+            except Exception:
+                logger.exception("Failed to query prefill bootstrap failures")
+            self._prefill_failure_future = None
 
-        polls = poll_and_all_reduce(
-            [decode_req.kv_receiver for decode_req in self.queue], self.gloo_group
-        )
+        # Allocation may have moved a receiver while its HTTP check was in flight.
+        if failed:
+            for decode_req in self.transfer_queue.queue:
+                if decode_req.kv_receiver in failed:
+                    decode_req.kv_receiver.conclude_state = KVPoll.Failed
+                    self.kv_manager.record_failure(
+                        decode_req.req.bootstrap_room, "Prefill bootstrap timed out"
+                    )
+        if not self.queue:
+            return False
 
-        for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
+        # Only a singleton group can skip polling based on local HTTP results.
+        if (
+            self.pp_size <= 1
+            and self.scheduler.ps.attn_tp_size == 1
+            and not failed
+            and now - self._last_handshake_waiter_check < self._ensure_retry_interval
+            and all(
+                r.waiting_for_input and r.kv_receiver.conclude_state != KVPoll.Failed
+                for r in self.queue
+            )
+        ):
+            return False
+        self._last_handshake_waiter_check = now
+
+        for decode_req in self.queue:
+            receiver = decode_req.kv_receiver
+            if receiver.conclude_state == KVPoll.Failed or _is_fake_transfer(
+                decode_req.req, self.scheduler.server_args
+            ):
+                continue
+            reason = None
+            if receiver in failed:
+                reason = "Prefill bootstrap timed out"
+            elif now - decode_req.prealloc_start_time >= self.kv_manager.max_wait:
+                reason = "Decode preallocation exceeded SGLANG_DISAGGREGATION_MAX_WAIT"
+            if reason is not None:
+                # No KV metadata was sent yet; a local failure needs no network I/O.
+                receiver.conclude_state = KVPoll.Failed
+                self.kv_manager.record_failure(decode_req.req.bootstrap_room, reason)
+
+        if (
+            self._prefill_failure_future is None
+            and now - self._last_prefill_failure_check >= self._ensure_retry_interval
+        ):
+            addr_to_reqs = {}
+            for decode_req in self.queue:
+                if (
+                    not _is_fake_transfer(decode_req.req, self.scheduler.server_args)
+                    and decode_req.kv_receiver.conclude_state != KVPoll.Failed
+                ):
+                    addr_to_reqs.setdefault(_bootstrap_addr(decode_req.req), []).append(
+                        (decode_req.req.bootstrap_room, decode_req.kv_receiver)
+                    )
+            if addr_to_reqs:
+                self._prefill_failure_future = self._prefill_failure_executor.submit(
+                    self._query_prefill_status, addr_to_reqs
+                )
+            self._last_prefill_failure_check = now
+
+        return True
+
+    def _update_handshake_waiters(
+        self,
+        rids_to_check: Optional[List[str]] = None,
+        pp_good_rids: Optional[List[str]] = None,
+        pp_bad_rids: Optional[List[str]] = None,
+    ) -> None:
+        if self.pp_size > 1:
+            polls = poll_and_all_reduce_pp(
+                (decode_req.req.rid for decode_req in self.queue),
+                KVPoll.WaitingForInput,
+                pp_good_rids,
+                pp_bad_rids,
+            )
+        else:
+            if not self._refresh_handshake_waiters():
+                return
+            polls = poll_and_all_reduce(
+                [decode_req.kv_receiver for decode_req in self.queue], self.gloo_group
+            )
+
+        for decode_req, poll in zip(self.queue, polls):
+            if poll is None:
+                continue
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                decode_req.waiting_for_input = True
-                decode_req.req.time_stats.set_bootstrap_done_time()
+                if not decode_req.waiting_for_input:
+                    decode_req.waiting_for_input = True
+                    decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
@@ -743,8 +860,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _resolve_pending_reqs(self) -> None:
         """Batch-resolve prefill_dp_ranks for pending requests and initialize receivers."""
-        self.pending_reqs = [r for r in self.pending_reqs if r.kv_receiver is not None]
+        if self._prefill_rank_future is not None and self._prefill_rank_future.done():
+            try:
+                self._prefill_dp_ranks = self._prefill_rank_future.result()
+            except Exception:
+                logger.exception("Failed to query pending prefill DP ranks")
+            self._prefill_rank_future = None
+        self.pending_reqs = [
+            r
+            for r in self.pending_reqs
+            if r.kv_receiver is not None
+            and r.kv_receiver.conclude_state != KVPoll.Failed
+        ]
         if not self.pending_reqs:
+            self._prefill_dp_ranks.clear()
             return
 
         # Group pending requests by bootstrap_addr
@@ -757,6 +886,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         ready_addrs, remaining = self._ensure_prefill_info(addr_to_reqs)
 
         resolved: List[Tuple[DecodeRequest, int]] = []
+        rank_queries = {}
         for bootstrap_addr, decode_reqs in ready_addrs.items():
             need_query: List[DecodeRequest] = []
             for decode_req in decode_reqs:
@@ -766,32 +896,50 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 else:
                     need_query.append(decode_req)
 
-            # Pass 2: resolve dp rank for addrs whose info is available
+            # Pending ranks must not wait behind failure checks for other requests.
             if need_query:
-                rooms = [decode_req.req.bootstrap_room for decode_req in need_query]
-                room_to_rank = CommonKVReceiver.query_prefill_dp_ranks(
-                    bootstrap_addr, rooms
-                )
                 for decode_req in need_query:
-                    prefill_dp_rank = room_to_rank.get(
-                        str(decode_req.req.bootstrap_room)
-                    )
+                    prefill_dp_rank = self._prefill_dp_ranks.get(decode_req.kv_receiver)
                     if prefill_dp_rank is not None:
                         resolved.append((decode_req, int(prefill_dp_rank)))
                     else:
                         remaining.append(decode_req)
+                        rank_queries.setdefault(bootstrap_addr, []).append(
+                            (decode_req.req.bootstrap_room, decode_req.kv_receiver)
+                        )
 
         self.pending_reqs = remaining
 
         for decode_req, prefill_dp_rank in resolved:
-            decode_req.kv_receiver.init(prefill_dp_rank)
+            if prefill_dp_rank == -1:
+                decode_req.kv_receiver.conclude_state = KVPoll.Failed
+                self.kv_manager.record_failure(
+                    decode_req.req.bootstrap_room, "Prefill bootstrap timed out"
+                )
+            else:
+                decode_req.kv_receiver.init(prefill_dp_rank)
+
+        if rank_queries and self._prefill_rank_future is None:
+            self._prefill_rank_future = self._prefill_rank_executor.submit(
+                self._query_prefill_status, rank_queries
+            )
 
     def pop_preallocated(
-        self, rids_to_check: Optional[List[str]] = None
+        self,
+        rids_to_check: Optional[List[str]] = None,
+        pp_good_rids: Optional[List[str]] = None,
+        pp_bad_rids: Optional[List[str]] = None,
     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         """Pop the preallocated requests from the pending queue (FIFO)."""
-        self._resolve_pending_reqs()
-        self._update_handshake_waiters(rids_to_check)
+        if self.pp_size > 1:
+            if pp_good_rids is None or pp_bad_rids is None:
+                raise ValueError("PP consensus is required when pp_size > 1")
+            if rids_to_check is not None:
+                raise ValueError("rids_to_check cannot be used in PP mode")
+            rids_to_check = pp_good_rids + pp_bad_rids
+        else:
+            self._resolve_pending_reqs()
+        self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
 
         failed_reqs = []
         preallocated_reqs = []
@@ -864,6 +1012,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(self.queue):
+            if self.retracted_queue:
+                break
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
@@ -1100,6 +1250,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.queue = [
             entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
         ]
+        self.pending_reqs = [r for r in self.pending_reqs if r.kv_receiver is not None]
 
         return preallocated_reqs, failed_reqs
 
@@ -1970,10 +2121,6 @@ class SchedulerDisaggregationDecodeMixin:
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
         resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs()
         self.waiting_queue.extend(resumed_reqs)
-        if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
-            # if there are still retracted requests, we do not allocate new requests
-            return
-
         if not hasattr(self, "polling_count"):
             self.polling_count = 0
             self.polling_interval = (

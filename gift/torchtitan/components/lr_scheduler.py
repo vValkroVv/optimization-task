@@ -72,10 +72,45 @@ class LRSchedulersContainer(Stateful, Configurable):
         return self.schedulers[0].state_dict()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        # Load the same state_dict for all schedulers. The key value we're concerned
-        # within ``LRScheduler.state_dict()`` is ``last_epoch``, which is an integer
-        # that is immutable. As long as ``training.steps`` and ``lr_scheduler.warmup_steps``
-        # in the config remain unchanged when resuming from a checkpoint, this
-        # approach is safe. We call ``copy()`` here to ensure extra safety.
+        for scheduler in self.schedulers:
+            num_groups = len(scheduler.optimizer.param_groups)
+            for key in ("base_lrs", "_last_lr", "lr_lambdas"):
+                if key in state_dict and (
+                    not isinstance(state_dict[key], (list, tuple))
+                    or len(state_dict[key]) != num_groups
+                ):
+                    raise ValueError(
+                        f"scheduler {key} does not match the target optimizer's "
+                        f"{num_groups} parameter groups; resume requires a "
+                        "compatible group layout"
+                    )
         for scheduler in self.schedulers:
             scheduler.load_state_dict(copy.deepcopy(state_dict))
+
+    def position_only_load_state(self) -> Stateful:
+        """Load schedule progress for an optimizer import with new LR groups."""
+        return _SchedulerPositionState(self)
+
+
+class _SchedulerPositionState:
+    def __init__(self, container: LRSchedulersContainer) -> None:
+        self.container = container
+
+    def state_dict(self) -> dict[str, Any]:
+        state = self.container.state_dict()
+        return {key: state[key] for key in ("last_epoch", "_step_count")}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        last_epoch = state_dict["last_epoch"]
+        step_count = state_dict["_step_count"]
+        for scheduler in self.container:
+            assert isinstance(scheduler, LambdaLR)
+            scheduler.last_epoch = last_epoch
+            scheduler._step_count = step_count
+            lrs = [
+                base * fn(scheduler.last_epoch)
+                for base, fn in zip(scheduler.base_lrs, scheduler.lr_lambdas)
+            ]
+            for group, lr in zip(scheduler.optimizer.param_groups, lrs):
+                group["lr"] = lr
+            scheduler._last_lr = lrs

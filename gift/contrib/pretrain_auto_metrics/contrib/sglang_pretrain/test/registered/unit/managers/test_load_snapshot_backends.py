@@ -1,10 +1,12 @@
 """Unit tests for LoadSnapshot SHM and ZMQ backends."""
 
 import os
+import fcntl
 import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from sglang.srt.managers.load_snapshot import (
     LoadSnapshot,
@@ -110,6 +112,191 @@ class TestShmRoundTrip(CustomTestCase):
         self.assertEqual(reader.read_all(), [])
         self.assertIsNone(reader.read(0))
         reader.close()
+
+
+class TestSnapshotDispatchSafety(CustomTestCase):
+    def test_read_and_publish_do_not_wait_for_writer_lock(self):
+        path = _temp_path()
+        writer = ShmLoadSnapshotWriter(path, 1, 0)
+        reader = ShmLoadSnapshotReader(path, 1, blocking=False)
+        blocker = os.open(path, os.O_RDWR)
+        try:
+            writer.write(LoadSnapshot(dp_rank=0, timestamp=1.0, num_total_tokens=10))
+            fcntl.flock(blocker, fcntl.LOCK_EX)
+            started = time.monotonic()
+            self.assertEqual(reader.read_all(), [])
+            self.assertIsNone(reader.read(0))
+            with self.assertRaises(BlockingIOError):
+                ShmLoadSnapshotWriter(path, 1, 0, blocking=False)
+            detached = ShmLoadSnapshotReader(path, 1, blocking=False)
+            self.assertEqual(detached.read_all(), [])
+            detached.close()
+            writer.write(LoadSnapshot(dp_rank=0, timestamp=2.0, num_total_tokens=20))
+            self.assertLess(time.monotonic() - started, 0.5)
+            fcntl.flock(blocker, fcntl.LOCK_UN)
+            self.assertEqual(reader.read(0).num_total_tokens, 10)
+            writer.write(LoadSnapshot(dp_rank=0, timestamp=3.0, num_total_tokens=30))
+            self.assertEqual(reader.read(0).num_total_tokens, 30)
+        finally:
+            os.close(blocker)
+            reader.close()
+            writer.close()
+            os.unlink(path)
+
+    def test_http_load_response_exposes_snapshot_progress_only_in_json(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from sglang.srt.entrypoints.v1_loads import get_loads
+
+        snapshot = LoadSnapshot(
+            dp_rank=0, num_total_tokens=123, dp_receiver_id="scheduler", dp_report_seq=7
+        )
+        tokenizer = SimpleNamespace(
+            metrics_collector=None,
+            server_args=SimpleNamespace(dp_size=1),
+            get_loads=AsyncMock(return_value=[snapshot]),
+        )
+        result = asyncio.run(get_loads(include="core", tokenizer_manager=tokenizer))
+        self.assertEqual(result["loads"][0]["snapshot_id"], "scheduler")
+        self.assertEqual(result["loads"][0]["snapshot_seq"], 7)
+        self.assertEqual(result["loads"][0]["num_total_tokens"], 123)
+        prometheus = asyncio.run(
+            get_loads(include="core", format="prometheus", tokenizer_manager=tokenizer)
+        )
+        self.assertNotIn(b"snapshot_", prometheus.body)
+
+    def test_snapshot_carries_admission_counters(self):
+        path = _temp_path()
+        writer = ShmLoadSnapshotWriter(path, 1, 0)
+        reader = ShmLoadSnapshotReader(path, 1, blocking=False)
+        try:
+            snapshot = LoadSnapshot(
+                dp_rank=0,
+                timestamp=1.0,
+                dp_receiver_id="worker",
+                dp_received_requests=7,
+                dp_received_tokens=1234,
+            )
+            writer.write(snapshot)
+            self.assertEqual(reader.read(0), snapshot)
+            writer.write(LoadSnapshot(dp_rank=0, timestamp=2.0))
+            self.assertEqual(reader.read(0).dp_received_requests, 0)
+        finally:
+            reader.close()
+            writer.close()
+            os.unlink(path)
+
+    def test_public_zmq_poll_still_drains_to_rearm_edge_notifications(self):
+        import zmq
+        from sglang.srt.managers.load_snapshot import snapshot_encoder
+
+        reader = ZmqShmLoadSnapshotReader.__new__(ZmqShmLoadSnapshotReader)
+        reader._zmq = zmq
+        reader.dp_size = 1
+        reader._socket = MagicMock()
+        reader._socket.recv.side_effect = [
+            snapshot_encoder.encode(LoadSnapshot(dp_rank=0, timestamp=float(i)))
+            for i in range(1, 4)
+        ] + [zmq.Again()]
+        writer = MagicMock()
+        reader._shm_writers = {0: writer}
+        reader._pending_mirrors = {}
+        reader.poll()
+        self.assertEqual(reader._socket.recv.call_count, 4)
+        self.assertEqual(writer.write.call_args.args[0].timestamp, 3.0)
+
+    def test_controller_uses_zmq_snapshot_when_shm_mirror_is_busy(self):
+        import zmq
+        from sglang.srt.managers.load_snapshot import snapshot_encoder
+
+        reader = ZmqShmLoadSnapshotReader.__new__(ZmqShmLoadSnapshotReader)
+        reader._zmq = zmq
+        reader.dp_size = 1
+        reader._socket = MagicMock()
+        snapshot = LoadSnapshot(dp_rank=0, timestamp=1.0, num_total_tokens=42)
+        reader._socket.recv.return_value = snapshot_encoder.encode(snapshot)
+        writer = MagicMock()
+        writer.write.return_value = False
+        reader._shm_writers = {0: writer}
+        reader._pending_mirrors = {}
+        reader._shm_reader = MagicMock(blocking=False)
+        self.assertEqual(reader.read_all(), [snapshot])
+        reader._shm_reader.read_all.assert_not_called()
+
+    def test_failed_mirror_retries_without_replaying_snapshot(self):
+        import zmq
+        from sglang.srt.managers.load_snapshot import snapshot_encoder
+
+        path = _temp_path()
+        reader = ZmqShmLoadSnapshotReader(_ipc_addr(), path, 1, blocking=False)
+        api_reader = ShmLoadSnapshotReader(path, 1)
+        blocker = None
+        try:
+            with unittest.mock.patch.object(reader, "_socket") as socket:
+                socket.recv.side_effect = [
+                    snapshot_encoder.encode(
+                        LoadSnapshot(dp_rank=0, timestamp=1.0, num_total_tokens=100000)
+                    )
+                ]
+                reader.read_all()
+                self.assertEqual(api_reader.read(0).num_total_tokens, 100000)
+                blocker = os.open(path, os.O_RDWR)
+                fcntl.flock(blocker, fcntl.LOCK_SH)
+                snapshot = LoadSnapshot(dp_rank=0, timestamp=2.0, num_total_tokens=0)
+                socket.recv.side_effect = [snapshot_encoder.encode(snapshot)]
+                self.assertEqual(reader.read_all(), [snapshot])
+                fcntl.flock(blocker, fcntl.LOCK_UN)
+                socket.recv.side_effect = zmq.Again()
+                self.assertEqual(reader.read_all(), [])
+                self.assertEqual(api_reader.read(0), snapshot)
+                self.assertFalse(reader._pending_mirrors)
+        finally:
+            if blocker is not None:
+                os.close(blocker)
+            api_reader.close()
+            reader.close()
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def test_permanent_mirror_error_does_not_retry_on_every_idle_tick(self):
+        import zmq
+        from sglang.srt.managers.load_snapshot import snapshot_encoder
+
+        reader = ZmqShmLoadSnapshotReader.__new__(ZmqShmLoadSnapshotReader)
+        reader._zmq = zmq
+        reader.dp_size = 1
+        reader._socket = MagicMock()
+        reader._socket.recv.side_effect = [
+            snapshot_encoder.encode(LoadSnapshot(timestamp=1.0)),
+            zmq.Again(),
+        ]
+        writer = MagicMock()
+        writer.write.side_effect = ValueError("invalid payload")
+        reader._shm_writers = {0: writer}
+        reader._pending_mirrors = {}
+        with self.assertLogs("sglang.srt.managers.load_snapshot", level="WARNING"):
+            reader._poll(max_updates=1)
+        reader._poll(max_updates=1)
+        writer.write.assert_called_once()
+        self.assertFalse(reader._pending_mirrors)
+
+    def test_zmq_drain_is_bounded_even_with_continuous_updates(self):
+        reader = ZmqShmLoadSnapshotReader.__new__(ZmqShmLoadSnapshotReader)
+        import zmq
+        from sglang.srt.managers.load_snapshot import snapshot_encoder
+
+        reader._zmq = zmq
+        reader.dp_size = 4
+        reader._socket = MagicMock()
+        reader._socket.recv.return_value = snapshot_encoder.encode(
+            LoadSnapshot(dp_rank=0, timestamp=1.0)
+        )
+        writer = MagicMock()
+        reader._shm_writers = {0: writer}
+        reader._pending_mirrors = {}
+        reader._poll(max_updates=reader.dp_size)
+        self.assertEqual(reader._socket.recv.call_count, 4)
+        writer.write.assert_called_once()
 
 
 class TestZmqRoundTrip(CustomTestCase):
@@ -230,6 +417,12 @@ class TestFactoryFunctions(CustomTestCase):
             server_args, port_args, caller="TokenizerManager"
         )
         self.assertIsInstance(reader, ShmLoadSnapshotReader)
+        self.assertTrue(reader.blocking)
+        controller_reader = create_load_snapshot_reader(
+            server_args, port_args, caller="DataParallelController"
+        )
+        self.assertFalse(controller_reader.blocking)
+        controller_reader.close()
         reader.close()
         writer.close()
         from sglang.srt.managers.load_snapshot import shm_path_for
@@ -317,7 +510,12 @@ class TestZmqReaderOwner(CustomTestCase):
         self.assertEqual(self._owners(args), {"MultiTokenizerRouter"})
 
     def test_data_parallel_controller_owns_load_aware(self):
-        for method in ("total_tokens", "total_requests", "prefix_affinity"):
+        for method in (
+            "total_tokens",
+            "total_requests",
+            "prefix_affinity",
+            "sticky_least_loaded",
+        ):
             args = self._args(
                 dp_size=4, tokenizer_worker_num=8, load_balance_method=method
             )
@@ -338,6 +536,7 @@ class TestZmqReaderOwner(CustomTestCase):
                     "total_tokens",
                     "total_requests",
                     "prefix_affinity",
+                    "sticky_least_loaded",
                 ):
                     for node_rank in (0, 1):
                         args = self._args(

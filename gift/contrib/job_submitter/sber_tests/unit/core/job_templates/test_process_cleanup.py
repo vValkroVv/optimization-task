@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from jinja2 import Environment, FileSystemLoader
 
 pytestmark = pytest.mark.unit
 TEMPLATE = (
@@ -299,3 +300,46 @@ def test_group_leader_is_signalled_when_the_group_signal_did_not_go_out(harness)
         "signal_cleanup_targets TERM 10"
     )
     assert (case / "signals").read_text().splitlines() == ["TERM 100"]
+
+
+def test_building_container_script_does_not_run_ray_on_host(tmp_path):
+    template = Environment(loader=FileSystemLoader(TEMPLATE.parent)).get_template(
+        "binary.sh.j2"
+    )
+    rendered = template.render(
+        job_desc="cleanup-test",
+        n_workers=1,
+        processes_per_worker=1,
+        gpu_num=1,
+        partition="test",
+        nfs_path="/shared",
+        base_image="/image.sqsh",
+        job_logdir=str(tmp_path / "logs"),
+        script="echo training-only",
+        turn_off_first_srun=True,
+    )
+    construction, boundary, _ = rendered.partition("\nset +e\n")
+    assert boundary
+    marker = tmp_path / "host-ray-called"
+    payload = tmp_path / "container-script.sh"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'ray() { printf "%s\\n" "$*" > "$RAY_MARKER"; }\n'
+            + construction
+            + '\nprintf "%s\\n" "$slurm_startup_script" > "$PAYLOAD"\n',
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "SLURM_JOB_ID": "23",
+            "RAY_MARKER": str(marker),
+            "PAYLOAD": str(payload),
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert not marker.exists(), f"host ray invoked with: {marker.read_text()}"
+    assert "signal_cleanup_targets()" in payload.read_text()
+    assert result.stderr == ""

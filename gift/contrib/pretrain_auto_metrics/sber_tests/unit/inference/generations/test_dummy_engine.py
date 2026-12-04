@@ -1,5 +1,6 @@
 import pytest
 
+from node_runner.src.inference import engine as inference_engine
 from node_runner.src.inference.generations.dummy_engine import DummyEngine
 
 pytestmark = pytest.mark.unit
@@ -42,23 +43,59 @@ class TestDummyEngineLifecycle:
 
         assert events == ["replay_start", "replay_stop"]
 
-    def test_the_obm_proxy_starts_after_the_replay_and_stops_before_it(self):
+    def test_the_obm_proxy_outlives_releases_and_stops_before_the_replay_on_close(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         engine = _engine()
         events: list[str] = []
         _record_lifecycle(engine, events)
-        engine.obm_proxy_manager = type(
-            "_Proxy",
-            (),
-            {
-                "start": lambda self: events.append("proxy_start"),
-                "stop": lambda self: events.append("proxy_stop"),
-            },
-        )()
+
+        class _Proxy:
+            api_port = 29999
+            base_url = "http://127.0.0.1:29999"
+            metrics_dir = "/tmp/obm_proxy_metrics_ab12"
+            subprocess_manager = None
+
+            def start(self):
+                events.append("proxy_start")
+                self.subprocess_manager = type(
+                    "Process", (), {"is_alive": lambda self: True}
+                )()
+
+            def stop(self):
+                events.append("proxy_stop")
+                self.subprocess_manager = None
+
+        engine.obm_proxy_manager = _Proxy()
+
+        class _Scraper:
+            def __init__(self, log_profile, model_name, targets):
+                (self.target,) = targets
+
+            def start(self):
+                events.append(f"scraper_start {self.target.endpoint} {self.target.url}")
+
+            def stop(self):
+                events.append("scraper_stop")
+
+        monkeypatch.setattr(inference_engine, "MetricsScraper", _Scraper)
 
         engine.start()
         engine.stop()
+        engine.start()
+        engine.close()
 
-        assert events == ["replay_start", "proxy_start", "proxy_stop", "replay_stop"]
+        assert events == [
+            "replay_start",
+            "proxy_start",
+            "scraper_start :29999/obm_proxy_metrics_ab12"
+            " http://127.0.0.1:29999/metrics/egress",
+            "replay_stop",
+            "replay_start",
+            "scraper_stop",
+            "proxy_stop",
+            "replay_stop",
+        ]
 
     def test_the_replay_holds_no_nodes_so_it_runs_on_the_master_only(self):
         engine = _engine()

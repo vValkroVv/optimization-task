@@ -14,6 +14,7 @@ from node_runner.src.config_model import (
     DevicesObmEvaluatorConfig,
     DevicesV2ObmEvaluatorConfig,
     EvaluatorsConfig,
+    ExternalApiInferenceConfig,
     GlobalsConfig,
     LmEvalEvaluatorConfig,
     LmEvalInstructTaskConfig,
@@ -29,6 +30,7 @@ from node_runner.src.config_model import (
     OpenaiObmEvaluatorConfig,
     RouterConfig,
     SglangInferenceConfig,
+    SglangPdInferenceConfig,
 )
 from sber_tests.test_support import set_env, setup_tmp_checkpoint
 
@@ -214,6 +216,58 @@ class TestPydanticConfigModels:
         )
         assert cfg.pretrain["bbh"].model_args["tokenized_requests"] is True
         assert cfg.pretrain["bbh"].model_args["max_retries"] == 20
+        assert cfg.pretrain["bbh"].model_args["tokenizer"] == "/tmp/tokenizer"
+
+    @pytest.mark.parametrize("pd", [False, True], ids=["sglang", "sglang_pd"])
+    @pytest.mark.parametrize("tokenizer_path", [None, "/tmp/vision-processor"])
+    @pytest.mark.parametrize("task_tokenizer", [None, "/tmp/task-tokenizer"])
+    def test_lm_eval_uses_inference_tokenizer_unless_task_overrides_it(
+        self, pd, tokenizer_path, task_tokenizer
+    ):
+        inference = SglangInferenceConfig(tokenizer_path=tokenizer_path)
+        if pd:
+            inference = SglangPdInferenceConfig(
+                prefill=inference, decode=inference.model_copy()
+            )
+        cfg = LmEvalEvaluatorConfig(
+            pretrain={
+                "mmlu": LmEvalPretrainTaskConfig(
+                    model_args={"tokenizer": task_tokenizer} if task_tokenizer else {}
+                )
+            }
+        )
+
+        cfg.apply_defaults(
+            inference_instances=1,
+            max_seq_len=4096,
+            hf_checkpoint_path=Path("/tmp/checkpoint"),
+            base_url="http://127.0.0.1:29999",
+            inference_config=inference,
+        )
+
+        expected = task_tokenizer or tokenizer_path or "/tmp/checkpoint"
+        assert cfg.pretrain["mmlu"].model_args["tokenizer"] == expected
+        cli = cfg.pretrain["mmlu"].to_bash_list()
+        assert f"tokenizer={expected}" in cli[cli.index("--model_args") + 1].split(",")
+
+    def test_lm_eval_external_instruct_does_not_require_local_tokenizer(self):
+        cfg = LmEvalEvaluatorConfig(instruct={"chat_task": LmEvalInstructTaskConfig()})
+
+        cfg.apply_defaults(
+            inference_instances=1,
+            max_seq_len=4096,
+            hf_checkpoint_path=Path("/tmp/checkpoint"),
+            base_url="http://127.0.0.1:29999",
+            inference_config=ExternalApiInferenceConfig(
+                base_url="https://api.example/v1",
+                model="test-model",
+                api_key="test-key",
+            ),
+        )
+
+        args = cfg.instruct["chat_task"].model_args
+        assert "tokenizer" not in args
+        assert args["base_url"] == "http://127.0.0.1:29999/v1/chat/completions"
 
     def test_lm_eval_apply_defaults_empty_config(self):
         cfg = LmEvalEvaluatorConfig()
@@ -494,7 +548,7 @@ class TestPydanticConfigModels:
             cfg.tasks["rummlu_gen"].model_args["num_concurrent"]
             == 5 * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
         )
-        assert cfg.tasks["rummlu_gen"].model_args["timeout"] == 21600
+        assert cfg.tasks["rummlu_gen"].model_args["timeout"] == 7200
         assert cfg.tasks["rummlu_gen"].model_args["max_retries"] == 20
 
     def test_mera_apply_defaults_fills_base_url(self):
@@ -901,7 +955,7 @@ class TestConfigManagerAndModelFromDumpedYaml:
             (
                 {},
                 {},
-                "harbor_rli is an agentic, tool-calling",
+                "HarnessBench is an agentic, tool-calling",
             ),
         ],
     )
@@ -923,9 +977,9 @@ class TestConfigManagerAndModelFromDumpedYaml:
                     }
                 }
             }
-        if "harbor_rli is an agentic" in error_match:
+        if "HarnessBench is an agentic" in error_match:
             config["autometrics"]["evaluators"] = {
-                "harbor_rli": {"benchmark": "harness-bench-lite"},
+                "harness_bench_lite": {},
             }
 
         config_path = tmp_path / "invalid_config.yaml"
@@ -1010,8 +1064,7 @@ class TestConfigManagerAndModelFromDumpedYaml:
                     "tasks": ["chartqa_giga"],
                 },
             },
-            "harbor_rli": {
-                "benchmark": "harness-bench-lite",
+            "harness_bench_lite": {
                 "benchmark-kwargs": {"recursion-limit": 80},
             },
         }
@@ -1060,10 +1113,10 @@ class TestConfigManagerAndModelFromDumpedYaml:
             obm.shooter_config["devices"]["api"]["base_url"] == "http://127.0.0.1:31234"
         )
 
-        harbor_rli = model.autometrics.evaluators.harbor_rli
-        assert harbor_rli is not None
-        assert harbor_rli.model_api_base == "http://127.0.0.1:31234/v1"
-        assert harbor_rli.n_concurrent == 16
+        harness_bench = model.autometrics.evaluators.harness_bench_lite
+        assert harness_bench is not None
+        assert harness_bench.model_api_base == "http://127.0.0.1:31234/v1"
+        assert harness_bench.n_concurrent == 16
 
         evaluator_names = [name for name, _cfg in model.autometrics.evaluators]
         assert evaluator_names == [
@@ -1071,7 +1124,7 @@ class TestConfigManagerAndModelFromDumpedYaml:
             "lmms_eval",
             "mera",
             "obm",
-            "harbor_rli",
+            "harness_bench_lite",
         ]
         assert model.autometrics.has_lm_eval_instruct is True
 

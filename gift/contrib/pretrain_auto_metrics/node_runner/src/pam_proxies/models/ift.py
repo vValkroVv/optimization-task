@@ -404,6 +404,13 @@ class IFTChatCompletionRequest(IFTBaseModel):
             function_name: str | None = None
 
             if role == "assistant":
+                if data.get("reasoning_content"):
+                    messages.append(
+                        IFTMessage(
+                            role="reasoning",
+                            content=[IFTContentPart(text=data["reasoning_content"])],
+                        )
+                    )
                 IFTChatCompletionRequest.collect_tool_call_names(data, tool_call_names)
                 IFTChatCompletionRequest.collect_pending_calls(data, pending_calls)
             elif role == "tool":
@@ -532,6 +539,29 @@ class IFTChatCompletionResponse(IFTBaseModel):
         self, *, headers: Mapping[str, str], prefer_tool_calls: bool
     ) -> OpenAIChatCompletionResponse:
         message = self.assistant_message()
+        openai_message = message.to_openai_assistant_message(
+            prefer_tool_calls=prefer_tool_calls,
+        )
+        assistant_index = max(
+            index
+            for index, part in enumerate(self.messages)
+            if part.role == "assistant"
+        )
+        previous_assistant_index = next(
+            (
+                index
+                for index in range(assistant_index - 1, -1, -1)
+                if self.messages[index].role == "assistant"
+            ),
+            -1,
+        )
+        reasoning = "".join(
+            part.text_content()
+            for part in self.messages[previous_assistant_index + 1 : assistant_index]
+            if part.role == "reasoning"
+        )
+        if reasoning:
+            openai_message["reasoning_content"] = reasoning
 
         return OpenAIChatCompletionResponse.model_validate(
             {
@@ -539,9 +569,7 @@ class IFTChatCompletionResponse(IFTBaseModel):
                 "choices": [
                     {
                         "index": 0,
-                        "message": message.to_openai_assistant_message(
-                            prefer_tool_calls=prefer_tool_calls,
-                        ),
+                        "message": openai_message,
                         "finish_reason": self.openai_finish_reason(
                             message=message,
                             prefer_tool_calls=prefer_tool_calls,

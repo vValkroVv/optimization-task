@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 from torch.testing._internal.common_utils import TestCase
 
-from torchtitan.components.loss import ChunkedCELoss, IGNORE_INDEX
+from torchtitan.components.loss import ChunkedCELoss
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedCELossWithParamGrads,
 )
@@ -40,9 +40,9 @@ def _make_model_and_loss(dim, vocab_size, num_chunks=4, with_param_grads=False):
     return model, chunked_loss
 
 
-def _chunked_loss_and_grads(model, chunked_loss, hidden_states, labels, gvt):
+def _chunked_loss_and_grads(model, chunked_loss, hidden_states, labels):
     h = hidden_states.detach().requires_grad_(True)
-    loss = chunked_loss(h, labels, gvt)
+    loss = chunked_loss(h, labels)
     if isinstance(chunked_loss, ChunkedCELossWithParamGrads):
         h_grad, w_grad = torch.autograd.grad(loss, [h, model.output.weight])
     else:
@@ -57,7 +57,6 @@ class TestChunkedCELossWithParamGrads(TestCase):
         torch.manual_seed(42)
         B, L, D, V = 2, 8, 32, 64
         labels = torch.randint(0, V, (B, L))
-        global_valid_tokens = (labels != IGNORE_INDEX).sum().float()
         hidden_states = torch.randn(B, L, D)
 
         model_a, loss_a_fn = _make_model_and_loss(D, V)
@@ -65,10 +64,10 @@ class TestChunkedCELossWithParamGrads(TestCase):
         model_b.output.load_state_dict(model_a.output.state_dict())
 
         loss_a, h_grad_a, w_grad_a = _chunked_loss_and_grads(
-            model_a, loss_a_fn, hidden_states, labels, global_valid_tokens
+            model_a, loss_a_fn, hidden_states, labels
         )
         loss_b, h_grad_b, w_grad_b = _chunked_loss_and_grads(
-            model_b, loss_b_fn, hidden_states, labels, global_valid_tokens
+            model_b, loss_b_fn, hidden_states, labels
         )
 
         self.assertEqual(loss_b, loss_a)

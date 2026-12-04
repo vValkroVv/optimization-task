@@ -4,22 +4,37 @@ torchtitan ``Module``. Output norm of the gated-delta linear-attention families
 import it lazily.
 """
 
+from typing import TypeAlias
+
 import torch
 from fla.modules import FusedRMSNormGated as _FusedRMSNormGated
-
-from typing import TypeAlias
 
 from torchtitan.config.schema.models.common.norms.fused_gated_rmsnorm import (
     FusedRMSNormGatedConfig,
 )
 from torchtitan.models.common.attention.linear.fla_custom_ops import gated_rmsnorm_op
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 __all__ = ["FusedRMSNormGated"]
 
 
-class FusedRMSNormGated(_FusedRMSNormGated, Module):
+class FusedRMSNormGated(_FusedRMSNormGated, Module, IOptimSpecProvider):
     """Configurable fla ``FusedRMSNormGated`` as a torchtitan ``Module``."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        return ModuleOptimSpec(
+            policies=tuple(
+                OptimParamSpec(name, "adam")
+                for name, _ in self.named_parameters(recurse=False)
+            ),
+            generic=True,
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = FusedRMSNormGatedConfig

@@ -7,7 +7,7 @@ import copy
 import math
 import os
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.nn as nn
@@ -26,7 +26,7 @@ from torch.distributed.pipelining.schedules import (
     ScheduleZBVZeroBubble,
 )
 
-from torchtitan.components.loss import ChunkedCELoss, LossFunction
+from torchtitan.components.loss import BaseLoss, ChunkedCELoss, LossFunction, MTPLoss
 from torchtitan.config import (
     ActivationCheckpointConfig,
     CompileConfig,
@@ -44,6 +44,7 @@ from torchtitan.distributed.pipeline_parallel_recv_pool import (
     pool_pipeline_recv_buffers,
     RecvPoolStage,
 )
+from torchtitan.protocols.batch import BatchMetadata
 from torchtitan.distributed.pipeline_grad_reduce import (
     install_per_microbatch_grad_reduce,
 )
@@ -395,31 +396,57 @@ def _get_pipeline_metadata(
     return num_virtual_stages, num_layers, input_weight, output_weight
 
 
-def _schedule_with_chunked_loss(
-    schedule_class: type[_PipelineSchedule], loss_fn: ChunkedCELoss
+def _schedule_with_batch_metadata(
+    schedule_class: type[_PipelineSchedule],
+    loss_fn: BaseLoss,
+    *,
+    sync_all_reduce: bool = False,
 ) -> type[_PipelineSchedule]:
-    """Subclass the schedule to pass sync policy only to real losses, never
-    to torch's shape probes (which call the loss directly)."""
+    """Bind explicit microbatch context only while real PP losses execute."""
 
-    class ChunkedLossSchedule(schedule_class):
-        _n_microbatches: int
-        _internal_losses: list[torch.Tensor]
+    class BatchMetadataSchedule(schedule_class):
+        _loss_kwarg_mbs: list[dict] | None = None
+
+        def step(self, *args, kwarg_mbs=None, **kwargs):
+            self._loss_kwarg_mbs = kwarg_mbs
+            try:
+                return super().step(*args, kwarg_mbs=kwarg_mbs, **kwargs)
+            finally:
+                self._loss_kwarg_mbs = None
+
+        def eval(self, *args, kwarg_mbs=None, **kwargs):
+            self._loss_kwarg_mbs = kwarg_mbs
+            try:
+                return super().eval(*args, kwarg_mbs=kwarg_mbs, **kwargs)
+            finally:
+                self._loss_kwarg_mbs = None
 
         def _maybe_compute_loss(
             self, stage, output, target_mbs, mb_index, loss_kwargs=None
         ):
             if stage.is_last:
                 loss_kwargs = dict(loss_kwargs or {})
-                loss_kwargs["sync_all_reduce"] = (
-                    loss_fn.is_last_accumulation_step
-                    # count losses, not mb_index: CSV schedules reorder IDs
-                    and len(self._internal_losses) == self._n_microbatches - 1
-                )
+                if self._loss_kwarg_mbs is not None:
+                    loss_kwargs["batch_metadata"] = self._loss_kwarg_mbs[mb_index][
+                        "batch_metadata"
+                    ]
+                if sync_all_reduce:
+                    loss_kwargs["sync_all_reduce"] = (
+                        loss_fn.is_last_accumulation_step
+                        and len(self._internal_losses) == self._n_microbatches - 1
+                    )
             return super()._maybe_compute_loss(
                 stage, output, target_mbs, mb_index, loss_kwargs
             )
 
-    return ChunkedLossSchedule
+    return BatchMetadataSchedule
+
+
+def _schedule_with_chunked_loss(
+    schedule_class: type[_PipelineSchedule], loss_fn: ChunkedCELoss
+) -> type[_PipelineSchedule]:
+    """Compatibility entry point for schedules requesting chunk synchronization."""
+    return _schedule_with_batch_metadata(schedule_class, loss_fn, sync_all_reduce=True)
 
 
 def _build_pipeline_schedule(
@@ -478,7 +505,18 @@ def _build_pipeline_schedule(
             "PipelineScheduleSingle is an abstract base class. "
             "Use a concrete single-stage schedule such as GPipe or 1F1B."
         )
-    make_schedule: Callable[..., _PipelineSchedule] = schedule_class
+    make_schedule: Callable[..., _PipelineSchedule] = (
+        _schedule_with_batch_metadata(
+            schedule_class,
+            loss_fn,
+            sync_all_reduce=(
+                parallelism.pipeline_parallel_grad_reduce != "off"
+                and isinstance(loss_fn, ChunkedCELoss)
+            ),
+        )
+        if isinstance(loss_fn, BaseLoss)
+        else schedule_class
+    )
     if parallelism.pipeline_parallel_grad_reduce != "off":
         if not backward_requires_autograd:
             raise ValueError(
@@ -486,8 +524,6 @@ def _build_pipeline_schedule(
                 "requires autograd backwards; Graph PP runs explicit "
                 "backward graphs, so FSDP hooks never fire in backward."
             )
-        if isinstance(loss_fn, ChunkedCELoss):
-            make_schedule = _schedule_with_chunked_loss(schedule_class, loss_fn)
     if looped_schedule:
         schedule = make_schedule(
             stages,
@@ -761,9 +797,20 @@ class MetadataSilentStage(RecvPoolStage):
         with pipeline_metadata_inference(), metadata_probe(self.submod):
             return super()._forward_metadata_inference(*args, **kwargs)
 
-    def _backward_metadata_inference(self, *args, **kwargs):
-        with metadata_probe(self.submod), suppress_aux_recording():
-            return super()._backward_metadata_inference(*args, **kwargs)
+    def _backward_metadata_inference(
+        self, loss_fn: BaseLoss | None = None, target=None, *args, **kwargs
+    ):
+        if isinstance(loss_fn, MTPLoss):
+            # The probe infers shapes without reading real row counts or masks.
+            kwargs["loss_kwargs"] = {
+                **(kwargs.get("loss_kwargs") or {}),
+                "batch_metadata": BatchMetadata(),
+            }
+        probe_scope = loss_fn.metadata_probe() if loss_fn is not None else nullcontext()
+        with metadata_probe(self.submod), suppress_aux_recording(), probe_scope:
+            return super()._backward_metadata_inference(
+                loss_fn, target, *args, **kwargs
+            )
 
 
 def _get_pp_rank_to_stage_indices_mapping(

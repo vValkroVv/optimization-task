@@ -144,12 +144,14 @@ class TestSimpleJobs:
             extra_env={"TB_LOG_DIR": "/data/tensorboard/run"},
             time_limit="12:00:00",
             requeue=True,
+            exclude_nodes="o1-transfer-01",
         )
 
         config = job.to_config()
 
         assert config.time_limit == "12:00:00"
         assert config.requeue is True
+        assert config.exclude_nodes == "o1-transfer-01"
         assert config.comment == "/data/tensorboard/run"
 
     def test_slurm_cpu_job_to_config_supports_rest_env_aliases(

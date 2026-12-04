@@ -35,13 +35,21 @@ def structural_dump(obj, *, semantic_types: bool = False):
         else:
             identity = f"{cls.__module__}.{cls.__qualname__}"
             type_key = "__class__"
+        fields = {
+            f.name: dump(getattr(obj, f.name))
+            for f in dataclasses.fields(obj)
+            if f.compare
+        }
+        # Keep the existing snapshots when the experimental CUDA route is off.
+        if (
+            semantic_types
+            and identity in ("loss:chunked_cross_entropy", "loss:mtp")
+            and fields.get("use_cuda_ce") is False
+        ):
+            del fields["use_cuda_ce"]
         return {
             type_key: identity,
-            **{
-                f.name: dump(getattr(obj, f.name))
-                for f in dataclasses.fields(obj)
-                if f.compare
-            },
+            **fields,
         }
     if isinstance(obj, functools.partial):
         return {

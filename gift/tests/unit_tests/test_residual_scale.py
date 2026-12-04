@@ -22,6 +22,8 @@ from torchtitan.models.common.residual_scale import (
     residual_scale_alpha,
 )
 
+from tests.utils import make_batch_metadata
+
 S = ResidualScaleSchedule
 
 
@@ -298,14 +300,32 @@ def test_saturated_scales_are_bit_identical() -> None:
         assert module is not None
         module.set_step(10_000)
     with torch.no_grad():
-        assert torch.equal(plain(x, rope), scaled(x, rope))
+        assert torch.equal(
+            plain(
+                x,
+                rope,
+                batch_metadata=make_batch_metadata(x),
+            ),
+            scaled(
+                x,
+                rope,
+                batch_metadata=make_batch_metadata(x),
+            ),
+        )
 
 
 def test_zero_attention_scale_drops_the_attention_branch() -> None:
     plain, scaled, rope, x = _pair(attn_residual_scale=_scale(start_value=0.0))
     with torch.no_grad():
         ffn_only = x + _ffn_branch(plain, x)
-        torch.testing.assert_close(scaled(x, rope), ffn_only)
+        torch.testing.assert_close(
+            scaled(
+                x,
+                rope,
+                batch_metadata=make_batch_metadata(x),
+            ),
+            ffn_only,
+        )
 
 
 def test_each_branch_scales_independently() -> None:
@@ -315,7 +335,14 @@ def test_each_branch_scales_independently() -> None:
         attn_in = plain.attention_norm(x)
         h = x + plain.post_attn_norm(plain.attention(attn_in, rope, None, None))
         expected = h + 0.5 * _ffn_branch(plain, h)
-        torch.testing.assert_close(scaled(x, rope), expected)
+        torch.testing.assert_close(
+            scaled(
+                x,
+                rope,
+                batch_metadata=make_batch_metadata(x),
+            ),
+            expected,
+        )
 
 
 def test_scale_without_post_norm() -> None:
@@ -329,11 +356,22 @@ def test_scale_without_post_norm() -> None:
     x = torch.randn(2, _SEQ_LEN, _DIM)
     with torch.no_grad():
         expected = x + block.attention(block.attention_norm(x), rope, None, None)
-        torch.testing.assert_close(block(x, rope), expected)
+        torch.testing.assert_close(
+            block(
+                x,
+                rope,
+                batch_metadata=make_batch_metadata(x),
+            ),
+            expected,
+        )
 
 
 def test_grad_flows_through_scaled_branch() -> None:
     _, scaled, rope, x = _pair(attn_residual_scale=_scale(start_value=0.5))
-    scaled(x, rope).sum().backward()
+    scaled(
+        x,
+        rope,
+        batch_metadata=make_batch_metadata(x),
+    ).sum().backward()
     assert scaled.attention.wo.weight.grad is not None
     assert scaled.attention.wo.weight.grad.abs().sum() > 0

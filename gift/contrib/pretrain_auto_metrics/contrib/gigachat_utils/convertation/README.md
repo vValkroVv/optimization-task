@@ -197,6 +197,9 @@ python scripts/submit_multinode_convertation_job.py
 | map_mixed_gigafsdp_to_mtp_safetensors | gigafsdp distcp → **local-monolith** safetensors с расширением MTP-голов: загружает distcp один раз, применяет EMA, реплицирует `mtp_block.mtp_layers.0` / `mtp_norms.0` в головы 1...N (аргумент `num_new_mtp_heads`, по умолчанию 2), сохраняет шарды по рангам в `rank{N:02d}/`. Поддерживает мультиранговый запуск. Терминальный маппер — `save_checkpoint` не вызывается. **После запуска всех рангов обязательно запустить `merge_safetensors_ranks.py` (см. ниже).** Детали MTP-голов и naming-конвенций — см. ниже раздел «MTP-мапперы». |
 | map_safetensors_to_mtp_safetensors | HF safetensors → **HF safetensors** с расширением MTP-голов: читает HF-чекп (должен уже иметь ≥1 готовую MTP голову), дублирует head 0 в `num_new_mtp_heads` дополнительных голов (по умолчанию 2) под `model.layers.{num_hidden_layers + num_nextn_predict_layers + j}.*`. На rank 0 пишет обновлённый `config.json` + `composer_state.pt` (с увеличенным `num_nextn_predict_layers`). Поддерживает мультиранговый запуск, шарды лежат в `rank{N:02d}/`. **После всех рангов — `merge_safetensors_ranks.py`.** Детали — см. раздел «MTP-мапперы». |
 | map_safetensors_graft_mtp_safetensors | HF safetensors + HF safetensors → **HF safetensors** (graft MTP-голов из другого чекпа): принимает base через `--input-checkpoint-path` и donor через `mtp_donor_path`. По умолчанию пересаживает все donor-головы, которых нет у base; режим append (дописать после) или replace (перезаписать существующие) контролируется `replace_base_heads`. На rank 0 пишет обновлённый `config.json`, `composer_state.pt` и `hf_assembly_plan.json` (триггер HF-постобработки в `merge_safetensors_ranks.py`). Поддерживает мультиранговый запуск. **После всех рангов — `merge_safetensors_ranks.py`** — он автоматически дособерёт HF-чекп (tokenizer, modeling_*.py, finalize config). Детали и параметры — см. раздел «MTP-мапперы». |
+| map_ggemm_to_ggemm3d, map_ggemm_to_sonic / map_sonic_to_ggemm | Монолитный fsdp чекпоинт: перестановка весов экспертов (`experts.weight1/weight2`, `_ema`, LoRA `base_layer`) между раскладкой grouped-GEMM (`DeepseekGMMMoeBlock`/`ScMoEBlock`) и SonicMoE (`SonicGMMMoeBlock`); при `skip_optimizer: false` так же переставляются моменты Adam, при `true` оптимайзер удаляется. См. раздел «Смена MoE-ядра». |
+| map_gigafsdp_ggemm_to_ggemm3d, map_gigafsdp_ggemm_to_sonic / map_gigafsdp_sonic_to_ggemm | То же для gigafsdp шардов (все `tp_rank*-ep_rank*` директории) без пересборки монолита: результат — шарды той же топологии (веса, EMA, Adam), пригодные для resume через `load_path`. `use_new_expert_weight_layout: true` даёт 3D-раскладку grouped-GEMM. |
+| map_safetensor_ggemm_to_sonic / map_safetensor_sonic_to_ggemm | То же для safetensors-директории (`config.json` / `composer_state.pt`), только веса. |
 | __map_tp_to_tp__ | Это фьюз нескольких мапперов для удобной смены tp_size у fsdp чекпоинта с packed attention. |
 | __map_fsdp_to_hf__ | Конвертирует Gigar / Gigaseek **fsdp** чекпоинт в hf формат (работает с packed attention и tp_size > 1) |
 | __map_hf_to_fsdp__ | Конвертирует HF model модель в Gigar **fsdp** чекпоинт (модель с packed attention и опционально работает с output_tp_size > 1) |
@@ -205,6 +208,41 @@ python scripts/submit_multinode_convertation_job.py
 | __map_vision_fsdp_to_omni_fsdp__ | Изменяет название слоев в fsdp чекпоинте GigaVision на подходящие для GigaOmni. Работает только для стандартной архитектуры intern_vit -> pixel_shuffle -> LLM |
 | __map_expand_embeddings_and_lm_head_fsdp__ | Расширяет слой эмбеддингов и lm_head *классического* монолитного чекпоинта на заданное количество токенов c нормальной инициализацией новых (работает с packed attention) |
 | 
+
+## Раскладка весов экспертов: grouped-GEMM ↔ SonicMoE
+
+`DeepseekGMMMoeBlock`/`ScMoEBlock` (grouped GEMM) хранят веса экспертов в двух раскладках, `SonicGMMMoeBlock` — в двух своих:
+
+```
+ggemm    weight1 (H, 2*I*E) == память (E, H, 2*I), последняя ось [gate(I) | up(I)]
+         weight2 (I*E, H)   == память (E, I, H)
+ggemm3d  weight1 (E, 2*I, H), строки [gate(I); up(I)];  weight2 (E, H, I)      -- use_new_expert_weight_layout (fp8 и SonicGMMMoeBlock по умолчанию)
+sonic    weight1 (H, 2*I*E) == память (E, 2*I, H), строки чередуются [g0, u0, g1, u1, ...]
+         weight2 (I*E, H)   == память (E, H, I)                                -- SonicGMMMoeBlock с use_native_sonic_layout: true
+```
+
+По умолчанию `SonicGMMMoeBlock` работает на `ggemm3d` (ядро читает [gate; up] напрямую), то есть чекпоинт
+`DeepseekGMMMoeBlock` с `use_new_expert_weight_layout: true` загружается в Sonic и обратно без какой-либо конверсии;
+2D-чекпоинт достаточно один раз перевести в 3D. Раскладка `sonic` нужна только для `use_native_sonic_layout: true`
+(и для старых sonic-чекпоинтов без `use_new_expert_weight_layout` — они native). Перестановки реализованы в
+`giga_fsdp/moe_expert_layout.py`; раскладка чекпоинта определяется по `moe_impl` / флагам в его HF-конфиге, модели — по yaml обучения.
+
+* **Онлайн при загрузке**: монолитный `.pt` в `load_path` → `giga_fsdp.utils.shard_checkpoint` переставляет веса, EMA и
+  моменты Adam при нарезке на шарды (ggemm ↔ ggemm3d ↔ sonic); safetensors → `utils_checkpoint.get_slice` (веса).
+  Прямая загрузка `.distcp`-шардов другого семейства (sonic ↔ ggemm) отклоняется composer'ом с ошибкой.
+* **Оффлайн**: `map_gigafsdp_ggemm_to_ggemm3d` (2D → 3D, шарды той же топологии, веса + EMA + Adam) и `map_ggemm_to_ggemm3d` (монолит);
+  для native-раскладки `map_gigafsdp_ggemm_to_sonic` / `map_gigafsdp_sonic_to_ggemm`, `map_ggemm_to_sonic` / `map_sonic_to_ggemm`,
+  `map_safetensor_*`. Мапперы записывают в конфиг чекпоинта `moe_impl`, `use_new_expert_weight_layout`, `use_native_sonic_layout`
+  и отказываются работать, если веса уже в целевой раскладке (`skip_moe_impl_check: true` снимает проверку семейства).
+
+```yaml
+# 2D grouped-GEMM чекпоинт -> 3D (для SonicGMMMoeBlock по умолчанию или fp8), с оптимайзером
+mappers: [map_gigafsdp_ggemm_to_ggemm3d]
+skip_optimizer: false      # при true оптимайзер удаляется из результата
+# use_new_expert_weight_layout: true   # для *_sonic_to_ggemm: писать 3D вместо 2D
+```
+
+Поддерживаются только оптимизаторы Adam-семейства (`exp_avg`, `exp_avg_sq`, `max_exp_avg_sq`).
 
 ## MTP-мапперы
 
@@ -330,7 +368,7 @@ python convertation/map-fsdp-to-fsdp.py \
 python convertation/map-fsdp-to-fsdp.py \
     --input-checkpoint-path .../ep0-ba3000-rank0.pt \
     --output-checkpoint-path .../hf_3k \ #folder
-    --mappers map_fsdp_lora_to_hf \
+    --mappers load_checkpoint map_merge_lora map_fsdp_to_hf \
     --input-tp-size 1
 ```
 

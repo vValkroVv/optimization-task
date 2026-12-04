@@ -18,6 +18,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from job_submitter.asserts.base import BaseJobAssertor
 from job_submitter.core.backends import CloudBackend, SlurmBackend
+from job_submitter.core.cloud_api import CloudApi, CloudJobReference
 from job_submitter.core.job_config import JobTemplate
 from job_submitter.core.job_templates.region_configs import (
     CLOUD_REGIONS,
@@ -91,6 +92,9 @@ class BaseJob(ABC, BaseJobAssertor):
     instance_type: Optional[str] = field(default=None, repr=False, init=False)
     allocation_name: Optional[str] = field(default=None, repr=False, init=False)
     _last_submitted_job: Optional[Any] = field(default=None, repr=False, init=False)
+    _cloud_job_ref: Optional[CloudJobReference] = field(
+        default=None, repr=False, init=False
+    )
 
     # Attributes scanned (in order) by the generic ``_tracking_config_path`` resolver.
     _TRACKING_CONFIG_ATTRS: ClassVar[tuple[str, ...]] = (
@@ -535,11 +539,7 @@ class BaseJob(ABC, BaseJobAssertor):
             return None
         if self.priority_class == "leads":
             return "leads"
-        if self._uses_team_qos():
-            return self._resolve_slurm_team()
-        if self.priority_class == "high":
-            return self.queue_name
-        return None
+        return self._resolve_slurm_team()
 
     def _resolve_gpu_type(self) -> Optional[str]:
         if self.gpu_type:
@@ -558,7 +558,7 @@ class BaseJob(ABC, BaseJobAssertor):
 
     def _resolve_allocation_name(self) -> Optional[str]:
         if self.region == "SR008":
-            if self.queue_name == "giga-audio":
+            if self.queue_name in ("giga-audio", "tmp-vision"):
                 return "alloc-giga-audio-h100-sr008"
             if self._is_tts_workspace():
                 return "alloc-sberdevices-gigatts-h100-sr008"
@@ -666,9 +666,7 @@ class BaseJob(ABC, BaseJobAssertor):
             self.queue_name = env_queue_name
             return env_queue_name
         elif self.submission_type == "slurm":
-            self.queue_name = (
-                self._resolve_slurm_team() if self._uses_team_qos() else None
-            )
+            self.queue_name = self._resolve_slurm_team()
         elif self.region == "SR006":
             self.queue_name = None
         elif self.region == "SR004":
@@ -790,6 +788,7 @@ class BaseJob(ABC, BaseJobAssertor):
         return returned_text or captured_text
 
     def _submit_config(self, cfg: JobTemplate) -> BaseJob:
+        self._cloud_job_ref = None
         if self.dry_run:
             print(f"Dry run: {cfg}")
             self._last_submitted_job = None
@@ -801,6 +800,9 @@ class BaseJob(ABC, BaseJobAssertor):
             if not isinstance(backend.last_submitted_job, SubmittedJobHandle):
                 raise TypeError("Cloud backend did not return monitorable job handle")
             self._last_submitted_job = backend.last_submitted_job
+            self._cloud_job_ref = CloudJobReference(
+                backend.last_submitted_job.job_name, cfg.region, backend.cloud_api
+            )
             self._auto_track_after_submit(cfg)
             return self
 
@@ -812,6 +814,24 @@ class BaseJob(ABC, BaseJobAssertor):
             return self
 
         raise ValueError(f"Unknown submission_type={cfg.submission_type}")
+
+    def submission_state(self) -> dict[str, str]:
+        if self._cloud_job_ref is None or not self._cloud_job_ref.job_id:
+            raise RuntimeError("No submitted ML Space job to save")
+        return self._cloud_job_ref.to_dict()
+
+    def attach(self, job_id: str, *, region: str, api: str) -> BaseJob:
+        if not job_id or not job_id.strip():
+            raise ValueError("ML Space job ID must not be empty")
+        if region not in self._CLOUD_REGION_VALUES:
+            raise ValueError(f"Unsupported cloud region: {region!r}")
+        reference = CloudJobReference(job_id, region, CloudApi(api))
+        handle = CloudBackend.attach(reference)
+        self._last_submitted_job = handle
+        self._cloud_job_ref = reference
+        self.region = region
+        self.submission_type = "cloud"
+        return self
 
     def monitor(
         self,

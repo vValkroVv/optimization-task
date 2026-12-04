@@ -1,9 +1,12 @@
 """Tests for the SubprocessManager class."""
 
+import os
 import subprocess
 import signal
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
+from unittest.mock import Mock
 
 import pytest
 from node_runner.src.subprocess_manager import (
@@ -64,6 +67,7 @@ class MockProcess:
         self.terminated = False
         self.killed = False
         self.wait_calls = 0
+        self.wait_timeouts: list[Optional[float]] = []
         self.raise_timeout_once = False
 
     def poll(self) -> Optional[int]:
@@ -77,6 +81,7 @@ class MockProcess:
 
     def wait(self, timeout: Optional[float] = None) -> int:
         self.wait_calls += 1
+        self.wait_timeouts.append(timeout)
         if self.raise_timeout_once:
             self.raise_timeout_once = False
             raise subprocess.TimeoutExpired(cmd="x", timeout=timeout)
@@ -347,8 +352,291 @@ class TestSubprocessManagerStart:
         manager._cleanup()
 
 
+class TestSubprocessManagerTimeout:
+    @pytest.mark.parametrize("detection", ["wait", "poll"])
+    def test_timeout_kills_process_group_and_preserves_failure(
+        self, detection, mock_popen, mock_log_capture, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic", lambda: 0
+        )
+        manager = SubprocessManager(
+            ["hung_shooter"], tmp_path / "run.log", None, timeout=86400
+        )
+        manager.start()
+        log_file = manager._log_fp
+        process = mock_popen["process"]
+        process.pid = 12345
+        signals = []
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.os.getpgid", lambda pid: 42
+        )
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.os.killpg",
+            lambda pgid, sig: signals.append((pgid, sig)),
+        )
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic", lambda: 86400
+        )
+
+        if detection == "wait":
+            process.raise_timeout_once = True
+            manager.wait_for_completion()
+        else:
+            assert manager.is_alive() is False
+
+        assert signals == [(42, signal.SIGKILL)]
+        assert manager.exit_code == 124
+        assert manager.is_successful() is False
+        assert log_file.closed
+        assert manager._log_fp is None
+        assert any("timed out" in message for message in mock_log_capture["error"])
+
+        manager.wait_for_completion()
+        assert manager.exit_code == 124
+
+    @pytest.mark.parametrize("timeout", [86400, 10800])
+    def test_wait_uses_remaining_time_since_process_start(
+        self, timeout, mock_popen, mock_log_capture, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic", lambda: 0
+        )
+        manager = SubprocessManager(DEFAULT_TEST_COMMAND, None, None, timeout=timeout)
+        manager.start()
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic", lambda: 7200
+        )
+
+        manager.wait_for_completion()
+
+        assert mock_popen["process"].wait_timeouts == [timeout - 7200]
+        assert manager.is_successful() is True
+
+    @pytest.mark.parametrize("timeout_kwargs", [{}, {"timeout": None}])
+    def test_missing_timeout_keeps_service_alive_and_waits_without_deadline(
+        self, timeout_kwargs, mock_popen, mock_log_capture, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic", lambda: 0
+        )
+        manager = SubprocessManager(DEFAULT_TEST_COMMAND, None, None, **timeout_kwargs)
+        manager.start()
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic", lambda: 86401
+        )
+
+        assert manager.is_alive() is True
+        manager.wait_for_completion()
+
+        assert mock_popen["process"].wait_timeouts == [None]
+        assert manager.is_successful() is True
+
+
 class TestSubprocessManagerStop:
     """Tests for stopping subprocesses."""
+
+    def test_shutdown_without_a_started_process_is_already_complete(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        kill = Mock()
+        killpg = Mock()
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.kill", kill)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+
+        manager.terminate_parent(timeout=5)
+        manager.kill_process_group()
+
+        assert manager.process_group_stopped() is True
+        kill.assert_not_called()
+        killpg.assert_not_called()
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_shutdown_of_reaped_absent_group_never_resignals_it(
+        self, monkeypatch, native
+    ):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=0)
+        manager.process.poll.return_value = 0
+        kill = Mock()
+        killpg = Mock(side_effect=ProcessLookupError)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.kill", kill)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+
+        if native:
+            manager.terminate_parent(timeout=5)
+        else:
+            manager.kill_process_group()
+
+        assert manager.process_group_stopped() is True
+        kill.assert_not_called()
+        assert all(call.args[1] == 0 for call in killpg.call_args_list)
+
+    def test_cleanup_reaps_launcher_if_the_group_disappears_before_kill(
+        self, monkeypatch
+    ):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        manager.process.wait.return_value = 0
+        manager.process.poll.return_value = 0
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.os.killpg",
+            Mock(side_effect=ProcessLookupError),
+        )
+
+        manager.kill_process_group()
+
+        manager.process.wait.assert_called_once_with(timeout=20)
+        assert manager.process_group_stopped() is True
+
+    def test_cleanup_waits_for_remaining_group_members_to_exit(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        manager.process.wait.return_value = 0
+        manager.process.poll.return_value = 0
+        killpg = Mock(side_effect=[None, None, ProcessLookupError])
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.sleep", lambda _: None
+        )
+
+        manager.kill_process_group()
+
+        assert manager.process_group_stopped() is True
+        assert [
+            call.args[1] for call in killpg.call_args_list if call.args[1] != 0
+        ] == [signal.SIGKILL]
+
+    def test_native_shutdown_waits_without_reaping_launcher(self):
+        manager = SubprocessManager(
+            [sys.executable, "-c", "import time; time.sleep(60)"], None, None
+        )
+        manager.start()
+        try:
+            manager.terminate_parent(timeout=5)
+            assert manager.process.returncode is None
+            exited = os.waitid(
+                os.P_PID, manager.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+            )
+            assert exited.si_pid == manager.process.pid
+            assert manager.process.wait(timeout=5) == -signal.SIGTERM
+            assert manager.process_group_stopped() is True
+        finally:
+            manager.process.kill()
+            manager.process.wait(timeout=5)
+
+    def test_native_shutdown_signals_only_the_launcher(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        killpg = Mock()
+        kill = Mock()
+        waitid = Mock(return_value=object())
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.kill", kill)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.waitid", waitid)
+
+        manager.terminate_parent(timeout=1800)
+
+        kill.assert_called_once_with(12345, signal.SIGTERM)
+        killpg.assert_not_called()
+
+    def test_native_shutdown_timeout_preserves_failure(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.kill", Mock())
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.os.waitid", lambda *a: None
+        )
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic",
+            Mock(side_effect=[0, 1801]),
+        )
+
+        with pytest.raises(subprocess.TimeoutExpired):
+            manager.terminate_parent(timeout=1800)
+        manager.process.wait.assert_not_called()
+
+    def test_cleanup_keeps_launcher_reserved_until_group_signal(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        signalled = []
+
+        def killpg(pid, sig):
+            if sig == signal.SIGKILL:
+                manager.process.poll.assert_not_called()
+                assert manager.process.returncode is None
+                signalled.append(pid)
+            else:
+                raise ProcessLookupError
+
+        manager.process.wait.return_value = 0
+        manager.process.poll.return_value = 0
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+
+        manager.kill_process_group()
+
+        assert signalled == [12345]
+        assert manager.process_group_stopped() is True
+
+    def test_cleanup_never_signals_group_after_launcher_was_reaped(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=0)
+        manager.process.poll.return_value = 0
+        killpg = Mock()
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+
+        with pytest.raises(SubprocessManagerError, match="launcher already reaped"):
+            manager.kill_process_group()
+
+        assert all(call.args[1] == 0 for call in killpg.call_args_list)
+
+    def test_cleanup_timeout_is_not_success_and_later_probe_only_observes(
+        self, monkeypatch
+    ):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        manager.process.poll.return_value = None
+        manager.process.wait.side_effect = subprocess.TimeoutExpired("launcher", 20)
+        killpg = Mock()
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+
+        with pytest.raises(subprocess.TimeoutExpired):
+            manager.kill_process_group()
+        assert manager.process_group_stopped() is False
+        killpg.assert_called_once_with(12345, signal.SIGKILL)
+
+        manager.process.poll.return_value = -signal.SIGKILL
+        killpg.side_effect = ProcessLookupError
+        assert manager.process_group_stopped() is True
+        assert killpg.call_args.args == (12345, 0)
+
+    def test_live_group_is_not_free_after_launcher_is_reaped(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=None)
+        manager.process.wait.return_value = 0
+        manager.process.poll.return_value = 0
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", Mock())
+        monkeypatch.setattr(
+            "node_runner.src.subprocess_manager.time.monotonic",
+            Mock(side_effect=[0, 21]),
+        )
+
+        with pytest.raises(
+            SubprocessManagerError, match="Process group 12345 did not exit"
+        ):
+            manager.kill_process_group()
+
+    def test_confirmed_cleanup_never_signals_a_reused_group_id(self, monkeypatch):
+        manager = SubprocessManager(["launcher"], None, None)
+        manager.process = Mock(pid=12345, returncode=0)
+        manager.process.poll.return_value = 0
+        killpg = Mock(side_effect=ProcessLookupError)
+        monkeypatch.setattr("node_runner.src.subprocess_manager.os.killpg", killpg)
+        assert manager.process_group_stopped() is True
+
+        killpg.reset_mock(side_effect=True)
+        manager.kill_process_group()
+        assert manager.process_group_stopped() is True
+        killpg.assert_not_called()
 
     def test_can_gracefully_stop_running_process(
         self,

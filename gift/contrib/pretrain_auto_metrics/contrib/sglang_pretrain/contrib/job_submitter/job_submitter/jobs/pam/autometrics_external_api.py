@@ -40,10 +40,13 @@ class AutometricsJobPAMExternalAPI(BaseJob, AutometricsExternalAPIAssertor):
         return load_pam_base_images(self.pam_root)
 
     def _resolve_base_image(self) -> Optional[str]:
-        assert self.sglang_tag in self.base_images, self._pretty_params_print(
+        if self.base_image:
+            return self.base_image
+        base_images = self.base_images
+        assert self.sglang_tag in base_images, self._pretty_params_print(
             {"sglang_tag": ["opensource", "custom", "custom_vision"]}
         )
-        return self.base_image or self.base_images[self.sglang_tag][self.region]
+        return base_images[self.sglang_tag][self.region]
 
     def _before_submit(self) -> None:
         return None

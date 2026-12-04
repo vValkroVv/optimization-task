@@ -5,11 +5,33 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, overload
 
+
+SAMPLING_PARAMETER_NAMES = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "sampling_seed",
+        "logit_bias",
+    }
+)
 
 SUPPORTED_TEMPLATE_VERSIONS = ("v4", "v4.1", "v5")
 SUPPORTED_CHAT_HANDLERS_MODES = ("custom", "opensource", "pretrain")
+
+
+@dataclass(frozen=True, slots=True)
+class EgressTarget:
+    url: str
+    verify: bool | str
+    proxy_host: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +50,17 @@ class ProxySettings:
     completions_url: str = ""
     generate_url: str = ""
     sampling_params: dict[str, Any] = field(default_factory=dict)
+    use_default_sampling_params: bool = False
     priority: int | None = None
+    egress_targets: dict[str, dict[str, EgressTarget]] = field(default_factory=dict)
+
+
+@overload
+def env(key: str, default: str) -> str: ...
+
+
+@overload
+def env(key: str, default: None = None) -> str | None: ...
 
 
 def env(key: str, default: Optional[str] = None) -> Optional[str]:
@@ -109,12 +141,17 @@ def load_settings() -> ProxySettings:
         chat_handlers_mode=chat_handlers_mode,
         logging_level=logging_level,
         sampling_params=env_json_dict("SAMPLING_PARAMS"),
+        use_default_sampling_params=env_bool("USE_DEFAULT_SAMPLING_PARAMS", False),
         chat_completions_url=env(
             "CHAT_COMPLETIONS_URL",
             f"{default_base_url}/v1/chat/completions",
         ),
         completions_url=env("COMPLETIONS_URL", f"{default_base_url}/v1/completions"),
         generate_url=env("GENERATE_URL", f"{default_base_url}/generate"),
+        egress_targets={
+            shooter: {target: EgressTarget(**spec) for target, spec in targets.items()}
+            for shooter, targets in env_json_dict("EGRESS_TARGETS").items()
+        },
     )
 
 
@@ -142,6 +179,9 @@ def print_settings(settings: ProxySettings) -> None:
     print(f"[obm_proxy] Generate URL: {settings.generate_url}")
     print(f"[obm_proxy] Tokenizer path: {settings.tokenizer_path}")
     print(f"[obm_proxy] Reasoning token budget: {settings.reasoning_token_budget}")
+    print(
+        f"[obm_proxy] Use backend sampling defaults: {settings.use_default_sampling_params}"
+    )
     print(f"[obm_proxy] Sampling overrides: {settings.sampling_params}")
     if settings.stats_enabled:
         print(

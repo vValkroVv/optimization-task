@@ -27,6 +27,7 @@ _POLICY_CHOICES = (
     "round_robin",
     "cache_aware",
     "power_of_two",
+    "least_tokens",
     "bucket",
     "manual",
     "consistent_hashing",

@@ -7,6 +7,8 @@
 from typing import TypeAlias, cast
 
 import torch
+
+from torchtitan.protocols.batch import BatchMetadata
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
@@ -20,6 +22,7 @@ from torchtitan.config.schema.protocols.model import BaseModelConfig
 from torchtitan.models.common.attention import AttentionMasksType
 from torchtitan.models.common.decoder_blocks.decoder import Decoder
 from torchtitan.models.common.embeddings.rope import _maybe_check_max_pos
+from torchtitan.models.common.embeddings.token_embeddings import mask_embedding_output
 from torchtitan.models.qwen3.model import Qwen3Model
 from torchtitan.protocols.model import ModelRuntimeConfig
 
@@ -414,6 +417,7 @@ class Qwen3VLModel(Qwen3Model):
         grid_thw: torch.Tensor | None,
         grid_thw_videos: torch.Tensor | None,
         special_tokens: dict[str, int],
+        token_mask: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         list[tuple[int, int, int, int]],
@@ -481,6 +485,13 @@ class Qwen3VLModel(Qwen3Model):
                 )
                 deepstack_video_features = deepstack_features
 
+        if self.tok_embeddings is not None:
+            inputs_embeds = mask_embedding_output(
+                inputs_embeds,
+                token_mask,
+                required=self._requires_embedding_token_mask,
+            )
+
         return (
             inputs_embeds,
             image_positions,
@@ -498,8 +509,7 @@ class Qwen3VLModel(Qwen3Model):
         grid_thw: torch.Tensor | None = None,
         grid_thw_videos: torch.Tensor | None = None,
         attention_masks: AttentionMasksType | None = None,
-        positions: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
+        batch_metadata: BatchMetadata,
         special_tokens: dict[str, int],
     ):
         """Forward pass of Qwen3-VL.
@@ -511,15 +521,15 @@ class Qwen3VLModel(Qwen3Model):
             grid_thw: Grid dimensions for images (num_images, 3)
             grid_thw_videos: Grid dimensions for videos (num_videos, 3)
             attention_masks: Attention masks for block_causal / flex attention
-            positions: Per-token position IDs (batch_size, seq_len) for packed sequences.
-                Each document's positions reset to 0. None means sequential positions.
-            token_mask: Non-padding token mask, used to exclude padding from the MoE
-                auxiliary losses. Vision layers do not take it (no text padding there).
+            batch_metadata: Packed positions and physical input validity. Vision
+                layers do not take it because they have no text padding.
             special_tokens: Special token definitions
 
         Returns:
             Output logits (batch_size, seq_len, vocab_size)
         """
+        positions = batch_metadata.positions
+        token_mask = batch_metadata.token_mask
         (
             inputs_embeds,
             image_positions,
@@ -533,6 +543,7 @@ class Qwen3VLModel(Qwen3Model):
             grid_thw=grid_thw,
             grid_thw_videos=grid_thw_videos,
             special_tokens=special_tokens,
+            token_mask=token_mask,
         )
 
         # Compute MRoPE freqs when vision inputs are present
@@ -553,7 +564,10 @@ class Qwen3VLModel(Qwen3Model):
         hidden_states = inputs_embeds
         for layer_idx, layer in self.layers.items():
             hidden_states = layer(
-                hidden_states, freqs_cis, attention_masks, positions, token_mask
+                hidden_states,
+                freqs_cis,
+                attention_masks,
+                batch_metadata=batch_metadata,
             )
 
             # Apply DeepStack: add visual features to early layer hidden states
@@ -580,9 +594,7 @@ class Qwen3VLModel(Qwen3Model):
                         deepstack_embeds=deepstack_video_features[layer_idx_int],
                     )
 
-        hidden_states = (
-            self.norm(hidden_states) if self.norm is not None else hidden_states
-        )
+        hidden_states = self._apply_final_norm(hidden_states, batch_metadata)
         if self._skip_lm_head:
             return hidden_states
         output = (

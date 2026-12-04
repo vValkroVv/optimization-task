@@ -28,6 +28,7 @@ from lm_eval.evaluator_utils import (
     run_task_tests,
 )
 from lm_eval.loggers import EvaluationTracker
+from lm_eval.loggers.evaluation_tracker import ENCRYPT_ENV
 from lm_eval.loggers.utils import add_env_info, add_tokenizer_info, get_git_commit_hash
 from lm_eval.tasks import TaskManager, get_task_dict
 from lm_eval.utils import (
@@ -362,9 +363,10 @@ def simple_evaluate(
                         task_obj.set_config(
                             key="generation_kwargs", value=gen_kwargs, update=True
                         )
-                    eval_logger.info(
-                        f"{task_obj.config.task}: Using gen_kwargs: {task_obj.config.generation_kwargs}"
-                    )
+                    if os.environ.get(ENCRYPT_ENV) != "1":
+                        eval_logger.info(
+                            f"{task_obj.config.task}: Using gen_kwargs: {task_obj.config.generation_kwargs}"
+                        )
 
                 if predict_only:
                     eval_logger.info(

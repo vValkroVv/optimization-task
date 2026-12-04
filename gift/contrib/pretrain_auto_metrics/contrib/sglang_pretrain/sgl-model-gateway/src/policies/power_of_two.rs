@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use rand::Rng;
 use tracing::debug;
 
-use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
+use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo, WorkerLoadSample};
 use crate::core::Worker;
 
 /// Power-of-two choices policy
@@ -65,10 +65,12 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         // Try to get high-fidelity token loads for BOTH workers
         let load1_tokens = loads_guard
             .as_ref()
-            .and_then(|m| m.get(worker1.url()).copied());
+            .and_then(|m| m.get(worker1.url()).copied())
+            .filter(|&load| load >= 0);
         let load2_tokens = loads_guard
             .as_ref()
-            .and_then(|m| m.get(worker2.url()).copied());
+            .and_then(|m| m.get(worker2.url()).copied())
+            .filter(|&load| load >= 0);
 
         // If either worker is missing token data (e.g. monitor failure),
         // we must degrade BOTH to request counts to ensure fairness.
@@ -113,6 +115,21 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
     fn update_loads(&self, loads: &HashMap<String, isize>) {
         if let Ok(mut cached) = self.cached_loads.write() {
             *cached = loads.clone();
+        }
+    }
+
+    fn update_worker_load(&self, worker: &Arc<dyn Worker>, load: Option<WorkerLoadSample>) {
+        if let Ok(mut cached) = self.cached_loads.write() {
+            cached.insert(
+                worker.url().to_owned(),
+                load.map_or(-1, |s| s.tokens as isize),
+            );
+        }
+    }
+
+    fn remove_worker_load(&self, worker: &Arc<dyn Worker>) {
+        if let Ok(mut cached) = self.cached_loads.write() {
+            cached.remove(worker.url());
         }
     }
 
@@ -385,5 +402,28 @@ mod tests {
         );
 
         println!("All edge case tests passed successfully.");
+    }
+    #[tokio::test]
+    async fn test_negative_token_sample_falls_back_for_both_workers() {
+        let policy = PowerOfTwoPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorkerBuilder::new("http://bad").build()),
+            Arc::new(BasicWorkerBuilder::new("http://good").build()),
+        ];
+        workers[0].increment_load();
+        policy.update_loads(
+            &[
+                ("http://bad".to_string(), -1),
+                ("http://good".to_string(), 100),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(
+            policy
+                .select_worker(&workers, &SelectWorkerInfo::default())
+                .await,
+            Some(1)
+        );
     }
 }

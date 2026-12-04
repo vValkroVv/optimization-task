@@ -4,15 +4,23 @@
 A :class:`...nn_modules.Linear` with optional tanh soft-capping of the logits.
 """
 
-import torch
+from typing import TYPE_CHECKING, TypeAlias
 
-from typing import TypeAlias
+import torch
 
 from torchtitan.config.schema.models.common.embeddings.token_debeddings import (
     UnembeddingConfig,
 )
 from torchtitan.models.common.nn_modules import Linear
 from torchtitan.models.common.regularization import apply_softcap
+from torchtitan.protocols.optim import (
+    MatrixSplitOptions,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
+
+if TYPE_CHECKING:
+    from torchtitan.distributed.gfsdp._direct_head_dw import DirectHeadDw
 
 __all__ = ["Unembedding"]
 
@@ -27,6 +35,15 @@ class Unembedding(Linear):
     so the cap has to travel with the module to reach the training path.
     """
 
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        return ModuleOptimSpec(
+            policies=tuple(
+                OptimParamSpec(name, "adam")
+                for name, _ in self.named_parameters(recurse=False)
+            ),
+            generic=True,
+        )
+
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = UnembeddingConfig
 
@@ -38,5 +55,12 @@ class Unembedding(Linear):
 
     # The argument must stay named ``input``: the lm_head ShardingConfig keys its
     # in_src / in_dst placements on that name (decoder_blocks/sharding.py).
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        return apply_softcap(super().forward(input), self.logit_softcap)
+    def forward(
+        self,
+        input: torch.Tensor,
+        *,
+        raw_logits: bool = False,
+        direct_head_dw: "DirectHeadDw | None" = None,
+    ) -> torch.Tensor:
+        logits = super().forward(input, direct_head_dw=direct_head_dw)
+        return logits if raw_logits else apply_softcap(logits, self.logit_softcap)

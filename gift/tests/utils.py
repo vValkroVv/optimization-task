@@ -10,6 +10,8 @@ import json
 import torch
 from torch.distributed.tensor import DTensor
 
+from torchtitan.protocols.batch import BatchMetadata
+
 
 def _hash_model_impl(
     model: torch.nn.Module,
@@ -120,3 +122,44 @@ def hash_gradient(
         include_weights=False,
         include_gradients=True,
     )
+
+
+def make_batch_metadata(
+    tokens: torch.Tensor, *, positions: torch.Tensor | None = None
+) -> BatchMetadata:
+    """Build required context for direct callers whose inputs have no padding."""
+    batch_size, seq_len = tokens.shape[:2]
+    physical = torch.ones((batch_size, seq_len), dtype=torch.bool, device=tokens.device)
+    if positions is None:
+        positions = torch.arange(
+            seq_len, dtype=torch.int32, device=tokens.device
+        ).expand(batch_size, -1)
+    return BatchMetadata(
+        positions=positions,
+        token_mask=physical,
+        token_labels_mask=physical,
+        pre_shift_target_counts=torch.full(
+            (batch_size,), seq_len, dtype=torch.int64, device=tokens.device
+        ),
+    )
+
+
+def make_loss_metadata(targets: torch.Tensor) -> BatchMetadata:
+    """Borrow explicit row counts and positions from a direct loss fixture."""
+    from torchtitan.components.loss import unpack_language_targets
+
+    _, positions, counts = unpack_language_targets(targets)
+    return BatchMetadata(positions=positions, pre_shift_target_counts=counts)
+
+
+def build_mtp_loss_with_target_metadata(config):
+    """Bind per-microbatch context in standalone native PP loss fixtures."""
+    from torchtitan.components.loss import MTPLoss
+
+    class TargetMetadataMTPLoss(MTPLoss):
+        def __call__(self, pred, targets, *args, **kwargs):
+            if "batch_metadata" not in kwargs:
+                kwargs["batch_metadata"] = make_loss_metadata(targets)
+            return super().__call__(pred, targets, *args, **kwargs)
+
+    return TargetMetadataMTPLoss(config)

@@ -46,7 +46,7 @@ def local_reorder(
     *,
     top_k: int,
     score_before_experts: bool,
-    keep_mask: torch.Tensor | None = None,
+    num_routes: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reorder tokens by expert assignment for local expert computation.
 
@@ -56,10 +56,10 @@ def local_reorder(
     Args:
         x_TD: ``(T, D)`` input tokens
         topk_scores_TK: ``(T, K)`` routing scores
-        topk_expert_ids_TK: ``(T, K)`` expert indices
+        topk_expert_ids_TK: ``(T, K)`` final expert indices; negative IDs are omitted
         top_k: ``K``, to map flattened positions back to tokens
         score_before_experts: apply scores here rather than after the experts
-        keep_mask: optional retained assignments; compact before gathering tokens
+        num_routes: retained route count already known on the host, if available
 
     Returns:
         routed_input_ND: ``(N, D)`` where N is the retained route count. Tokens in expert-sorted
@@ -67,14 +67,19 @@ def local_reorder(
         token_indices_experts_sorted_N: ``(N,)`` token-to-original mapping
         topk_scores_experts_sorted_N: ``(N,)`` scores in expert-sorted order
     """
-    # Reorder the token indices to match the order of the experts where N = T*K
     token_indices_experts_sorted_N = torch.argsort(
-        topk_expert_ids_TK.view(-1), stable=True
+        topk_expert_ids_TK.reshape(-1), stable=True
     )
-    if keep_mask is not None:
+    if num_routes is None:
+        valid_routes = topk_expert_ids_TK >= 0
         token_indices_experts_sorted_N = token_indices_experts_sorted_N[
-            keep_mask.reshape(-1)[token_indices_experts_sorted_N]
+            valid_routes.reshape(-1)[token_indices_experts_sorted_N]
         ]
+    else:
+        # Negative slots sort first; host counts select the retained suffix.
+        token_indices_experts_sorted_N = token_indices_experts_sorted_N.narrow(
+            0, token_indices_experts_sorted_N.numel() - num_routes, num_routes
+        )
     topk_scores_experts_sorted_N = topk_scores_TK.reshape(-1)[
         token_indices_experts_sorted_N
     ]
@@ -153,6 +158,7 @@ class LocalTokenDispatcher(BaseTokenDispatcher[LocalDispatchMetadata]):
         num_local_tokens_per_expert_E: torch.Tensor,
         *,
         score_before_experts: bool,
+        capacity_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, LocalDispatchMetadata]:
         """Reorder tokens by expert assignment for local expert computation.
 
@@ -174,6 +180,7 @@ class LocalTokenDispatcher(BaseTokenDispatcher[LocalDispatchMetadata]):
             topk_scores_TK,
             topk_expert_ids_TK,
             num_experts=num_local_tokens_per_expert_E.numel(),
+            capacity_mask=capacity_mask_T,
         )
         retained_counts = num_local_tokens_per_expert_E
         if keep is not None:
@@ -195,7 +202,6 @@ class LocalTokenDispatcher(BaseTokenDispatcher[LocalDispatchMetadata]):
             topk_expert_ids_TK,
             top_k=topk_scores_TK.size(-1),
             score_before_experts=score_before_experts,
-            keep_mask=keep,
         )
 
         metadata = LocalDispatchMetadata(

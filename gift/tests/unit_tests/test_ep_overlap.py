@@ -39,6 +39,7 @@ from torchtitan.models.common.moe import (
 )
 from torchtitan.models.common.moe.dispatch import BaseTokenDispatcher
 from torchtitan.models.common.nn_modules import Linear
+from tests.utils import make_batch_metadata
 
 DIM, HIDDEN, EXPERTS = 64, 128, 4
 
@@ -128,7 +129,8 @@ def test_the_shared_experts_run_between_the_combine_and_its_wait():
     moe.experts = _Recorder(calls, "experts")
     moe.shared_experts = _Recorder(calls, "shared_experts")
 
-    moe(torch.randn(1, 8, DIM))
+    x = torch.randn(1, 8, DIM)
+    moe(x, batch_metadata=make_batch_metadata(x))
 
     assert calls == ["experts", "shared_experts", "sync_combine"]
 

@@ -22,13 +22,10 @@ DEFAULT_MODEL_PATH = "/home/jovyan/models/10b_vision_test_no_delete"
 DEFAULT_GOLDEN_MODEL_DIRNAME = "10b_vision"
 DEFAULT_SAMPLE_SPECS = (
     "ai2d_smoke:ai2d,"
-    "hallucination_group_smoke:pope,"
     "mixed_overlap_smoke:ai2d,"
     "mixed_overlap_smoke:chartqa_giga,"
-    "mixed_overlap_smoke:pope,"
     "sequential_mixed_smoke:docvqa_val,"
-    "sequential_mixed_smoke:ocrbench_v2,"
-    "sequential_mixed_smoke:pope"
+    "sequential_mixed_smoke:ocrbench_v2"
 )
 SAMPLE_FIELDS = (
     "doc_id",

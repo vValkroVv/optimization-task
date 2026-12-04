@@ -413,8 +413,6 @@ class FaultTolerantTrainer(Trainer):
             loss = self.forward_backward_step(
                 input_dict=input_dict,
                 labels=labels,
-                # pyrefly: ignore [bad-argument-type]
-                global_valid_tokens=global_valid_tokens,
             )
             accumulated_losses.append(loss.detach())
 
@@ -497,6 +495,7 @@ class FaultTolerantTrainer(Trainer):
                 global_step=self.step,
                 base_folder=config.dump_folder,
                 leaf_folder=leaf_folder,
+                parallel_dims=self.parallel_dims,
             ) as profiler,
             # FT addition: maybe_semi_sync_training context manager
             maybe_semi_sync_training(

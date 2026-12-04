@@ -74,7 +74,7 @@ def fake_bench(monkeypatch: pytest.MonkeyPatch):
         called: dict = {}
 
         class FakeSP:
-            def __init__(self, cmd, log, cwd, run_name, env=None):
+            def __init__(self, cmd, log, cwd, run_name, env=None, timeout=None):
                 called.update(cmd=cmd, log=log, cwd=cwd, run_name=run_name, env=env)
 
             def start(self):

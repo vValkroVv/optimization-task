@@ -1,10 +1,11 @@
+import hashlib
 import json
 
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-from sglang.srt.entrypoints.openai.mean_var.protocol import sha256
+from sglang.srt.entrypoints.openai.mean_var.protocol import marker_prefix, sha256
 
 
 @pytest.fixture(autouse=True)
@@ -85,3 +86,44 @@ def bundle(tmp_path, protocol):
 @pytest.fixture
 def tokenizer(bundle):
     return AutoTokenizer.from_pretrained(bundle, local_files_only=True)
+
+
+@pytest.fixture
+def baseline_cache(bundle, protocol, tokenizer):
+    for name in ("config.json", "mean_var_head.safetensors"):
+        (bundle / name).write_text("{}")
+        protocol["runtime_sha256"][name] = sha256(bundle / name)
+    (bundle / "mean_var_protocol.json").write_text(json.dumps(protocol))
+    shards = {"model.safetensors": "a" * 64}
+    (bundle / "export_manifest.json").write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "protocol_sha256": sha256(bundle / "mean_var_protocol.json"),
+                "output_shards_sha256": shards,
+            }
+        )
+    )
+    ids = marker_prefix(tokenizer, protocol, "question", "answer")
+    path = bundle / "baseline.json"
+    path.write_text(
+        json.dumps(
+            {
+                "model": {
+                    "output_shards_sha256": shards,
+                    "runtime_sha256": {
+                        name: protocol["runtime_sha256"][name]
+                        for name in ("config.json", "mean_var_head.safetensors")
+                    },
+                    "sigma_floor": protocol["sigma_floor"],
+                },
+                "rewards": {
+                    hashlib.sha256(json.dumps(ids).encode()).hexdigest(): [
+                        float(sum(ids)),
+                        0.4,
+                    ]
+                },
+            }
+        )
+    )
+    return path

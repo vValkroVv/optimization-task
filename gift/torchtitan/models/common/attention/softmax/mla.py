@@ -5,18 +5,13 @@ DeepSeek-V3 style low-rank Q/KV compression with a decoupled RoPE head. Shared b
 """
 
 import math
-import os
 from typing import TypeAlias
 
 import torch
-from torch.distributed.tensor import DTensor
 
 from torchtitan.config.schema.models.common.attention.softmax.mla import MLAConfig
 from torchtitan.models.common.attention.const import AttentionMasksType
 from torchtitan.models.common.attention.softmax.gqa import SoftmaxAttention
-from torchtitan.models.common.attention.softmax.kernels.sdpa import (
-    ScaledDotProductAttention,
-)
 from torchtitan.models.common.embeddings.rope import (
     apply_rotary_emb_complex,
 )
@@ -25,15 +20,102 @@ from torchtitan.models.common.regularization import (
     aux_loss_args,
     declare_aux_loss,
     hidden_z_loss,
+    hidden_token_mask,
+)
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixPieceSpec,
+    MatrixSpec,
+    MatrixSplitOptions,
+    MatrixSplitSpec,
+    ModuleOptimSpec,
+    OptimParamSpec,
 )
 from torchtitan.tools.logging import logger
 
 __all__ = ["MLA"]
 
 
-class MLA(SoftmaxAttention):
+class MLA(SoftmaxAttention, IOptimSpecProvider):
     """MLA module. The inner softmax kernel (SDPA/Flex/Varlen) is pluggable via
     ``inner_attention``."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        split_heads = options.head_split_grouping is not None
+        q_name = "wq" if self.q_lora_rank == 0 else "wq_b"
+        kv_split = None
+        matrices: tuple[MatrixSpec, ...] = ()
+        if split_heads:
+            sub_splits = (
+                (self.qk_nope_head_dim, self.v_head_dim)
+                if options.split_kv_up_projection
+                else ()
+            )
+            if sub_splits and options.head_split_group_size != 1:
+                raise ValueError(
+                    "MLA K/V head splitting requires head_split_group_size=1"
+                )
+            kv_split = MatrixSplitSpec(
+                self.n_heads,
+                sub_splits=sub_splits,
+                group_size=options.head_split_group_size,
+            )
+        elif options.split_kv_up_projection:
+            # Storage interleaves K/V per head. Assemble independent whole K and
+            # V matrices, matching separate up-projections without changing weights.
+            head_width = self.qk_nope_head_dim + self.v_head_dim
+            matrices = tuple(
+                MatrixSpec(
+                    name,
+                    tuple(
+                        MatrixPieceSpec(
+                            "wkv_b.weight",
+                            (
+                                slice(
+                                    head * head_width + offset,
+                                    head * head_width + offset + width,
+                                ),
+                                slice(None),
+                            ),
+                        )
+                        for head in range(self.n_heads)
+                    ),
+                )
+                for name, offset, width in (
+                    ("kv_up_k", 0, self.qk_nope_head_dim),
+                    ("kv_up_v", self.qk_nope_head_dim, self.v_head_dim),
+                )
+            )
+        return ModuleOptimSpec(
+            policies=(
+                OptimParamSpec(
+                    f"{q_name}.weight",
+                    "muon",
+                    (
+                        MatrixSplitSpec(
+                            self.n_heads, group_size=options.head_split_group_size
+                        )
+                        if split_heads
+                        else None
+                    ),
+                ),
+                OptimParamSpec("wkv_b.weight", "muon", kv_split),
+                OptimParamSpec(
+                    "wo.weight",
+                    "muon",
+                    (
+                        MatrixSplitSpec(
+                            self.n_heads,
+                            dim=1,
+                            group_size=options.head_split_group_size,
+                        )
+                        if split_heads and options.head_split_output_projection
+                        else None
+                    ),
+                ),
+            ),
+            matrices=matrices,
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = MLAConfig
@@ -50,6 +132,8 @@ class MLA(SoftmaxAttention):
         self.v_head_dim = config.v_head_dim
         self._mla_q_latent_z_loss_coef = config.q_latent_hidden_z_loss_coef
         self._mla_kv_latent_z_loss_coef = config.kv_latent_hidden_z_loss_coef
+        self._mla_q_latent_abs_zero_grad = config.q_latent_hidden_z_loss_abs_zero_grad
+        self._mla_kv_latent_abs_zero_grad = config.kv_latent_hidden_z_loss_abs_zero_grad
         if self.q_lora_rank == 0 and self._mla_q_latent_z_loss_coef != 0.0:
             logger.warning(
                 "MLA q_latent_hidden_z_loss_coef is ignored when q_lora_rank=0: "
@@ -102,36 +186,6 @@ class MLA(SoftmaxAttention):
 
         self.inner_attention = config.inner_attention.build()
 
-        crop = (
-            type(self.inner_attention) is ScaledDotProductAttention
-            and self.n_heads == 32
-            and self.qk_nope_head_dim == 128
-            and self.qk_rope_head_dim == 64
-            and self.v_head_dim == 128
-        )
-        self._fused_rope = (
-            os.environ.get("GIFT_MLA_FUSED_ROPE") == "1"
-            and crop
-            and self.kv_lora_rank == 512
-            and self.q_lora_rank == 0
-            and self.alpha_q == 1.0
-            and config.yarn_factor is None
-        )
-
-    def parallelize(self, parallel_dims) -> None:
-        if parallel_dims.tp_enabled or parallel_dims.cp_enabled:
-            self._fused_rope = False
-        super().parallelize(parallel_dims)
-
-    def _rotate_query(self, q, freqs_cis, positions):
-        q_nope, q_pe = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-        )
-        (q_pe,) = apply_rotary_emb_complex(
-            q_pe, freqs_cis=freqs_cis, positions=positions
-        )
-        return torch.cat([q_nope, q_pe], dim=-1)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -150,79 +204,48 @@ class MLA(SoftmaxAttention):
             if self.training and self._mla_q_latent_z_loss_coef != 0.0:
                 q_latent = AddAuxiliaryLoss.apply(
                     q_latent,
-                    hidden_z_loss(q_latent, coef=self._mla_q_latent_z_loss_coef),
+                    hidden_z_loss(
+                        q_latent,
+                        coef=self._mla_q_latent_z_loss_coef,
+                        abs_zero_grad=self._mla_q_latent_abs_zero_grad,
+                        token_mask=hidden_token_mask(self),
+                    ),
                     *aux_loss_args(self, "hidden_z_loss.q_latent"),
                 )
             q = self.wq_b(q_latent)
         q = q.view(bsz, seqlen, -1, self.qk_head_dim)
-        use_fused_rope = (
-            self._fused_rope
-            and torch.compiler.is_compiling()
-            and attention_masks is None
-            and q.shape == (2, 4096, 32, 192)
-            and q.is_cuda
-            and q.dtype == torch.bfloat16
-            and q.is_contiguous()
-            and freqs_cis.shape == (4096, 32)
-            and freqs_cis.dtype == torch.complex64
-            and not freqs_cis.requires_grad
-            and freqs_cis.device == q.device
-            and freqs_cis.is_contiguous()
-            and positions is not None
-            and positions.shape == (2, 4096)
-            and positions.dtype == torch.int32
-            and positions.device == q.device
-            and positions.is_contiguous()
-            and not isinstance(q, DTensor)
-            and not isinstance(freqs_cis, DTensor)
-            and not isinstance(positions, DTensor)
-            # CP alone can wrap inner attention without calling parallelize().
-            and not getattr(self.inner_attention, "_context_parallel_enabled", False)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
-        if not use_fused_rope:
-            q = self._rotate_query(q, freqs_cis, positions)
+        (q_pe,) = apply_rotary_emb_complex(
+            q_pe, freqs_cis=freqs_cis, positions=positions
+        )
+        q = torch.cat([q_nope, q_pe], dim=-1)
 
         # Key-value projection
         kv = self.wkv_a(x)
         kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
 
-        if not use_fused_rope:
-            (k_pe,) = apply_rotary_emb_complex(
-                k_pe.unsqueeze(2), freqs_cis=freqs_cis, positions=positions
-            )
+        (k_pe,) = apply_rotary_emb_complex(
+            k_pe.unsqueeze(2), freqs_cis=freqs_cis, positions=positions
+        )
 
+        kv = self.alpha_kv * self.kv_norm(kv)
         if self.training and self._mla_kv_latent_z_loss_coef != 0.0:
             kv = AddAuxiliaryLoss.apply(
                 kv,
-                hidden_z_loss(kv, coef=self._mla_kv_latent_z_loss_coef),
+                hidden_z_loss(
+                    kv,
+                    coef=self._mla_kv_latent_z_loss_coef,
+                    abs_zero_grad=self._mla_kv_latent_abs_zero_grad,
+                    token_mask=hidden_token_mask(self),
+                ),
                 *aux_loss_args(self, "hidden_z_loss.kv_latent"),
             )
-        kv = self.alpha_kv * self.kv_norm(kv)
         kv = self.wkv_b(kv)
         kv = kv.view(bsz, seqlen, -1, self.qk_nope_head_dim + self.v_head_dim)
         k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        if (
-            use_fused_rope
-            and k_nope.shape == (2, 4096, 32, 128)
-            and k_nope.stride() == (4096 * 8192, 8192, 256, 1)
-            and k_pe.stride() == (4096 * 576, 576, 1)
-            and k_nope.device == k_pe.device == q.device
-            and k_nope.dtype == k_pe.dtype == torch.bfloat16
-            and not isinstance(k_nope, DTensor)
-            and not isinstance(k_pe, DTensor)
-        ):
-            from torchtitan.models.common.attention.softmax.mla_rope_pack import (
-                MLARoPEPack,
-            )
-
-            q, k = MLARoPEPack.apply(q, k_nope, k_pe, freqs_cis, positions)
-        else:
-            if use_fused_rope:
-                q = self._rotate_query(q, freqs_cis, positions)
-                (k_pe,) = apply_rotary_emb_complex(
-                    k_pe.unsqueeze(2), freqs_cis=freqs_cis, positions=positions
-                )
-            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_heads, -1)], dim=-1)
+        k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_heads, -1)], dim=-1)
 
         output = self.inner_attention(
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale

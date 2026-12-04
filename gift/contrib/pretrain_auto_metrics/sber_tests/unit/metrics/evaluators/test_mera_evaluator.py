@@ -578,7 +578,13 @@ class TestMeraEvaluatorRunAndJd:
 
         class _Pool:
             def __init__(
-                self, cmds_to_run, max_parallel, autometrics_log_file, cwd, env=None
+                self,
+                cmds_to_run,
+                max_parallel,
+                autometrics_log_file,
+                cwd,
+                env=None,
+                timeout=None,
             ):
                 assert cmds_to_run == {"a": ["cmd"]}
                 assert max_parallel == 3
@@ -604,7 +610,13 @@ class TestMeraEvaluatorRunAndJd:
 
         class _Pool:
             def __init__(
-                self, cmds_to_run, max_parallel, autometrics_log_file, cwd, env=None
+                self,
+                cmds_to_run,
+                max_parallel,
+                autometrics_log_file,
+                cwd,
+                env=None,
+                timeout=None,
             ):
                 captured_env["env"] = env
 

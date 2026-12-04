@@ -317,7 +317,7 @@ def layerwise_unshard(flatten_state_dicts : List[torch.Tensor],
 
     if layer_name is None:
         layer_name = meta[MetaInfoKeys.OPTIMIZER_STATE_IDX_TO_LAYER_NAME][state_idx]
-    layer_name = layer_name.lstrip("model.")
+    layer_name = layer_name.removeprefix("model.")
 
     meta_info_idx, param_group = get_layer_meta_info_idx(layer_name, meta)
 
@@ -346,6 +346,10 @@ def layerwise_unshard(flatten_state_dicts : List[torch.Tensor],
 def _unshard_gigafsdp_optimizer(flatten_opt_state_dicts : List[OD],
                                 meta : Dict[str, Any]):
     optimizer_name = list(flatten_opt_state_dicts[0].keys())[0]
+    if optimizer_name == 'Muon' or 'muon_meta' in flatten_opt_state_dicts[0][optimizer_name]:
+        from giga_fsdp.muon_checkpoint import unshard_muon_optimizer
+        return {optimizer_name: unshard_muon_optimizer(
+            [state[optimizer_name] for state in flatten_opt_state_dicts], meta, layerwise_unshard)}
     unshard_opt_state_dict = copy.deepcopy(flatten_opt_state_dicts[0])
     unshard_state = unshard_opt_state_dict[optimizer_name]['state']
     unshard_param_groups = unshard_opt_state_dict[optimizer_name]['param_groups']
@@ -379,6 +383,8 @@ def unshard_gigafsdp_optimizer(flatten_opt_state_dicts : List[OD],
     from giga_fsdp import MetaInfoKeys
 
     if MetaInfoKeys.PARAMS_MAPPING in meta:
+        if any(name == 'Muon' or 'muon_meta' in state for name, state in flatten_opt_state_dicts[0].items()):
+            raise ValueError('Legacy GigaFSDP metadata cannot unshard Muon optimizer state; load weights only')
         return legacy_unshard_gigafsdp_optimizer(flatten_opt_state_dicts, meta)
     else:
         return _unshard_gigafsdp_optimizer(flatten_opt_state_dicts, meta)

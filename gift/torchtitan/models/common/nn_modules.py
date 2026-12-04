@@ -16,8 +16,8 @@ Norms live in :mod:`torchtitan.models.common.norms` and embeddings in
 
 from typing import TYPE_CHECKING, TypeAlias
 
-import torch.nn as nn
 from torch import Tensor
+import torch.nn as nn
 
 from torchtitan.config.schema.models.common.nn_modules import (
     Conv1dConfig,
@@ -28,13 +28,25 @@ from torchtitan.config.schema.models.common.nn_modules import (
     SiLUConfig,
 )
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.optim import (
+    IOptimSpecProvider,
+    MatrixSplitOptions,
+    ModuleOptimSpec,
+    OptimParamSpec,
+)
 
 if TYPE_CHECKING:
-    from torchtitan.distributed.gfsdp._staged_head_dw import StagedHeadDw
+    from torchtitan.distributed.gfsdp._direct_head_dw import DirectHeadDw
 
 
-class Conv1d(nn.Conv1d, Module):
+class Conv1d(nn.Conv1d, Module, IOptimSpecProvider):
     """Configurable nn.Conv1d."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        policies = [OptimParamSpec("weight", "adam")]
+        if self.bias is not None:
+            policies.append(OptimParamSpec("bias", "adam"))
+        return ModuleOptimSpec(policies=tuple(policies), generic=True)
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = Conv1dConfig
@@ -51,8 +63,14 @@ class Conv1d(nn.Conv1d, Module):
         )
 
 
-class Conv2d(nn.Conv2d, Module):
+class Conv2d(nn.Conv2d, Module, IOptimSpecProvider):
     """Configurable nn.Conv2d."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        policies = [OptimParamSpec("weight", "adam")]
+        if self.bias is not None:
+            policies.append(OptimParamSpec("bias", "adam"))
+        return ModuleOptimSpec(policies=tuple(policies), generic=True)
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = Conv2dConfig
@@ -88,8 +106,14 @@ class Identity(nn.Identity, Module):
         super().__init__()
 
 
-class Linear(nn.Linear, Module):
+class Linear(nn.Linear, Module, IOptimSpecProvider):
     """Configurable nn.Linear."""
+
+    def optim_spec(self, *, options: MatrixSplitOptions) -> ModuleOptimSpec:
+        policies = [OptimParamSpec("weight", "muon")]
+        if self.bias is not None:
+            policies.append(OptimParamSpec("bias", "adam"))
+        return ModuleOptimSpec(policies=tuple(policies), generic=True)
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = LinearConfig
@@ -99,10 +123,10 @@ class Linear(nn.Linear, Module):
         super().__init__(in_features, out_features, bias=config.bias)
 
     def forward(
-        self, input: Tensor, *, _staged_head_dw: "StagedHeadDw | None" = None
+        self, input: Tensor, *, direct_head_dw: "DirectHeadDw | None" = None
     ) -> Tensor:
-        if _staged_head_dw is not None:
-            return _staged_head_dw.linear(input, self.weight)
+        if direct_head_dw is not None:
+            return direct_head_dw.linear(input, self.weight)
         return super().forward(input)
 
 

@@ -9,12 +9,13 @@ from typing import Any, Iterable, Tuple, Dict, List, Optional
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from collections import defaultdict
+from itertools import accumulate
 from transformers import PretrainedConfig, AutoConfig
 
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.managers.schedule_batch import MultimodalInputs, MultimodalDataItem
+from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.mm_utils import MultiModalityDataPaddingPatternMultimodalTokens
 
 
@@ -72,6 +73,17 @@ class GigaOmniDataState:
 
 
 class GigaOmniForCausalLM(nn.Module):
+    # A video request runs the checkpoint's data flow on its prompt ids, which the batch
+    # only has with padded placeholders: the processor puts them on the video item, with
+    # the video's first position and its soundtrack.
+    INPUT_IDS_KEY = "gigaomni_input_ids"
+    VIDEO_START_KEY = "gigaomni_video_start"
+    # the rows of a video request's prompt, kept on its video item across its prefill chunks
+    PROMPT_EMBEDS_KEY = "gigaomni_prompt_embeds"
+    # llm-foundry's name of a video with its soundtrack: file type, processor bundle
+    # and `modality_inputs` key of the soundtrack route
+    VIDEO_AUDIO_KEY = "video_audio"
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -110,40 +122,8 @@ class GigaOmniForCausalLM(nn.Module):
             not torch.cuda.is_current_stream_capturing() and 
             forward_batch.contains_mm_inputs()
         ):
-            modality_inputs = self._get_modality_inputs_from_mm_inputs(forward_batch.mm_inputs)            
-
-            for modality in self.modalities:
-                modality.update_modality_inputs_with_dummy_values(modality_inputs)
-
-            data_state = GigaOmniDataState(
-                modality_inputs=defaultdict(dict, modality_inputs)
-            )
-            data_state.update("modality_inputs", "text", {
-                "input_ids": input_ids,
-                "extend_prefix_lens_cpu": forward_batch.extend_prefix_lens_cpu,
-                "extend_seq_lens_cpu": forward_batch.extend_seq_lens_cpu,
-            })
-
-            self._forward_components(data_state, self.encoders, "encoder")
-
-            embeddings = self.language_model.get_input_embeddings()
-            text_input_ids = data_state.get("modality_inputs", "text", key="input_ids")
-
-            # mm placeholder ids are fake (>= vocab), embed 0 instead; merge overwrites them
-            mm_placeholder_mask = text_input_ids >= embeddings.num_embeddings
-            data_state.update("modality_inputs", "text", {"mm_placeholder_mask": mm_placeholder_mask})
-            data_state.update(
-                "encoder_outputs",
-                "text",
-                {"inputs_embeds": embeddings(text_input_ids.masked_fill(mm_placeholder_mask, 0))},
-            )
-
-            self._forward_components(data_state, self.adapters, "adapter")
-
-            for modality in self.modalities:
-                modality.process_inputs_for_language_model(data_state)
-
-            inputs_embeds = self._merge_modality_embeddings(data_state)
+            inputs_embeds = self._embed_non_video_requests(input_ids, forward_batch)
+            self._embed_video_requests(inputs_embeds, forward_batch)
         else:
             inputs_embeds = self.language_model.get_input_embeddings()(input_ids)
 
@@ -316,6 +296,223 @@ class GigaOmniForCausalLM(nn.Module):
             "Some mm placeholder positions were not overwritten by modality embeddings!"
         )
         return flat_llm_inputs_embeds.reshape(llm_inputs_embeds.shape).contiguous()
+
+    @staticmethod
+    def _video_item(mm_input: Optional[MultimodalInputs]) -> Optional[MultimodalDataItem]:
+        """Finds the video item of a request.
+
+        Args:
+            mm_input: Multimodal inputs of the request, `None` for a text request.
+
+        Returns:
+            The video item, `None` without a video.
+        """
+        if mm_input is None:
+            return None
+
+        return next((item for item in mm_input.mm_items if item.modality == Modality.VIDEO), None)
+
+    def _run_data_flow(
+        self,
+        modality_inputs: Dict[str, Dict[str, Any]],
+        text_inputs: Dict[str, Any],
+    ) -> GigaOmniDataState:
+        """Runs the checkpoint's encoders, embeds the text, runs the adapters and
+        `process_inputs_for_language_model`.
+
+        Args:
+            modality_inputs: Bundles by modality name; absent modalities get dummy values.
+            text_inputs: The `text` modality inputs: ids, and for a batch its extend
+                lengths and placeholder mask.
+
+        Returns:
+            The data state after the adapters, for the caller's merge.
+        """
+        for modality in self.modalities:
+            modality.update_modality_inputs_with_dummy_values(modality_inputs)
+
+        data_state = GigaOmniDataState(modality_inputs=defaultdict(dict, modality_inputs))
+        data_state.update("modality_inputs", "text", text_inputs)
+        self._forward_components(data_state, self.encoders, "encoder")
+
+        embeddings = self.language_model.get_input_embeddings()
+        input_ids = data_state.get("modality_inputs", "text", key="input_ids")
+        # mm placeholder ids are fake (>= vocab), embed 0 instead; merge overwrites them
+        inputs_embeds = embeddings(input_ids.masked_fill(input_ids >= embeddings.num_embeddings, 0))
+        data_state.update("encoder_outputs", "text", {"inputs_embeds": inputs_embeds})
+        self._forward_components(data_state, self.adapters, "adapter")
+
+        for modality in self.modalities:
+            modality.process_inputs_for_language_model(data_state)
+
+        return data_state
+
+    def _embed_non_video_requests(self, input_ids: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
+        """Embeds the batch: text everywhere, media of the requests without a video.
+
+        The media of all requests without a video go through one data flow pass and
+        are merged by sglang's offsets. Rows of requests with a video keep their text
+        embedding, their media included; `_embed_video_requests` overwrites them in
+        the windows that reach the media.
+
+        Args:
+            input_ids: Scheduled ids of the batch, placeholders padded to hash values.
+            forward_batch: The batch.
+
+        Returns:
+            One embedding per scheduled position.
+        """
+        embeddings = self.language_model.get_input_embeddings()
+        mm_placeholder_mask = input_ids >= embeddings.num_embeddings
+
+        has_video = [self._video_item(mm_input) is not None for mm_input in forward_batch.mm_inputs]
+        mm_inputs = [None if video else mm_input for video, mm_input in zip(has_video, forward_batch.mm_inputs)]
+
+        if all(mm_input is None for mm_input in mm_inputs):
+            return embeddings(input_ids.masked_fill(mm_placeholder_mask, 0))
+
+        # the merge must not write into the rows of video requests
+        extend_starts = [0, *accumulate(forward_batch.extend_seq_lens_cpu)]
+
+        for idx, video in enumerate(has_video):
+            if video:
+                mm_placeholder_mask[extend_starts[idx] : extend_starts[idx + 1]] = False
+
+        data_state = self._run_data_flow(
+            self._get_modality_inputs_from_mm_inputs(mm_inputs),
+            {
+                "input_ids": input_ids,
+                "extend_prefix_lens_cpu": forward_batch.extend_prefix_lens_cpu,
+                "extend_seq_lens_cpu": forward_batch.extend_seq_lens_cpu,
+                "mm_placeholder_mask": mm_placeholder_mask,
+            },
+        )
+
+        return self._merge_modality_embeddings(data_state)
+
+    def _embed_video_requests(self, inputs_embeds: torch.Tensor, forward_batch: ForwardBatch) -> None:
+        """Writes the prompt rows of every request with a video into `inputs_embeds`.
+
+        Each such request runs the data flow on its own processor ids
+        (`_embed_video_prompt`) once, in the first extend window that reaches
+        its media, and keeps the rows until the window with its last media
+        position. Windows outside the media are text, embedded by
+        `_embed_non_video_requests`: a new question after a cached video runs
+        no encoder.
+
+        Args:
+            inputs_embeds: Embeddings of the batch from `_embed_non_video_requests`,
+                overwritten in place.
+            forward_batch: The batch.
+        """
+        extend_starts = [0, *accumulate(forward_batch.extend_seq_lens_cpu)]
+
+        for idx, mm_input in enumerate(forward_batch.mm_inputs):
+            video = self._video_item(mm_input)
+
+            if video is None:
+                continue
+
+            data = video.model_specific_data
+            num_input_ids = data[self.INPUT_IDS_KEY].numel()
+            prefix_len = forward_batch.extend_prefix_lens_cpu[idx]
+            start, end = extend_starts[idx], extend_starts[idx + 1]
+            window_end = prefix_len + end - start
+
+            # a session turn shifts the video or adds media past its prompt; the processor
+            # refuses such requests
+            assert video.offsets[0][0] == data[self.VIDEO_START_KEY] and all(
+                item_end < num_input_ids for item in mm_input.mm_items for _, item_end in item.offsets
+            ), "GigaOmni does not support native sessions for requests with media"
+
+            first, last = self._media_span(data[self.INPUT_IDS_KEY])
+
+            # text before the media, or after it (the assert above rules out media past
+            # the prompt): the question after a cached video, the output of a retracted
+            # or mixed-in decode request
+            if window_end <= first or prefix_len > last:
+                continue
+
+            if self.PROMPT_EMBEDS_KEY not in data:
+                data[self.PROMPT_EMBEDS_KEY] = self._embed_video_prompt(mm_input)
+
+            request_embeds = data[self.PROMPT_EMBEDS_KEY][prefix_len:window_end]
+            inputs_embeds[start : start + len(request_embeds)] = request_embeds
+
+            # the later windows of the request are text
+            if window_end > last:
+                del data[self.PROMPT_EMBEDS_KEY]
+
+    def _media_span(self, input_ids: torch.Tensor) -> Tuple[int, int]:
+        """Finds the first and last prompt positions a modality fills.
+
+        The span covers the placeholders of every modality (frames, soundtrack
+        chunks, images, audio): `_embed_non_video_requests` embeds none of a video
+        request's media, and the token reduction reorders positions only between
+        the first and last placeholder of a video, so the rows outside the span
+        are text.
+
+        Args:
+            input_ids: The processor's ids of the prompt.
+
+        Returns:
+            The first and last placeholder positions.
+        """
+        placeholder_ids = torch.tensor(
+            [modality.config.modality_output["placeholder_token_id"] for modality in self.modalities]
+        )
+        positions = torch.isin(input_ids, placeholder_ids).nonzero().flatten()
+
+        return int(positions[0]), int(positions[-1])
+
+    def _embed_video_prompt(self, mm_input: MultimodalInputs) -> torch.Tensor:
+        """Embeds the whole prompt of a request with a video.
+
+        Runs the data flow on the processor's ids, batch size 1, as in training.
+        The processor already writes the placeholders a reducing video adapter
+        keeps; the adapter keeps their length and moves each frame's kept
+        placeholders under its own timestamp and soundtrack chunk. The modality
+        embeddings are then merged by placeholder id on the ids it returns.
+
+        Args:
+            mm_input: Multimodal inputs of the request.
+
+        Returns:
+            One embedding per scheduled prompt position.
+        """
+        video = self._video_item(mm_input).model_specific_data
+        modality_inputs = self._get_modality_inputs_from_mm_inputs([mm_input])
+        # llmf main's reduction calls `.item()` on it, a tensor as in the training collator;
+        # older exports write no crop count
+        if "num_crops_per_frame" in modality_inputs["video"]:
+            modality_inputs["video"]["num_crops_per_frame"] = torch.as_tensor(
+                modality_inputs["video"]["num_crops_per_frame"]
+            ).view(1)
+
+        if video[self.VIDEO_AUDIO_KEY] is not None:
+            modality_inputs[self.VIDEO_AUDIO_KEY] = dict(video[self.VIDEO_AUDIO_KEY])
+
+        device = self.language_model.get_input_embeddings().weight.device
+        num_input_ids = video[self.INPUT_IDS_KEY].numel()
+        input_ids = video[self.INPUT_IDS_KEY].to(device).view(1, -1)
+        data_state = self._run_data_flow(modality_inputs, {"input_ids": input_ids})
+
+        input_ids = data_state.get("modality_inputs", "text", key="input_ids").reshape(-1)
+        inputs_embeds = data_state.get("encoder_outputs", "text", key="inputs_embeds").reshape(input_ids.numel(), -1)
+        assert input_ids.numel() == num_input_ids, (
+            f"Token reduction kept {input_ids.numel()} positions, the processor scheduled {num_input_ids}!"
+        )
+
+        for modality in self.modalities:
+            output_cfg = modality.config.modality_output
+            placeholder_mask = input_ids == output_cfg["placeholder_token_id"]
+
+            # a modality with no placeholders here ran on dummy inputs
+            if placeholder_mask.any():
+                modality_embeds = data_state.get(**{k: v for k, v in output_cfg.items() if k in ("type", "name", "key")})
+                inputs_embeds[placeholder_mask] = modality_embeds.reshape(-1, inputs_embeds.shape[-1]).to(inputs_embeds.dtype)
+
+        return inputs_embeds
 
     def _get_modality_inputs_from_mm_inputs(self, mm_inputs: List[MultimodalInputs]) -> Dict[str, Dict[str, Any]]:
         modality_inputs = defaultdict(list, [])

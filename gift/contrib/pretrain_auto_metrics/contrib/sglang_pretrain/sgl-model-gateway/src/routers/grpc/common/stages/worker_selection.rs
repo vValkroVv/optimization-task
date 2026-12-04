@@ -8,12 +8,12 @@ use tracing::{error, warn};
 
 use super::PipelineStage;
 use crate::{
-    core::{ConnectionMode, Worker, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID},
+    core::{ConnectionMode, Worker, WorkerLoadGuard, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID},
     observability::metrics::{metrics_labels, Metrics},
     policies::{PolicyRegistry, SelectWorkerInfo},
     routers::{
         error,
-        grpc::context::{RequestContext, WorkerSelection},
+        grpc::context::{LoadGuards, RequestContext, WorkerSelection},
     },
 };
 
@@ -76,13 +76,16 @@ impl PipelineStage for WorkerSelectionStage {
 
         let headers = ctx.input.headers.as_ref();
 
-        let workers = match self.mode {
+        let (workers, guards) = match self.mode {
             WorkerSelectionMode::Regular => {
                 match self
                     .select_single_worker(ctx.input.model_id.as_deref(), text, tokens, headers)
                     .await
                 {
-                    Some(w) => WorkerSelection::Single { worker: w },
+                    Some((worker, guard)) => (
+                        WorkerSelection::Single { worker },
+                        LoadGuards::Single { _guard: guard },
+                    ),
                     None => {
                         let model = ctx.input.model_id.as_deref().unwrap_or(UNKNOWN_MODEL_ID);
                         error!(
@@ -103,7 +106,9 @@ impl PipelineStage for WorkerSelectionStage {
                     .select_pd_pair(ctx.input.model_id.as_deref(), text, tokens, headers)
                     .await
                 {
-                    Some((prefill, decode)) => WorkerSelection::Dual { prefill, decode },
+                    Some((prefill, decode, guards)) => {
+                        (WorkerSelection::Dual { prefill, decode }, guards)
+                    }
                     None => {
                         let model = ctx.input.model_id.as_deref().unwrap_or(UNKNOWN_MODEL_ID);
                         error!(
@@ -122,6 +127,7 @@ impl PipelineStage for WorkerSelectionStage {
         };
 
         ctx.state.workers = Some(workers);
+        ctx.state.load_guards = Some(guards);
         Ok(None)
     }
 
@@ -137,7 +143,7 @@ impl WorkerSelectionStage {
         text: Option<&str>,
         tokens: Option<&[u32]>,
         headers: Option<&http::HeaderMap>,
-    ) -> Option<Arc<dyn Worker>> {
+    ) -> Option<(Arc<dyn Worker>, WorkerLoadGuard)> {
         // Get workers for the specified model, filtered by connection mode
         let workers = self.worker_registry.get_workers_filtered(
             model_id,
@@ -167,10 +173,11 @@ impl WorkerSelectionStage {
             .get_hash_ring(model_id.unwrap_or(UNKNOWN_MODEL_ID));
 
         // Select worker using the policy
-        let idx = policy
-            .select_worker(
+        let (idx, guard) = policy
+            .select_worker_with_load_guard(
                 &available,
                 &SelectWorkerInfo {
+                    estimated_tokens: None,
                     request_text: text,
                     tokens,
                     headers,
@@ -188,7 +195,7 @@ impl WorkerSelectionStage {
             policy.name(),
         );
 
-        Some(selected)
+        Some((selected, guard))
     }
 
     async fn select_pd_pair(
@@ -197,7 +204,7 @@ impl WorkerSelectionStage {
         text: Option<&str>,
         tokens: Option<&[u32]>,
         headers: Option<&http::HeaderMap>,
-    ) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
+    ) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>, LoadGuards)> {
         let all_workers = self.worker_registry.get_workers_filtered(
             model_id,
             None,
@@ -242,13 +249,18 @@ impl WorkerSelectionStage {
             .get_hash_ring(model_id.unwrap_or(UNKNOWN_MODEL_ID));
 
         let info = SelectWorkerInfo {
+            estimated_tokens: None,
             request_text: text,
             tokens,
             headers,
             hash_ring,
         };
-        let prefill_idx = policy.select_worker(&available_prefill, &info).await?;
-        let decode_idx = policy.select_worker(&available_decode, &info).await?;
+        let (prefill_idx, prefill_guard) = policy
+            .select_worker_with_load_guard(&available_prefill, &info)
+            .await?;
+        let (decode_idx, decode_guard) = policy
+            .select_worker_with_load_guard(&available_decode, &info)
+            .await?;
 
         let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
         let policy_name = policy.name();
@@ -270,6 +282,71 @@ impl WorkerSelectionStage {
         Some((
             available_prefill[prefill_idx].clone(),
             available_decode[decode_idx].clone(),
+            LoadGuards::Dual {
+                _prefill: prefill_guard,
+                _decode: decode_guard,
+            },
         ))
+    }
+}
+
+#[cfg(test)]
+mod least_tokens_tests {
+    use super::*;
+    use crate::{config::PolicyConfig, core::BasicWorkerBuilder};
+
+    #[tokio::test]
+    async fn grpc_selection_acquires_single_and_dual_guards() {
+        for pd in [false, true] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let policies = Arc::new(PolicyRegistry::new(PolicyConfig::LeastTokens));
+            let kinds = if pd {
+                vec![
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    WorkerType::Decode,
+                ]
+            } else {
+                vec![WorkerType::Regular]
+            };
+            let workers: Vec<Arc<dyn Worker>> = kinds
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    Arc::new(
+                        BasicWorkerBuilder::new(format!("http://w{i}:50051"))
+                            .connection_mode(ConnectionMode::Grpc { port: Some(50051) })
+                            .worker_type(kind)
+                            .build(),
+                    ) as Arc<dyn Worker>
+                })
+                .collect();
+            for worker in &workers {
+                registry.register(worker.clone());
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                policies,
+                if pd {
+                    WorkerSelectionMode::PrefillDecode
+                } else {
+                    WorkerSelectionMode::Regular
+                },
+            );
+            if pd {
+                let (_, _, guards) = stage.select_pd_pair(None, None, None, None).await.unwrap();
+                assert!(workers.iter().all(|w| w.load() == 1));
+                drop(guards);
+            } else {
+                let (_, guard) = stage
+                    .select_single_worker(None, None, None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(workers[0].load(), 1);
+                drop(guard);
+            }
+            assert!(workers.iter().all(|w| w.load() == 0));
+        }
     }
 }

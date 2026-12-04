@@ -286,6 +286,19 @@ def pam_checkout(tmp_path, monkeypatch) -> Path:
 
 @pytest.mark.unit
 class TestPamCheckoutImages:
+    @pytest.mark.parametrize(
+        "job_cls", [AutometricsJobPAM, AutometricsJobPAMExternalAPI]
+    )
+    def test_explicit_image_skips_invalid_registry(self, pam_checkout, job_cls) -> None:
+        (pam_checkout / "images.json").write_text("invalid JSON")
+        job = job_cls(
+            user_login="u",
+            exp_name="e",
+            checkpoint_dir="/ckpt",
+            base_image="/images/pinned.sqsh",
+        )
+        assert job._resolve_base_image() == "/images/pinned.sqsh"
+
     def test_load_pam_base_images_reads_checkout_registry(self, pam_checkout) -> None:
         assert load_pam_base_images(pam_checkout) == PAM_CHECKOUT_IMAGES
 

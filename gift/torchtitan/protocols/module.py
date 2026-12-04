@@ -15,6 +15,7 @@ import torch.nn as nn
 from torch.distributed.tensor import distribute_tensor, DTensor
 from torch.distributed.tensor.experimental import local_map
 from torch.distributed.tensor.placement_types import Placement
+from torch.utils._pytree import tree_map
 
 from torchtitan.config import Configurable
 from torchtitan.config.schema.protocols.module import (
@@ -25,7 +26,6 @@ from torchtitan.config.schema.protocols.module import (
     Ones,
     Skip,
     TruncNormal,
-    XavierNormal,
     XavierUniform,
     Zeros,
 )
@@ -75,7 +75,6 @@ register_param_init(Normal)(lambda s: partial(nn.init.normal_, mean=s.mean, std=
 register_param_init(Zeros)(lambda s: nn.init.zeros_)
 register_param_init(Ones)(lambda s: nn.init.ones_)
 register_param_init(XavierUniform)(lambda s: nn.init.xavier_uniform_)
-register_param_init(XavierNormal)(lambda s: nn.init.xavier_normal_)
 register_param_init(KaimingUniform)(lambda s: partial(nn.init.kaiming_uniform_, a=s.a))
 register_param_init(Skip)(lambda s: lambda param: None)
 
@@ -503,16 +502,35 @@ class Module(nn.Module, Configurable):
         out_placements: tuple[tuple[Placement, ...], ...] = tuple(
             resolve_placements(p, resolved_mesh) for p in out_named
         )
-        return local_map(
-            fn,
-            in_placements=tuple(resolve_placements(p, resolved_mesh) for p in in_named),
-            out_placements=out_placements,
-            in_grad_placements=tuple(
-                resolve_placements(p, resolved_mesh) if p is not None else None
-                for p in grad_named
-            ),
-            device_mesh=resolved_mesh,
+        in_placements = tuple(resolve_placements(p, resolved_mesh) for p in in_named)
+        grad_placements = tuple(
+            resolve_placements(p, resolved_mesh) if p is not None else None
+            for p in grad_named
         )
+        signature = inspect.signature(fn)
+
+        def with_positional_defaults(*args, **kwargs):
+            # local_map unwraps positional inputs only. Bind optional metadata
+            # and keyword tensor inputs before entering that boundary.
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            values = bound.args
+            mapped = local_map(
+                fn,
+                in_placements=tuple(
+                    None if value is None else placement
+                    for value, placement in zip(values, in_placements)
+                ),
+                out_placements=out_placements,
+                in_grad_placements=tuple(
+                    None if value is None else placement
+                    for value, placement in zip(values, grad_placements)
+                ),
+                device_mesh=resolved_mesh,
+            )
+            return mapped(*values, **bound.kwargs)
+
+        return with_positional_defaults
 
     def _redistribute_inputs(
         self,
@@ -545,8 +563,6 @@ class Module(nn.Module, Configurable):
         in_src_shardings = sharding_config.in_src_shardings or {}
 
         for name, value in new_kwargs.items():
-            if not isinstance(value, torch.Tensor):
-                continue
             src_named_placements = in_src_shardings.get(name)
             dst_named_placements = in_dst_shardings.get(name)
             mesh = parallel_dims.resolve_shared_mesh(
@@ -555,24 +571,27 @@ class Module(nn.Module, Configurable):
             if mesh is None:
                 continue
 
-            if not isinstance(value, DTensor) and parallel_dims.full_dtensor:
-                raise ValueError("Got a plain Tensor under the full_dtensor mode.")
+            def redistribute(value):
+                if not isinstance(value, torch.Tensor):
+                    return value
+                if not isinstance(value, DTensor) and parallel_dims.full_dtensor:
+                    raise ValueError("Got a plain Tensor under the full_dtensor mode.")
+                if not isinstance(value, DTensor) and src_named_placements is not None:
+                    layout = resolve_placements(src_named_placements, mesh)
+                    value = DTensor.from_local(value, mesh, layout, run_check=False)
+                if dst_named_placements is not None and isinstance(value, DTensor):
+                    desired = resolve_placements(dst_named_placements, mesh)
+                    if value.placements != desired:
+                        value = value.redistribute(placements=desired, async_op=True)
+                return value
 
-            if not isinstance(value, DTensor) and src_named_placements is not None:
-                layout = resolve_placements(src_named_placements, mesh)
-                value = DTensor.from_local(
-                    value,
-                    mesh,
-                    layout,
-                    run_check=False,
-                )
-
-            if dst_named_placements is not None and isinstance(value, DTensor):
-                desired = resolve_placements(dst_named_placements, mesh)
-                if value.placements != desired:
-                    value = value.redistribute(placements=desired, async_op=True)
-
-            new_kwargs[name] = value
+            # BatchMetadata is a pytree; its borrowed tensor leaves need the
+            # same declared placement as the top-level router kwargs.
+            new_kwargs[name] = (
+                redistribute(value)
+                if isinstance(value, torch.Tensor)
+                else tree_map(redistribute, value)
+            )
 
         new_args = tuple(new_kwargs.pop(name) for name in pos_arg_names)
         return new_args, new_kwargs

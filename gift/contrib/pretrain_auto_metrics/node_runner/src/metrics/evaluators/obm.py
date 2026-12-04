@@ -30,7 +30,7 @@ from ...metrics.evaluators.interface import (
     MetricsEvaluator,
     ParallelInferenceEvaluator,
 )
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 
 
 class ObmEvaluator(MetricsEvaluator):
@@ -139,6 +139,7 @@ class ObmEvaluator(MetricsEvaluator):
                 self.log_file,
                 self.obm_repo_path,
                 env=self._obm_run_env(),
+                timeout=SHOOTER_TIMEOUT_SECONDS,
             )
             subprocess_manager.start()
             subprocess_manager.wait_for_completion()
@@ -348,11 +349,9 @@ class ObmEvaluator(MetricsEvaluator):
             Logger.error(f"Parse error in OBM metrics: {e}")
             return {}
 
+        latest_entries = {entry["name"]: entry for entry in data if entry.get("name")}
         processed = {}
-        for entry in data:
-            name = entry.get("name")
-            if not name:
-                continue
+        for name, entry in latest_entries.items():
             if datasets is not None and name not in datasets:
                 continue
             failed = bool(entry.get("error") or entry.get("cancelled"))
@@ -379,6 +378,11 @@ class ObmEvaluator(MetricsEvaluator):
             metrics = entry.get("metrics") or []
             candidates = ([metric] if metric else []) + [
                 m for m in metrics if isinstance(m, dict)
+            ]
+            candidates = [
+                result_metric
+                for candidate in candidates
+                for result_metric in [candidate, *candidate.get("extra_metrics", [])]
             ]
             if not candidates:
                 if failed:
@@ -489,6 +493,7 @@ class ObmJudgedEvaluator(ObmEvaluator, ParallelInferenceEvaluator):
             self.log_file,
             self.obm_repo_path,
             env=self._obm_run_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         sm.start()
         sm.wait_for_completion()

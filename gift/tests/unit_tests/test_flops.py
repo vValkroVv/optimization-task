@@ -20,6 +20,7 @@ from torchtitan.config.schema.models.common.attention.softmax.gqa import (
     causal_softmax_core_flops,
 )
 
+from tests.utils import make_batch_metadata
 
 _SEQ_LEN = 512
 
@@ -251,7 +252,10 @@ class TestFlopCounterCrossCheck(unittest.TestCase):
 
         tokens = torch.randint(0, cfg.vocab_size, (B, S))
         with FlopCounterMode(display=False) as fc:
-            model(tokens)
+            model(
+                tokens,
+                batch_metadata=make_batch_metadata(tokens),
+            )
         global_counts = fc.flop_counts["Global"]
         measured_matmul = sum(
             flops

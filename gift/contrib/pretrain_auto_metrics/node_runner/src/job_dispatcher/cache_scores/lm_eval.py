@@ -6,7 +6,13 @@ from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
 from ...logger import Logger
-from .base import CacheScoresBuilder, CacheScoresSpec, iter_jsonl
+from .base import (
+    CacheScoresBuilder,
+    CacheScoresSpec,
+    decoded_name,
+    iter_jsonl,
+    read_text,
+)
 
 SCHEMA_VERSION = 1
 SCORING_KIND = "mean"
@@ -44,15 +50,16 @@ class LmEvalCacheScoresBuilder(CacheScoresBuilder):
                 yield row
 
     def derived_fields(self, source_file: Path) -> dict:
-        rules = self._plan.get(source_file.name)
+        name = decoded_name(source_file)
+        rules = self._plan.get(name)
         if rules is None:
-            if _timestamp(source_file.stem) is None:
-                Logger.warning(f"No run timestamp in {source_file.name}; skipping")
+            if _timestamp(Path(name).stem) is None:
+                Logger.warning(f"No run timestamp in {name}; skipping")
             else:
-                Logger.error(f"{source_file.name}: no results file describes it")
+                Logger.error(f"{name}: no results file describes it")
             rules = []
         return {
-            "source": source_file.name,
+            "source": name,
             "rules": rules,
             "seen": Counter(),
         }
@@ -104,12 +111,13 @@ class LmEvalCacheScoresBuilder(CacheScoresBuilder):
         runs = []
         sources: dict = {}
         for results_file in self._glob("*.json"):
-            timestamp = _timestamp(results_file.stem)
+            results_name = decoded_name(results_file)
+            timestamp = _timestamp(Path(results_name).stem)
             if timestamp is None:
                 continue
             try:
-                run = json.loads(results_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as e:
+                run = json.loads(read_text(results_file))
+            except (OSError, ValueError, EOFError) as e:
                 Logger.error(f"Unreadable lm_eval results {results_file}: {e}")
                 continue
             results = run.get("results")
@@ -127,7 +135,7 @@ class LmEvalCacheScoresBuilder(CacheScoresBuilder):
             run_date = run.get("date")
             if not isinstance(run_date, (int, float)):
                 run_date = results_file.stat().st_mtime
-            runs.append((run_date, results_file.name, timestamp, rules))
+            runs.append((run_date, results_name, timestamp, rules))
 
         owners = {}
         for run_date, file_name, timestamp, rules in sorted(runs, key=lambda r: r[:2]):
@@ -149,13 +157,14 @@ class LmEvalCacheScoresBuilder(CacheScoresBuilder):
         sources: dict = {}
         totals: dict = {}
         for source_file in self._glob(f"samples_*_{timestamp}.jsonl"):
-            stem = source_file.stem
+            name = decoded_name(source_file)
+            stem = Path(name).stem
             leaf = self._owning_task(
                 stem[len("samples_") : -(len(timestamp) + 1)], leaves
             )
             if leaf is None:
                 continue
-            sources[source_file.name] = (timestamp, leaf)
+            sources[name] = (timestamp, leaf)
             leaf_totals = totals.setdefault(leaf, {})
             for row in iter_jsonl(source_file):
                 doc_hash = row.get("doc_hash")

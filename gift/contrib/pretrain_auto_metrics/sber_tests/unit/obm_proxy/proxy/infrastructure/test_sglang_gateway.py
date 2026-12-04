@@ -21,6 +21,41 @@ class _DummyClient:
 
 class TestSGLangGateway:
     @pytest.mark.parametrize("api", ["generate", "proxy_to_sglang"])
+    @pytest.mark.parametrize("body_key", ["original", "", None])
+    def test_explicit_body_key_matches_router_key(self, api, body_key):
+        client = _DummyClient(object())
+        gateway = SGLangGateway()
+        headers = {"x-smg-routing-key": "canonical"}
+        payload = {"input_ids": [1, 2], "routing_key": body_key}
+
+        if api == "generate":
+            asyncio.run(
+                gateway.generate(
+                    client=client, url="/generate", payload=payload, headers=headers
+                )
+            )
+        else:
+            asyncio.run(
+                gateway.proxy_to_sglang(
+                    client=client, url="/generate", body=payload, headers=headers
+                )
+            )
+
+        assert client.calls[0]["json"] == {
+            "input_ids": [1, 2],
+            "routing_key": "canonical",
+        }
+        assert payload == {"input_ids": [1, 2], "routing_key": body_key}
+
+    def test_bulk_body_key_is_preserved_without_routing_header(self):
+        client = _DummyClient(object())
+        payload = {"input_ids": [1], "routing_key": "original"}
+        asyncio.run(
+            SGLangGateway().generate(client=client, url="/generate", payload=payload)
+        )
+        assert client.calls[0]["json"] == payload
+
+    @pytest.mark.parametrize("api", ["generate", "proxy_to_sglang"])
     def test_affinity_header_reaches_upstream_without_changing_json(self, api):
         client = _DummyClient(object())
         gateway = SGLangGateway()

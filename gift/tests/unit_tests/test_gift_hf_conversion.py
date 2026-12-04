@@ -12,6 +12,7 @@ import tempfile
 import types
 import unittest
 
+import pytest
 import torch
 
 from tests.unit_tests.config_helpers import load_model_spec
@@ -102,6 +103,7 @@ def _use_gqa_attention(model_cfg, *, fused: bool, heads_too: bool = True) -> Non
                 module_cfg.block.attention = _gqa_config(attn, fused=fused)
 
 
+@pytest.mark.usefixtures("gated_rmsnorm_build")
 class TestGiftHybridRoundTrip(unittest.TestCase):
     """Full-model to_hf -> from_hf recovers every weight bit-for-bit."""
 

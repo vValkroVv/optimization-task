@@ -203,6 +203,8 @@ class Batcher(Configurable):
                 yield {
                     "input_ids": raw_ids[:-1],
                     "labels": raw_ids[1:],
+                    "token_mask": [True] * (len(raw_ids) - 1),
+                    "token_labels_mask": loss_mask[:-1],
                     "generator_logprobs": gen_lp[1:],
                     "loss_mask": loss_mask[1:],
                     "advantages": advantages[1:],
@@ -214,6 +216,8 @@ class Batcher(Configurable):
             pad_values={
                 "input_ids": self.pad_id,
                 "labels": self.pad_id,
+                "token_mask": False,
+                "token_labels_mask": False,
                 "generator_logprobs": 0.0,
                 "loss_mask": False,
                 "advantages": 0.0,
@@ -229,6 +233,8 @@ class Batcher(Configurable):
             token_ids=torch.cat([r["input_ids"] for r in rows]),
             labels=torch.cat([r["labels"] for r in rows]),
             positions=torch.cat([r["positions"] for r in rows]),
+            token_mask=torch.cat([r["token_mask"] for r in rows]),
+            token_labels_mask=torch.cat([r["token_labels_mask"] for r in rows]),
             generator_logprobs=torch.cat([r["generator_logprobs"] for r in rows]),
             loss_mask=torch.cat([r["loss_mask"] for r in rows]),
             advantages=torch.cat([r["advantages"] for r in rows]),

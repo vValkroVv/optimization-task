@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Optional
 
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.types import ASGIApp
 
-SKIP_PATHS = frozenset(("/ready", "/health", "/ping", "/metrics"))
+SKIP_PATHS = frozenset(("/ready", "/health", "/ping", "/metrics", "/metrics/egress"))
 
 
 @dataclass
@@ -110,12 +111,21 @@ class ProxyMetrics:
 
 
 class MetricsMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, *, metrics: ProxyMetrics) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        metrics: ProxyMetrics,
+        egress_hosts: frozenset[str] = frozenset(),
+    ) -> None:
         super().__init__(app)
         self._m = metrics
+        self._egress_hosts = egress_hosts
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        if request.url.path in SKIP_PATHS:
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        if request.url.hostname in self._egress_hosts or request.url.path in SKIP_PATHS:
             return await call_next(request)
 
         route = f"{request.method} {request.url.path}"

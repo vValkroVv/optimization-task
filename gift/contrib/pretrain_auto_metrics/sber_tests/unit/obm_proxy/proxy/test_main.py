@@ -91,16 +91,16 @@ class TestMainLifespan:
         module = _load_main_module(monkeypatch)
         dummy_service = _DummyService()
         dummy_reporter = _DummyReporter()
-        dummy_client = _DummyClient()
 
         monkeypatch.setattr(module, "service", dummy_service)
         monkeypatch.setattr(module, "metrics_reporter", dummy_reporter)
         monkeypatch.setattr(module, "settings", _settings(stats_enabled=False))
-        client_kwargs = {}
+        created: list[tuple[dict, _DummyClient]] = []
 
         def _async_client(**kwargs):
-            client_kwargs.update(kwargs)
-            return dummy_client
+            client = _DummyClient()
+            created.append((kwargs, client))
+            return client
 
         monkeypatch.setattr(module.httpx, "AsyncClient", _async_client)
 
@@ -108,16 +108,20 @@ class TestMainLifespan:
 
         async def _run():
             async with module.lifespan(app):
-                assert app.state.http_client is dummy_client
+                model, verified, unverified = (client for _, client in created)
+                assert app.state.http_client is model
+                assert app.state.egress_clients == {True: verified, False: unverified}
                 assert app.state.metrics_task is None
                 assert dummy_service.preload_called == 1
 
         asyncio.run(_run())
-        assert dummy_client.closed == 1
+        assert [client.closed for _, client in created] == [1, 1, 1]
         assert dummy_reporter.final_calls == 0
+        assert [kwargs.get("verify") for kwargs, _ in created] == [None, True, False]
         # httpx defaults to 100 pooled connections per worker, which throttled OBM concurrency
-        assert client_kwargs["limits"].max_connections is None
-        assert client_kwargs["limits"].max_keepalive_connections is None
+        for kwargs, _ in created:
+            assert kwargs["limits"].max_connections is None
+            assert kwargs["limits"].max_keepalive_connections is None
 
     def test_lifespan_with_stats_runs_periodic_task_and_logs_final(
         self, monkeypatch: pytest.MonkeyPatch
@@ -140,7 +144,7 @@ class TestMainLifespan:
                 await asyncio.sleep(0)
 
         asyncio.run(_run())
-        assert dummy_client.closed == 1
+        assert dummy_client.closed == 3
         assert dummy_reporter.periodic_interval == 5
         assert dummy_reporter.final_calls == 1
 

@@ -72,7 +72,12 @@ def check_transport(
     observations = []
     dispatcher.dispatch_monitor = observations.append
     routed, sizes, metadata = dispatcher.dispatch(
-        x, scores, ids, counts, score_before_experts=score_before
+        x,
+        scores,
+        ids,
+        counts,
+        score_before_experts=score_before,
+        capacity_mask_T=torch.ones(n, dtype=torch.bool, device=x.device),
     )
     ep_size = len(source_sizes)
     factors = torch.arange(

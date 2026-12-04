@@ -50,6 +50,7 @@ class _FlashAttentionBase(Module):
     ) -> None:
         super().__init__()
         self.window_size = config.window_size
+        self.softcap = config.softcap
         self._flash_fn = self._load_flash_fn()
 
     @classmethod
@@ -100,6 +101,7 @@ class FlashAttention(_FlashAttentionBase):
             softmax_scale=scale,
             causal=is_causal,
             window_size=self._window(),
+            **({"softcap": self.softcap} if self.softcap else {}),
             # flash_attn doesn't honor torch's global deterministic flag, so
             # forward it explicitly (controls the backward dQ/dK/dV accumulation).
             # Set by --debug.deterministic via torch.use_deterministic_algorithms.
@@ -154,6 +156,7 @@ class FlashVarlenAttention(_FlashAttentionBase):
             softmax_scale=scale,
             causal=True,
             window_size=self._window(),
+            **({"softcap": self.softcap} if self.softcap else {}),
             # Honor --debug.deterministic (see dense forward).
             deterministic=torch.are_deterministic_algorithms_enabled(),
         )

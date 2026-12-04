@@ -44,12 +44,17 @@ class BaseTokenDispatcher(Configurable, ABC, Generic[M]):
         self._capacity_num_tokens = config._capacity_num_tokens
         self.dispatch_monitor: DispatchObserver | None = None
 
+    @property
+    def needs_capacity_mask(self) -> bool:
+        return self.token_drop is not None
+
     def _drop_routes(
         self,
         scores: torch.Tensor,
         expert_ids: torch.Tensor,
         *,
         num_experts: int,
+        capacity_mask: torch.Tensor | None = None,
         ep_group: torch.distributed.ProcessGroup | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if self.token_drop is None:
@@ -61,8 +66,10 @@ class BaseTokenDispatcher(Configurable, ABC, Generic[M]):
             policy=self.token_drop,
             ep_group=ep_group,
             max_num_tokens=self._capacity_num_tokens,
+            token_mask=capacity_mask,
         )
-        return scores * keep, expert_ids.masked_fill(~keep, -1), keep
+        retained_scores = scores.masked_fill(~keep, 0)
+        return retained_scores, expert_ids.masked_fill(~keep, -1), keep
 
     def wire_meshes(self, *, ep_mesh: DeviceMesh | None) -> None:
         """Receive the EP mesh from ``GroupedExperts.parallelize``.
@@ -110,17 +117,20 @@ class BaseTokenDispatcher(Configurable, ABC, Generic[M]):
         num_local_tokens_per_expert_E: torch.Tensor,
         *,
         score_before_experts: bool,
+        capacity_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, M]:
         """Route tokens to the experts that will process them.
 
         Args:
             x_TD: ``(T, D)`` this rank's tokens.
             topk_scores_TK: ``(T, K)`` routing scores.
-            topk_expert_ids_TK: ``(T, K)`` selected expert indices.
+            topk_expert_ids_TK: ``(T, K)`` final expert indices; -1 slots are omitted.
             num_local_tokens_per_expert_E: ``(E,)`` token counts for this rank;
                 its length is the expert count.
             score_before_experts: whether scores weigh the expert input; the
                 owning MoE decides, so it is passed rather than stored.
+            capacity_mask_T: source validity used only for capacity selection;
+                it is not transported to the destination experts.
 
         Returns:
             routed_input_RD: ``(R, D)`` tokens grouped by expert.

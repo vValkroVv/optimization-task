@@ -169,7 +169,12 @@ def generate(
     web_search: str = typer.Option(
         "serpapi",
         "--web-search",
-        help="Web search backend for WebSearchAPI test cases: serpapi (default), duckduckgo (free DDGS), or sber.",
+        help="Web search backend for WebSearchAPI test cases: serpapi (default), duckduckgo (free DDGS), sber, or xandex (xandex via GigaGateway / RLI).",
+    ),
+    web_search_type: Optional[str] = typer.Option(
+        None,
+        "--web-search-type",
+        help="Search index for --web-search xandex: en (default), auto, or ru.",
     ),
 
     lora_modules: Optional[List[str]] = typer.Option(
@@ -202,6 +207,7 @@ def generate(
         max_lora_rank=max_lora_rank,
         lora_modules=lora_modules,
         web_search=web_search,
+        web_search_type=web_search_type,
     )
     load_dotenv(
         dotenv_path=DOTENV_PATH,

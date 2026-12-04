@@ -4,6 +4,9 @@ include:
     file:
       - 'pipelines/check_submodules.yml'
 
+variables:
+  GIT_CONFIG_GLOBAL: "/tmp/gigachat-utils-${CI_JOB_ID}.gitconfig"
+
 run:unit:all:
   stage: test
   tags:
@@ -13,6 +16,10 @@ run:unit:all:
   script:
     - pip install pytest-cov omegaconf
     - python convertation/submit_tests.py --type unit
+  artifacts:
+    when: always
+    paths:
+      - test_artifacts/
   rules:
     - changes:
         - convertation/**/*
@@ -29,6 +36,10 @@ run:integration:all:
   script:
     - pip install pytest-cov omegaconf
     - python convertation/submit_tests.py --type integration
+  artifacts:
+    when: always
+    paths:
+      - test_artifacts/
   rules:
     - changes:
         - convertation/**/*

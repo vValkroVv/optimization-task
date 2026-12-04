@@ -451,6 +451,31 @@ class SGLangChatCompletionRequest(OpenAIChatCompletionRequest):
     # SGLang also normalizes a non-standard nested "reasoning" object
     reasoning: Optional[Dict[str, Any]] = None
 
+    # OBM / gigavision multimodal payloads (forwarded to SGLang /generate)
+    image_data: Optional[
+        Union[
+            str,
+            Dict[str, Any],
+            List[Union[str, Dict[str, Any]]],
+            List[List[Union[str, Dict[str, Any]]]],
+        ]
+    ] = None
+    audio_data: Optional[
+        Union[
+            str,
+            Dict[str, Any],
+            List[Union[str, Dict[str, Any]]],
+        ]
+    ] = None
+    video_data: Optional[
+        Union[
+            str,
+            Dict[str, Any],
+            List[Union[str, Dict[str, Any]]],
+        ]
+    ] = None
+    use_audio_in_video: Optional[bool] = None
+
     def prefer_tool_calls_response(self) -> bool:
         return bool(self.tools and not self.functions)
 
@@ -556,15 +581,6 @@ class TemplateChatCompletionRequest(SGLangChatCompletionRequest):
 
     tools: Optional[List[TemplateToolPayload]] = None
     functions: Optional[List[TemplateToolPayload]] = None
-
-    image_data: Optional[
-        Union[
-            str,
-            Dict[str, Any],
-            List[Union[str, Dict[str, Any]]],
-            List[List[Union[str, Dict[str, Any]]]],
-        ]
-    ] = None
 
 
 class OpenAILegacyFunctionCall(BaseModel):

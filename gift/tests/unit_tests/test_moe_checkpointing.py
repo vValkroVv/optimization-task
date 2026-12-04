@@ -1,8 +1,10 @@
 """Router choices and EP overload decisions survive selective recomputation."""
 
+from collections.abc import Iterator
 from copy import deepcopy
 from datetime import timedelta
 from itertools import product
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -44,7 +46,7 @@ class RouterSelections(nn.Module):
 
 
 @pytest.mark.parametrize(
-    "mode,expected_topk_calls", [("none", 2), ("full", 4), ("selective", 3)]
+    "mode,expected_topk_calls", [("none", 2), ("full", 3), ("selective", 3)]
 )
 def test_sac_saves_router_indices_without_saving_unrelated_topk(
     mode, expected_topk_calls
@@ -64,6 +66,114 @@ def test_sac_saves_router_indices_without_saving_unrelated_topk(
     assert torch.ops.aten.topk.default not in saved
     assert torch.ops.torchtitan.router_topk_indices.default in saved
     assert torch.ops._c10d_functional.all_reduce.default in saved
+
+
+def test_full_ac_reuses_discrete_routes_when_recomputation_would_change_them() -> None:
+    class RoutedActivation(nn.Module):
+        def forward(self, scores: torch.Tensor) -> torch.Tensor:
+            indices = router_topk_indices(scores, 2)
+            return scores.gather(-1, indices).sin().sum()
+
+    values = torch.tensor([[0.1, 0.4, 0.7, 0.9]], requires_grad=True)
+    reference = values.detach().clone().requires_grad_()
+    expected = RoutedActivation()(reference)
+    expected.backward()
+    native_topk = torch.topk
+    calls = 0
+
+    def perturbed_topk(
+        scores: torch.Tensor, k: int, *args: Any, **kwargs: Any
+    ) -> torch.return_types.topk:
+        nonlocal calls
+        calls += 1
+        # Simulate a different decision on recompute, while preserving shape.
+        return native_topk(scores if calls == 1 else -scores, k, *args, **kwargs)
+
+    model = _checkpoint(RoutedActivation(), "full")
+    with patch("torch.topk", new=perturbed_topk):
+        actual = model(values)
+        actual.backward()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(values.grad, reference.grad, rtol=0, atol=0)
+    assert calls == 1
+
+
+def test_full_ac_reuses_capacity_mask_when_recomputed_scores_change() -> None:
+    from torchtitan.models.common.moe.dispatch.capacity import (
+        _conditional_capacity_mask,
+        _sorted_capacity_mask,
+    )
+
+    class CapacityActivation(nn.Module):
+        def forward(self, scores: torch.Tensor) -> torch.Tensor:
+            buckets = torch.zeros(scores.numel(), dtype=torch.int64)
+            valid = torch.ones(scores.numel(), dtype=torch.bool)
+            keep = _conditional_capacity_mask(
+                scores, buckets, valid, torch.tensor(True), 1, 2
+            )
+            return (scores * keep.view_as(scores)).sin().sum()
+
+    values = torch.tensor([[0.1], [0.4], [0.7], [0.9]], requires_grad=True)
+    reference = values.detach().clone().requires_grad_()
+    expected = CapacityActivation()(reference)
+    expected.backward()
+    calls = 0
+
+    def perturbed_mask(scores: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return _sorted_capacity_mask(scores if calls == 1 else -scores, *args, **kwargs)
+
+    model = _checkpoint(CapacityActivation(), "full")
+    with patch(
+        "torchtitan.models.common.moe.dispatch.capacity._sorted_capacity_mask",
+        side_effect=perturbed_mask,
+    ):
+        actual = model(values)
+        actual.backward()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(values.grad, reference.grad, rtol=0, atol=0)
+    assert calls == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_ac_inductor_replays_routes_across_dynamic_token_lengths() -> None:
+    class RoutedSquare(nn.Module):
+        def forward(self, scores: torch.Tensor) -> torch.Tensor:
+            indices = router_topk_indices(scores, 2)
+            return scores.gather(-1, indices).square().sum()
+
+    model = torch.compile(
+        _checkpoint(RoutedSquare(), "full"),
+        backend="inductor",
+        dynamic=True,
+        fullgraph=True,
+    )
+    native_topk = torch.topk
+    for length in (4, 7, 2):
+        values = (
+            torch.tensor([[0.125, 0.25, 0.5, 1.0]], device="cuda")
+            .repeat(length, 1)
+            .requires_grad_()
+        )
+        reference = values.detach().clone().requires_grad_()
+        expected = reference[:, 2:].square().sum()
+        expected.backward()
+        calls = 0
+
+        def perturbed_topk(
+            scores: torch.Tensor, k: int, *args: Any, **kwargs: Any
+        ) -> torch.return_types.topk:
+            nonlocal calls
+            calls += 1
+            return native_topk(scores if calls == 1 else -scores, k, *args, **kwargs)
+
+        with patch("torch.topk", new=perturbed_topk):
+            actual = model(values)
+            actual.backward()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(values.grad, reference.grad, rtol=0, atol=0)
+        assert calls == 1
 
 
 @pytest.mark.parametrize("sorted", [False, True])
@@ -89,11 +199,25 @@ def test_router_operator_fake_autograd_and_fullgraph(sorted):
     )
 
 
+@pytest.fixture
+def isolated_router_compiler_cache(compiled: bool) -> Iterator[None]:
+    if compiled:
+        torch._dynamo.reset()
+    try:
+        yield
+    finally:
+        if compiled:
+            torch._dynamo.reset()
+
+
 @pytest.mark.parametrize("forced", [False, True])
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("mode", ["none", "full", "selective"])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_router_preserves_choices_scores_and_gradients(forced, grouped, mode, compiled):
+@pytest.mark.usefixtures("isolated_router_compiler_cache")
+def test_router_preserves_choices_scores_and_gradients(
+    forced: bool, grouped: bool, mode: str, compiled: bool
+) -> None:
     torch.manual_seed(42)
     router = TokenChoiceTopKRouter.Config(
         gate=Linear.Config(in_features=4, out_features=8, bias=False),
@@ -111,7 +235,8 @@ def test_router_preserves_choices_scores_and_gradients(forced, grouped, mode, co
     xr = x.detach().clone().requires_grad_()
     bias = torch.linspace(-0.2, 0.2, 8)
 
-    def native_topk(scores, k, sorted=False):
+    def native_topk(scores, k, sorted=False, token_mask=None):
+        assert token_mask is None
         return torch.topk(scores, k, dim=-1, sorted=sorted).indices
 
     rng_state = torch.get_rng_state()
@@ -257,10 +382,6 @@ def _distributed_checks(rank, store_path):
                 (False, True),
                 (True, True),
             ):
-                if empty_source and compiled and mode == "full":
-                    # Full AC can prune unused communication from the empty
-                    # rank's backward. SAC must preserve the cached decision.
-                    continue
                 n = 0 if empty_source and rank == 0 else 4
                 ids = torch.tensor(
                     [[0, 1]] * 4 if overloaded else [[0, 1], [2, 3], [-1, -1], [-1, -1]]
@@ -283,7 +404,7 @@ def _distributed_checks(rank, store_path):
                     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
                 # The process-group sequence advances only for real collectives,
                 # unlike profiler events emitted when SAC returns a cached tensor.
-                assert calls == (2 if mode == "full" else 1), (
+                assert calls == 1, (
                     rank,
                     branchless,
                     mode,

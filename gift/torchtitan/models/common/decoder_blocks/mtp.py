@@ -8,6 +8,8 @@ states (not logits); the shared ``lm_head`` is applied per head in ``MTPLoss``.
 
 import torch
 
+from torchtitan.protocols.batch import BatchMetadata
+
 from typing import TypeAlias
 
 from torchtitan.config.schema.models.common.decoder_blocks.mtp import (
@@ -17,7 +19,6 @@ from torchtitan.config.schema.models.common.decoder_blocks.mtp import (
 from torchtitan.models.common.attention import AttentionMasksType
 from torchtitan.protocols.blocks import Block
 from torchtitan.protocols.module import Module, ModuleDict
-
 
 __all__ = ["MTPBlock", "MTP"]
 
@@ -47,6 +48,9 @@ class MTPBlock(Block):
         self.input_proj = config.input_proj.build()
         self.block = config.block.build()
         self.final_norm = config.final_norm.build()
+        from torchtitan.models.common.regularization import bind_hidden_token_mask
+
+        bind_hidden_token_mask(self, own_spec=config.hidden_z_loss)
 
     def forward(
         self,
@@ -54,47 +58,22 @@ class MTPBlock(Block):
         token_emb: torch.Tensor,
         rope_cache: torch.Tensor,
         attention_masks: AttentionMasksType | None = None,
-        positions: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        regions = getattr(self, "_ffn_overlap_regions", None)
-        if regions is not None:
-            h, ffn_in = regions[0](
-                prev_hidden, token_emb, rope_cache, attention_masks, positions, token_mask
-            )
-            return regions[2](h, self.block.feed_forward(ffn_in))
-        h = self._project_inputs(prev_hidden, token_emb)
-        h = self.block(h, rope_cache, attention_masks, positions, token_mask)
-        return self.final_norm(h)
-
-    def _project_inputs(
-        self, prev_hidden: torch.Tensor, token_emb: torch.Tensor
+        *,
+        batch_metadata: BatchMetadata,
     ) -> torch.Tensor:
         # Concat order [hidden, embedding]; the state-dict adapter
         # assumes this column layout for ``input_proj``.
         proj_in = torch.cat(
             [self.hidden_norm(prev_hidden), self.token_norm(token_emb)], dim=-1
         )
-        return self.input_proj(proj_in)
-
-    def _forward_ffn_prefix(
-        self,
-        prev_hidden: torch.Tensor,
-        token_emb: torch.Tensor,
-        rope_cache: torch.Tensor,
-        attention_masks: AttentionMasksType | None = None,
-        positions: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.block._forward_ffn_prefix(
-            self._project_inputs(prev_hidden, token_emb),
-            rope_cache, attention_masks, positions, token_mask,
+        h = self.input_proj(proj_in)
+        h = self.block(
+            h,
+            rope_cache,
+            attention_masks,
+            batch_metadata=batch_metadata,
         )
-
-    def _forward_ffn_suffix(
-        self, h: torch.Tensor, ffn_out: torch.Tensor
-    ) -> torch.Tensor:
-        return self.final_norm(self.block._forward_ffn_suffix(h, ffn_out))
+        return self.final_norm(h)
 
 
 class MTP(Module):
@@ -110,11 +89,16 @@ class MTP(Module):
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = MTPConfig
 
+    _hidden_z_loss_output_num_leading_axes = 1
+
     def __init__(self, config: Config):
         super().__init__()
         self.layers = ModuleDict()
         for i, module_config in enumerate(config.placed_layers()):
             self.layers[str(i)] = module_config.build()
+        from torchtitan.models.common.regularization import bind_hidden_token_mask
+
+        bind_hidden_token_mask(self, own_spec=getattr(config, "hidden_z_loss", None))
 
     def forward(
         self,
@@ -122,20 +106,41 @@ class MTP(Module):
         input_embeds: torch.Tensor,
         rope_cache: torch.Tensor,
         attention_masks: AttentionMasksType | None = None,
-        positions: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
+        *,
+        batch_metadata: BatchMetadata,
     ) -> torch.Tensor:
+        positions = batch_metadata.positions
         outputs = []
         prev_hidden = trunk_hidden
         emb = input_embeds
-        for module in self.layers.values():
+        valid_shift = None
+        if positions is not None:
+            adjacent = positions[:, 1:] == positions[:, :-1] + 1
+            valid_shift = torch.cat(
+                [adjacent, torch.zeros_like(positions[:, :1], dtype=torch.bool)],
+                dim=1,
+            )
+        for head_index, module in enumerate(self.layers.values()):
+            head_metadata = batch_metadata
+            if batch_metadata.mtp_heads:
+                if len(batch_metadata.mtp_heads) != len(self.layers):
+                    raise ValueError(
+                        "BatchMetadata MTP head count does not match model heads"
+                    )
+                head_metadata = batch_metadata.mtp_heads[head_index]
             # Shift left by one, zero-filling the tail: head k sees the embeddings
             # shifted by k+1, whose last k+1 positions have no future token. Built
             # with ``cat`` rather than ``roll`` + an in-place zero of the wrapped
             # tail because ``fill_`` has no DTensor sharding rule, which breaks TP.
             emb = torch.cat([emb[:, 1:], torch.zeros_like(emb[:, :1])], dim=1)
+            if valid_shift is not None:
+                emb = emb.masked_fill(~valid_shift.unsqueeze(-1), 0)
             prev_hidden = module(
-                prev_hidden, emb, rope_cache, attention_masks, positions, token_mask
+                prev_hidden,
+                emb,
+                rope_cache,
+                attention_masks,
+                batch_metadata=head_metadata,
             )
             outputs.append(prev_hidden)
         return torch.stack(outputs, dim=0)

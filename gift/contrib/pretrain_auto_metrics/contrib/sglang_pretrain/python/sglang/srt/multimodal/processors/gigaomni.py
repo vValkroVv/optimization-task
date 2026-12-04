@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import multiprocessing as mp
+import os
 import uuid
 import torch
 
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from transformers import AutoProcessor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sglang.srt.managers.schedule_batch import (
     Modality,
@@ -19,16 +24,21 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultiModalProcessorOutput,
     MultimodalSpecialTokens,
 )
+from sglang.srt.utils.common import VideoData
 
 
 class GigaOmniMultiModalProcessor(BaseMultimodalProcessor):
     models = [GigaOmniForCausalLM]
     gpu_image_decode = False
 
+    # Checkpoint processors by model path; the forked `cpu_executor` workers inherit them.
+    _ckpt_processors: Dict[str, Dict[str, Any]] = {}
+
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
         self.processors = self._load_processors()
+        self._ckpt_processors[self.server_args.model_path] = self.processors
         # any checkpoint processor carries the tokenizer, fall back to the model one
         self.tokenizer = next(
             (p.tokenizer for p in self.processors.values() if hasattr(p, "tokenizer")),
@@ -41,6 +51,120 @@ class GigaOmniMultiModalProcessor(BaseMultimodalProcessor):
             audio_token_id=self.processors["audio"].audio_token_id if "audio" in self.processors else None,
         ).build(self)
 
+        self.decodes_soundtracks = self._decodes_soundtracks()
+        self._check_video_reduction_budget()
+
+    def _check_video_reduction_budget(self) -> None:
+        """Refuses a video processor that lays videos out for another reduction budget.
+
+        The model's token reduction keeps the placeholders the video processor
+        writes for `avg_tokens_per_frame` and only reorders them, so the
+        prompt already has its final length.
+
+        Raises:
+            ValueError: The model reduces video tokens and the video processor
+                has another budget or none: the export writes every frame
+                whole (llm-foundry before c886500ec).
+        """
+        budget = next(
+            (
+                adapter["video_tokens_reduction_params"]["avg_tokens_per_frame"]
+                for adapter in getattr(self.hf_config, "adapters", None) or []
+                if adapter.get("use_video_tokens_reduction")
+            ),
+            None,
+        )
+
+        if budget is None or "video" not in self.processors:
+            return
+
+        processor_budget = getattr(self.processors["video"], "avg_tokens_per_frame", None)
+
+        if processor_budget != budget:
+            raise ValueError(
+                f"The model keeps {budget} video tokens per frame, the video processor lays videos out "
+                f"for {processor_budget}. Re-export the checkpoint with llm-foundry c886500ec or later, "
+                f"with avg_tokens_per_frame {budget} in the video processor config."
+            )
+
+    def _decodes_soundtracks(self) -> bool:
+        """Whether a model modality fills the soundtrack slots of the checkpoint's video processor.
+
+        Returns:
+            `False` without a modality for the processor's soundtrack placeholder
+            id: the processor would write slots that stay empty.
+        """
+        token_id = getattr(self.processors.get("video"), "video_audio_token_id", None)
+        placeholder_ids = {
+            modality["modality_output"]["placeholder_token_id"]
+            for modality in getattr(self.hf_config, "modalities", [])
+        }
+
+        return token_id in placeholder_ids
+
+    @classmethod
+    def _load_single_item(cls, data, modality: Modality, *args, **kwargs):
+        """Loads one item for `load_mm_data`; a video must be a local file path.
+
+        The checkpoint's video processor reads the file itself (fps sampling,
+        timestamps, soundtrack), so no sglang decoder is opened for it.
+
+        Args:
+            data: The item: a video path, alone or in `VideoData`, or an image
+                or audio input.
+            modality: Modality of the item.
+            *args: Passed to the base loader.
+            **kwargs: Passed to the base loader.
+
+        Returns:
+            The video path, or the loaded image or audio.
+        """
+        if modality != Modality.VIDEO:
+            return super()._load_single_item(data, modality, *args, **kwargs)
+
+        path = data.url if isinstance(data, VideoData) else data
+        assert isinstance(path, str) and os.path.isfile(path), (
+            f"GigaOmni takes a video as a local file path, got {str(path)[:100]!r}"
+        )
+
+        return path
+
+    @classmethod
+    def _run_ckpt_processors(
+        cls,
+        model_path: str,
+        input_ids: torch.Tensor,
+        files_by_modality: Dict[str, List[Dict[str, Any]]],
+    ) -> Tuple[torch.Tensor, Dict[str, Dict[str, Any]]]:
+        """Runs the checkpoint processors in a `cpu_executor` worker.
+
+        Their video and soundtrack decoding holds the GIL (per-frame pyav
+        loops), so requests decode concurrently only in separate processes.
+
+        Args:
+            model_path: Key of the processors in `_ckpt_processors`.
+            input_ids: Prompt ids with one placeholder per file.
+            files_by_modality: Files for each processor, by modality name.
+
+        Returns:
+            The ids with every placeholder expanded, and the output of each
+            processor that had files, by modality name.
+        """
+        # one worker per CPU already, torch's thread per core would oversubscribe them
+        torch.set_num_threads(1)
+        outputs = {}
+
+        for modality_str, processor in cls._ckpt_processors[model_path].items():
+            files = files_by_modality.get(modality_str)
+
+            if not files:
+                continue
+
+            outputs[modality_str] = processor(files=files, input_ids=input_ids)
+            input_ids = outputs[modality_str]["text"]["input_ids"]
+
+        return input_ids, outputs
+
     async def process_mm_data_async(
         self,
         image_data,
@@ -49,11 +173,17 @@ class GigaOmniMultiModalProcessor(BaseMultimodalProcessor):
         request_obj,
         **kwargs,
     ) -> Optional[MultimodalProcessorOutput]:
-        video_data = getattr(request_obj, "video_data", None)
+        # a session turn moves the media past the prompt the model embeds a video request from
+        if getattr(request_obj, "session_params", None):
+            raise ValueError(
+                "GigaOmni does not support native sessions (/open_session) for requests with media: "
+                "send the whole dialog without session_params"
+            )
+
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
-            video_data=video_data,
+            video_data=getattr(request_obj, "video_data", None),
             audio_data=audio_data,
             multimodal_tokens=self.mm_tokens,
             audio_sample_rate=getattr(self.processors.get("audio"), "sample_rate", None),
@@ -63,23 +193,50 @@ class GigaOmniMultiModalProcessor(BaseMultimodalProcessor):
             return None
 
         input_ids = self._tokenize_input(base_output.input_text)
+        input_ids, video_with_audio = self._take_video_audio_placeholders(input_ids)
 
-        outputs = []
-        for modality_str, processor in self.processors.items():
-            files = self._build_files_for_processor(modality_str, base_output)
+        files_by_modality = {
+            modality_str: self._build_files_for_processor(modality_str, base_output, video_with_audio)
+            for modality_str in self.processors
+        }
+        executor = self.cpu_executor
 
-            if not files:
-                continue
+        try:
+            input_ids, outputs = await asyncio.get_running_loop().run_in_executor(
+                executor,
+                self._run_ckpt_processors,
+                self.server_args.model_path,
+                input_ids,
+                files_by_modality,
+            )
+        except BrokenProcessPool:
+            # a dead worker (OOM kill, decoder crash) breaks the pool for good: its
+            # requests fail, the next ones get a fresh pool
+            if self.cpu_executor is executor:
+                self.cpu_executor = ProcessPoolExecutor(
+                    mp_context=mp.get_context("fork"), max_workers=executor._max_workers
+                )
 
-            processor_output = processor(files=files, input_ids=input_ids)
-            input_ids = processor_output["text"]["input_ids"]
-            outputs.append((processor, processor_output))
+            raise
 
         # offsets must be computed on final input_ids, later processors shift positions
-        items = [
-            self._build_mm_data_item_for_processor_output(input_ids, processor, processor_output)
-            for processor, processor_output in outputs
-        ]
+        items = []
+
+        for modality_str, output in outputs.items():
+            modality = Modality.from_str(modality_str)
+            # the video processor writes a `video_audio` file's soundtrack as a second bundle
+            soundtrack = output.get(GigaOmniForCausalLM.VIDEO_AUDIO_KEY)
+            item = self._build_item(input_ids, modality, output[modality_str], soundtrack)
+
+            if modality == Modality.VIDEO:
+                # the model embeds a video request on its own, from these ids
+                item.model_specific_data = {
+                    GigaOmniForCausalLM.VIDEO_AUDIO_KEY: soundtrack,
+                    GigaOmniForCausalLM.INPUT_IDS_KEY: input_ids,
+                    GigaOmniForCausalLM.VIDEO_START_KEY: item.offsets[0][0],
+                }
+
+            items.append(item)
 
         return MultimodalProcessorOutput(
             mm_items=items,
@@ -119,8 +276,6 @@ class GigaOmniMultiModalProcessor(BaseMultimodalProcessor):
     def _get_content_for_modality(cls, modality_str: str, base_output: BaseMultiModalProcessorOutput) -> Any:
         if modality_str == "image":
             return base_output.images
-        elif modality_str == "video":
-            return base_output.videos
         elif modality_str == "audio":
             return base_output.audios
         else:
@@ -131,34 +286,105 @@ class GigaOmniMultiModalProcessor(BaseMultimodalProcessor):
         file_id_namespace = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
         return str(uuid.uuid5(file_id_namespace, f"{modality_str}_{index}"))
 
-    @classmethod
-    def _build_files_for_processor(cls, modality_str: str, base_output: BaseMultiModalProcessorOutput) -> List[Dict[str, Any]]:
-        contents = cls._get_content_for_modality(modality_str, base_output)
-        return [{
-            "id": cls._generate_file_id(modality_str, idx),
-            "name": f"file",
-            "type": modality_str,
-            "content": content,
-            "embed": True,
-        } for idx, content in enumerate(contents)]
+    def _take_video_audio_placeholders(self, input_ids: torch.Tensor) -> Tuple[torch.Tensor, List[bool]]:
+        """Finds which videos the prompt asks to hear and drops their soundtrack token.
 
-    def _build_mm_data_item_for_processor_output(self, input_ids: List[int], processor: AutoProcessor, processor_output: Dict[str, Any]) -> MultimodalDataItem:
-        modality_str = processor.data_modality.value
+        The chat template writes `[video_image_token][video_audio_token]` for a
+        video with its soundtrack and the first token alone otherwise. The
+        checkpoint's video processor expands the first one into the frame and
+        soundtrack layout, so the second one is dropped here.
 
-        offsets = self.get_mm_items_offset(
-            input_ids=input_ids,
-            mm_token_id=self.mm_tokens.get_token_id_by_modality(Modality.from_str(modality_str))
-        )
+        Args:
+            input_ids: Tokenized prompt.
 
-        if "processor_fallback_count" in processor_output[modality_str]:
-            del processor_output[modality_str]["processor_fallback_count"]
+        Returns:
+            The ids without soundtrack tokens, and for each video whether its
+            soundtrack is decoded: the prompt asks for it and a model modality
+            fills it.
+        """
+        video_processor = self.processors.get("video")
+
+        if video_processor is None:
+            return input_ids, []
+
+        # the processor's own id: a model without the route still drops the token
+        audio_token_id = getattr(video_processor, "video_audio_token_id", None)
+        positions = (input_ids == video_processor.video_image_token_id).nonzero(as_tuple=True)[0]
+        with_audio = [
+            self.decodes_soundtracks
+            and position + 1 < len(input_ids)
+            and int(input_ids[position + 1]) == audio_token_id
+            for position in positions.tolist()
+        ]
+
+        if audio_token_id is not None:
+            input_ids = input_ids[input_ids != audio_token_id]
+
+        return input_ids, with_audio
+
+    def _build_files_for_processor(
+        self,
+        modality_str: str,
+        base_output: BaseMultiModalProcessorOutput,
+        video_with_audio: List[bool],
+    ) -> List[Dict[str, Any]]:
+        """Builds the `files` argument of a checkpoint processor.
+
+        Args:
+            modality_str: Modality of the processor.
+            base_output: Output of `load_mm_data`; its videos are paths.
+            video_with_audio: For each video, whether its soundtrack is decoded.
+
+        Returns:
+            One file dict per item: videos by path, images and audio by content.
+        """
+        if modality_str == "video":
+            # `video_audio` makes the checkpoint's processor decode the soundtrack
+            files = [
+                {"type": GigaOmniForCausalLM.VIDEO_AUDIO_KEY if with_audio else "video", "path": path}
+                for path, with_audio in zip(base_output.videos, video_with_audio)
+            ]
+        else:
+            files = [
+                {"type": modality_str, "content": content}
+                for content in self._get_content_for_modality(modality_str, base_output)
+            ]
+
+        return [
+            {"id": self._generate_file_id(modality_str, idx), "name": "file", "embed": True, **file}
+            for idx, file in enumerate(files)
+        ]
+
+    def _build_item(
+        self,
+        input_ids: torch.Tensor,
+        modality: Modality,
+        bundle: Dict[str, Any],
+        soundtrack: Optional[Dict[str, Any]] = None,
+    ) -> MultimodalDataItem:
+        """Builds the item of one checkpoint processor bundle.
+
+        Args:
+            input_ids: Ids sglang schedules.
+            modality: Modality of the item.
+            bundle: The processor's output for this item.
+            soundtrack: The soundtrack bundle of a video, hashed with its frames.
+
+        Returns:
+            The item, with offsets of its placeholder runs.
+        """
+        bundle.pop("processor_fallback_count", None)
+
+        if soundtrack is not None:
+            soundtrack.pop("processor_fallback_count", None)
 
         return MultimodalDataItem(
-            modality=Modality.from_str(modality_str),
-            hash=self._hash_processor_output(processor_output[modality_str]),
-            feature=processor_output[modality_str],
-            offsets=offsets,
-            model_specific_data=processor_output[modality_str],
+            modality=modality,
+            hash=self._hash_processor_output({**bundle, **(soundtrack or {})}),
+            feature=bundle,
+            offsets=self.get_mm_items_offset(
+                input_ids=input_ids, mm_token_id=self.mm_tokens.get_token_id_by_modality(modality)
+            ),
         )
 
     def _hash_processor_output(self, processor_output: Dict[str, Any]) -> str:

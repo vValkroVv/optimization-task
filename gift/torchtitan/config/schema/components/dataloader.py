@@ -18,6 +18,11 @@ class BaseDataLoaderConfig(Configurable.Config):
     dataset: str = ""
     dataset_path: str | None = None
 
+    @property
+    def sft_mode(self) -> bool:
+        """Runtime default. Loaders that support SFT declare a config field."""
+        return False
+
     def validate_for_validation_loop(self) -> None:
         """Raise ValueError when the config makes re-iteration non-deterministic.
 

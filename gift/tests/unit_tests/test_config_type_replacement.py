@@ -68,11 +68,7 @@ def test_sibling_warning_is_counted_and_written(tmp_path, capsys):
             [
                 "configs/experiments/llama3_debug.yaml",
                 "--dataloader.type",
-                "hf_chat",
-                "--dataloader.dataset_path",
-                "json",
-                "--dataloader.sample_processor.type",
-                "question_answer",
+                "hf_text_interleaved",
                 "--report",
                 str(report),
             ]
@@ -179,12 +175,22 @@ def test_container_routes_type_warning_through_logger(monkeypatch):
     assert "model.config.rope:" in logger.warning.call_args.args[0]
 
 
-def test_unrelated_family_type_names_cannot_suppress_warning(tmp_path):
-    # "default" exists in several registries: use this field's loss family.
+@pytest.mark.parametrize("loss_type", ["mtp", "mse"])
+def test_loss_type_switch_warns_only_for_unrelated_schemas(tmp_path, loss_type):
     root = tmp_path / "base.yaml"
-    root.write_text("config_version: 1\nloss: {type: cross_entropy, bogus: 1}\n")
-    document = load_raw_document(str(root), overrides=[{"loss": {"type": "mtp"}}])
-    assert len(merge_type_change_issues(document)) == 1
+    root.write_text(
+        "config_version: 1\nloss: {type: cross_entropy, z_loss_eps: 0.01}\n"
+    )
+    document = load_raw_document(str(root), overrides=[{"loss": {"type": loss_type}}])
+    issues = merge_type_change_issues(document)
+    assert document.data["loss"]["z_loss_eps"] == 0.01
+    if loss_type == "mtp":
+        # MTP inherits CE's z-loss setting, so this is an intentional extension.
+        assert issues == []
+    else:
+        (issue,) = issues
+        assert issue.path == "loss"
+        assert "z_loss_eps" in issue.message and "!replace" in issue.message
 
 
 def test_replacement_after_a_switch_removes_stale_warning(tmp_path):
@@ -230,9 +236,12 @@ def test_malformed_trainer_is_a_schema_error_despite_type_events():
     assert "trainer" in str(result.report.errors)
 
 
-def test_open_kwargs_type_is_not_a_component_switch():
+def test_open_kwargs_type_is_not_a_component_switch(tmp_path):
+    # Schema-only fixture: Trainer rejects this retained legacy loader.
+    source = tmp_path / "config.yaml"
+    source.write_text("config_version: 1\ndataloader: {type: hf_chat}\n")
     document = load_raw_document(
-        "configs/experiments/sft_llama3_debug.yaml",
+        str(source),
         overrides=[
             {"dataloader": {"load_dataset_kwargs": {"type": "first", "value": 1}}},
             {"dataloader": {"load_dataset_kwargs": {"type": "second"}}},

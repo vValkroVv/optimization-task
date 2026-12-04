@@ -170,7 +170,8 @@ class AutometricsJobAssertor(BaseJobAssertor):
         assert "input_tp_size" in convertation_params, self._pretty_print_missing_key(
             "autometrics.convertation.input_tp_size"
         )
-        mappers = convertation_params["mappers"]
+        # O-host delivery anonymizes mapper names; validate their canonical names.
+        mappers = [name.replace("papaya", "giga") for name in convertation_params["mappers"]]
         allowed_single_mappers = (
             "map_gigafsdp_to_hf_safetensor",
             "map_gigafsdp_to_hf",
@@ -615,7 +616,10 @@ class AutometricsJobAssertor(BaseJobAssertor):
     ) -> None:
         tp = inference_params["tp"]
         dp_attention = bool(inference_params.get("enable-dp-attention"))
-        if "dp" in inference_params:
+        # dp=1 is a single replica, the same parallelism as no dp at all;
+        # any other value, a bad one included, stays on the checked path
+        has_dp = inference_params.get("dp", 1) != 1
+        if has_dp:
             dp = inference_params["dp"]
             if dp_attention:
                 assert tp % dp == 0, self._pretty_config_param_print(
@@ -648,7 +652,7 @@ class AutometricsJobAssertor(BaseJobAssertor):
                 {"autometrics.inference.pp": [1, 2, 4, 8]}
             )
             if not dp_attention:
-                assert "dp" not in inference_params, self._pretty_config_param_print(
+                assert not has_dp, self._pretty_config_param_print(
                     {"dp": []}, "wrong param with pp"
                 )
             assert job.n_gpus == 8, self._pretty_params_print({"n_gpus": [8]})
@@ -664,7 +668,7 @@ class AutometricsJobAssertor(BaseJobAssertor):
                 {"tp": [1, 2, 4, 8, 16, 32, 64]},
                 f"tp must be divisible by {job.n_gpus} (GPUs per node). Got tp={tp}.",
             )
-        elif "dp" not in inference_params and "pp" not in inference_params:
+        elif not has_dp and "pp" not in inference_params:
             assert tp == job.n_gpus, self._pretty_config_param_print(
                 {"tp": [1, 2, 4, 8, 16, 32, 64]},
                 f"tp must be equal to {job.n_gpus} (GPUs per node). Got tp={tp}.",

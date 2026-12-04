@@ -20,6 +20,8 @@ from openai import DefaultHttpxClient, OpenAI, RateLimitError
 
 
 class OpenAICompletionsHandler(BaseHandler):
+    EMPTY_ASSISTANT_HISTORY_PLACEHOLDER: str = "[empty response]"
+
     def __init__(
         self,
         model_name,
@@ -84,6 +86,37 @@ class OpenAICompletionsHandler(BaseHandler):
         end_time = time.time()
 
         return api_response, end_time - start_time
+
+    @classmethod
+    def _sanitize_assistant_message(cls, message: Any) -> Any:
+        """Replace empty assistant content (without tool calls) with a placeholder for chat history.
+
+        Strict chat templates (e.g. chatml v5/v5.1) reject empty or reasoning-only
+        assistant turns on subsequent requests; raw model_responses stay untouched.
+        """
+        if isinstance(message, dict):
+            if message.get("role") != "assistant":
+                return message
+            content = message.get("content")
+            tool_calls = message.get("tool_calls")
+            reasoning_content = message.get("reasoning_content")
+        else:
+            if getattr(message, "role", None) != "assistant":
+                return message
+            content = getattr(message, "content", None)
+            tool_calls = getattr(message, "tool_calls", None)
+            reasoning_content = getattr(message, "reasoning_content", None)
+
+        if tool_calls or (isinstance(content, str) and content.strip()):
+            return message
+
+        sanitized: dict[str, Any] = {
+            "role": "assistant",
+            "content": cls.EMPTY_ASSISTANT_HISTORY_PLACEHOLDER,
+        }
+        if reasoning_content is not None:
+            sanitized["reasoning_content"] = reasoning_content
+        return sanitized
 
     #### FC methods ####
 
@@ -156,7 +189,9 @@ class OpenAICompletionsHandler(BaseHandler):
         self, inference_data: dict, model_response_data: dict
     ) -> dict:
         inference_data["message"].append(
-            model_response_data["model_responses_message_for_chat_history"]
+            self._sanitize_assistant_message(
+                model_response_data["model_responses_message_for_chat_history"]
+            )
         )
         return inference_data
 
@@ -270,7 +305,9 @@ class OpenAICompletionsHandler(BaseHandler):
         self, inference_data: dict, model_response_data: dict
     ) -> dict:
         inference_data["message"].append(
-            model_response_data["model_responses_message_for_chat_history"]
+            self._sanitize_assistant_message(
+                model_response_data["model_responses_message_for_chat_history"]
+            )
         )
         return inference_data
 

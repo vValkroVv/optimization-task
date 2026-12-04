@@ -46,10 +46,48 @@ class StreamingTextDataLoaderConfig(BaseStreamingDataLoaderConfig):
         default_factory=StreamingTextDatasetConfig
     )
     token_field: str = "tokens"
+    labels_field: str = "labels"
+    sft_mode: bool = False
+    packed_sft: bool = False
+    """Reset positions at adjacent EOS/BOS document seams in stored-label SFT."""
+    pad_token_id: int = 0
+    padding_multiple: int = 1
+    logical_batch_size: int | None = None
+    """Collate and drop tails at this per-rank width, then emit microbatches."""
     transforms_epoch: int | None = None
     """Fixed epoch for sample transforms; None follows the streaming epoch."""
 
+    def __post_init__(self):
+        if self.logical_batch_size is not None and (
+            type(self.logical_batch_size) is not int or self.logical_batch_size <= 0
+        ):
+            raise ValueError("logical_batch_size must be a positive integer")
+        if self.logical_batch_size is not None and not self.sft_mode:
+            raise ValueError("logical_batch_size requires sft_mode=True")
+        if self.padding_multiple <= 0:
+            raise ValueError("padding_multiple must be positive")
+        if self.pad_token_id < 0:
+            raise ValueError("pad_token_id must be non-negative")
+        if self.packed_sft and not self.sft_mode:
+            raise ValueError("packed_sft requires sft_mode=True")
+        if self.sft_mode and not self.drop_last:
+            raise ValueError("streaming SFT requires drop_last=True (full row batches)")
+        if self.sft_mode:
+            configured_rates = [
+                self.dataset.fim_rates,
+                *[stream.fim_rates for stream in self.dataset.streams],
+            ]
+            if self.dataset.enable_syntax_aware_fim or any(
+                value > 0
+                for rates in configured_rates
+                if rates
+                for value in rates.values()
+            ):
+                raise ValueError("FIM is not supported in SFT mode")
+
     def _validate_extra_for_validation_loop(self) -> None:
+        if self.sft_mode:
+            return
         stream_rates, default_rates = _stream_fim_rates(self.dataset)
         if _has_enabled_fim(stream_rates, default_rates) and (
             self.transforms_epoch is None
@@ -59,3 +97,14 @@ class StreamingTextDataLoaderConfig(BaseStreamingDataLoaderConfig):
                 "transforms_epoch (e.g. 0), otherwise FIM cuts change on "
                 "every pass"
             )
+
+
+def validate_sft_pipeline_producer(
+    producer: StreamingTextDataLoaderConfig, *, seq_len: int, role: str
+) -> None:
+    """Native pipeline stages retain their initial batch/context receive shapes."""
+    if producer.padding_multiple != seq_len or not producer.drop_last:
+        raise ValueError(
+            f"SFT pipeline {role} requires padding_multiple == training.seq_len "
+            "with drop_last=True (fixed width, full batches)"
+        )

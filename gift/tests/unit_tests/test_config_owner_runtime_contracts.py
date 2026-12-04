@@ -17,6 +17,7 @@ from torchtitan.config.schema.components.lora import LoRAConverterConfig
 from torchtitan.config.schema.models.common.nn_modules import LinearConfig
 from torchtitan.config.schema.protocols.model import BaseModelConfig
 from torchtitan.models.common.moe.load_balance import register_moe_load_balancing_hook
+from tests.utils import make_batch_metadata
 
 
 def _prepared(recipe, overrides=()):
@@ -58,7 +59,7 @@ def test_moe_balancing_does_not_assume_checkpoint_recomputation(requires_grad):
     hooks = Hooks()
     register_moe_load_balancing_hook(hooks, [holder], LocalDims())
     x = torch.zeros(1, 1, cfg.experts.dim, requires_grad=requires_grad)
-    output = holder.block(x)
+    output = holder.block(x, batch_metadata=make_batch_metadata(x))
     nn.Linear(cfg.experts.dim, 1)(output).sum().backward()
     counts = moe.tokens_per_expert_E.clone()
     assert counts.max().item() == (2 if requires_grad else 1)

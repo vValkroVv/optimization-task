@@ -151,7 +151,6 @@ class FluxTrainer(Trainer):
         *,
         input_dict: dict[str, torch.Tensor],
         labels: torch.Tensor,
-        global_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Perform a single forward and backward pass through the model.
@@ -159,16 +158,10 @@ class FluxTrainer(Trainer):
         Args:
             input_dict: Dictionary containing input data including prompts and other metadata
             labels: Target tensor containing the ground truth image data
-            global_valid_tokens: Optional tensor tracking the total number of valid tokens across all processes.
-                This field is a placeholder for now as we rescale the loss within forward_backward_step for FLUX.
 
         Returns:
             torch.Tensor: The computed loss value for this training step
         """
-
-        assert global_valid_tokens is None, (
-            "FLUX model don't need to rescale loss by number of global valid tokens"
-        )
 
         # generate t5 and clip embeddings
         input_dict["image"] = labels
@@ -182,16 +175,16 @@ class FluxTrainer(Trainer):
         )
         labels = input_dict["img_encodings"]
 
-        # rewrite the global_valid_tokens because the `labels` are reset after image encoder.
-        local_valid_tokens = torch.tensor(
+        # Count latent elements because labels now contain image-encoder output.
+        local_num_elements = torch.tensor(
             labels.numel(), dtype=torch.float32, device=self.device
         )
 
         if self.parallel_dims.dp_enabled:
             batch_mesh = self.parallel_dims.get_mesh("batch")
-            global_valid_tokens = dist_utils.dist_sum(local_valid_tokens, batch_mesh)
+            global_num_elements = dist_utils.dist_sum(local_num_elements, batch_mesh)
         else:
-            global_valid_tokens = local_valid_tokens.float()
+            global_num_elements = local_num_elements.float()
 
         # Keep these variables local to shorten the code as these are
         # the major variables that are used in the training loop.
@@ -255,7 +248,7 @@ class FluxTrainer(Trainer):
             )
 
             # Scale loss as we used SUM reduction for mse loss function
-            loss = self.loss_fn(latent_noise_pred, target) / global_valid_tokens
+            loss = self.loss_fn(latent_noise_pred, target) / global_num_elements
             # latent_noise_pred.shape=(bs, seq_len, vocab_size)
             # need to free to before bwd to avoid peaking memory
             # pyrefly: ignore[unsupported-delete]

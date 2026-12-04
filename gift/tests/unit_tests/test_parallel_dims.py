@@ -20,6 +20,8 @@ from torchtitan.config.configs import ParallelismConfig
 from torchtitan.distributed import ParallelDims
 from torchtitan.models.llama3.parallelize import apply_fsdp
 
+from tests.utils import make_batch_metadata
+
 
 class TestParallelDimsValidation(unittest.TestCase):
     """Test ParallelDims validation logic without mesh building."""
@@ -662,12 +664,18 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
         )
         for iter_idx in range(10):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
-            loss = model(tokens).sum()
+            loss = model(
+                tokens,
+                batch_metadata=make_batch_metadata(tokens),
+            ).sum()
             loss.backward()
             optim.step()
 
             ref_optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
-            ref_loss = ref_model_bf16(tokens).sum()
+            ref_loss = ref_model_bf16(
+                tokens,
+                batch_metadata=make_batch_metadata(tokens),
+            ).sum()
             ref_loss.backward()
             for p_fp32, p_bf16 in zip(
                 ref_model.parameters(), ref_model_bf16.parameters()

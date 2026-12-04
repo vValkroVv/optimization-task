@@ -122,9 +122,16 @@ def create_varlen_metadata_for_document(
         # pyrefly: ignore[bad-assignment]
         max_seqlen = all_seq_lengths.max().item()
 
+    # Dynamo cannot trace FA3 autograd with aliased Q/K metadata inputs.
+    packed_cu_seqlens_k = packed_cu_seqlens.clone()
+    # Mark both tensors before any block compiles: changing document counts
+    # otherwise adds a static graph per block to the shared checkpoint cache.
+    torch._dynamo.mark_dynamic(packed_cu_seqlens, 0)
+    torch._dynamo.mark_dynamic(packed_cu_seqlens_k, 0)
+
     return VarlenMetadata(
         cu_seq_q=packed_cu_seqlens,
-        cu_seq_k=packed_cu_seqlens,
+        cu_seq_k=packed_cu_seqlens_k,
         max_q=max_seqlen,
         max_k=max_seqlen,
     )

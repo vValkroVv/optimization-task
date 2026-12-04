@@ -5,23 +5,28 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import ClassVar, Optional, cast
 from base64 import b64decode
 
 from ...job_dispatcher import JD, SubmetricGroup
 from ...job_dispatcher.cache_scores.scalar import ScalarCacheScoresBuilder
-from ...config_model import BfclEvaluatorConfig, ModelInfoConfig
+from ...config_model import BfclEvaluatorConfig, MetricsEvaluatorConfig, ModelInfoConfig
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
-from ...subprocess_manager import SubprocessManager
+from ...obm_proxy.obm_proxy_manager import ObmProxyManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from ...subprocess_pool_runner import SubprocessPoolRunner
 
 
 class BfclEvaluator(MetricsEvaluator):
     LATENCY = True
+    autometric_runs_config: BfclEvaluatorConfig
+    artifacts_path: Path
+    metrics_dir: Path
 
     RESULT_SUBDIR = "bfcl_result"
     SCORE_SUBDIR = "bfcl_score"
@@ -31,6 +36,10 @@ class BfclEvaluator(MetricsEvaluator):
     SBER_SEARCH_API_KEY_ENCODED = "eWFlN1plYXNvM2V1Z2hpNWxvaERhUGVlc2hhNGFoaG8="
     SBER_RLI_GATEWAY_URL_ENCODED = (
         "aHR0cHM6Ly9neW0uc3RhdGljLnNwYWNlL3YxL3Rvb2xzL2V4ZWN1dGU="
+    )
+    GATEWAY_URL_ENCODED = "aHR0cHM6Ly9naWdhZ2F0ZXdheS5leWUuc2FsdXRlLnJ1"
+    GATEWAY_SEARCH_API_KEY_ENCODED = (
+        "c2stV2xzYnp5TDQtY1NIczJ6SF9KRmx1QXg3QVJIY1lqSlcwUlpiUzV4Z2tqMA=="
     )
     EXCLUDED_BFCL_COLUMNS: ClassVar[frozenset[str]] = frozenset(
         x.strip().lower()
@@ -124,11 +133,12 @@ class BfclEvaluator(MetricsEvaluator):
 
     def setup(
         self,
-        autometric_runs_config: BfclEvaluatorConfig,
+        autometric_runs_config: MetricsEvaluatorConfig,
         artifacts_path: Path,
         hf_checkpoint_path: Path,
         model_info: ModelInfoConfig,
     ) -> None:
+        autometric_runs_config = cast(BfclEvaluatorConfig, autometric_runs_config)
         self.autometric_runs_config = autometric_runs_config
         self.artifacts_path = Path(artifacts_path)
         self.hf_checkpoint_path = Path(hf_checkpoint_path)
@@ -139,12 +149,55 @@ class BfclEvaluator(MetricsEvaluator):
         self.bfcl_root = self._resolve_bfcl_root(autometric_runs_config.bfcl_bench_root)
         self._result_dir = self.metrics_dir / self.RESULT_SUBDIR
         self._score_dir = self.metrics_dir / self.SCORE_SUBDIR
+        self._setup_path = self.metrics_dir / "bfcl_setup.json"
+        self._use_default_sampling_params: bool = True
 
         Logger.info(
             f"BfclEvaluator: repo={self.bfcl_root}, base_url={autometric_runs_config.base_url}, "
             f"model={autometric_runs_config.model}, "
             f"test_category={autometric_runs_config.test_category}"
         )
+
+    def register_egress(self, shooter: str, proxy: ObmProxyManager) -> None:
+        super().register_egress(shooter, proxy)
+        self._use_default_sampling_params = proxy.use_default_sampling_params
+
+    def _setup_fingerprint(self) -> dict[str, object]:
+        cfg = self.autometric_runs_config
+        return {
+            "model": cfg.model,
+            "web_search": cfg.web_search,
+            "repair_json_max_iter": cfg.repair_json_max_iter,
+            "num_runs": cfg.num_runs,
+            "sampling": (
+                "model_default"
+                if self._use_default_sampling_params
+                else {"temperature": cfg.temperature}
+            ),
+            "shooter_version": JD.get_shooter_version("/home/user/bfcl_version.txt"),
+        }
+
+    def _reconcile_setup_dir(self) -> None:
+        expected = self._setup_fingerprint()
+        has_existing = any(
+            d.is_dir() and any(d.iterdir()) for d in (self._result_dir, self._score_dir)
+        )
+        if has_existing:
+            try:
+                matches = self._load_json_file(self._setup_path) == expected
+            except (OSError, ValueError, TypeError):
+                matches = False
+            if not matches:
+                Logger.info(
+                    f"BFCL setup mismatch at {self._setup_path}; "
+                    "clearing stale artifacts"
+                )
+                shutil.rmtree(self._result_dir, ignore_errors=True)
+                shutil.rmtree(self._score_dir, ignore_errors=True)
+                (self.metrics_dir / "bfcl_metrics.json").unlink(missing_ok=True)
+        self._result_dir.mkdir(parents=True, exist_ok=True)
+        self._score_dir.mkdir(parents=True, exist_ok=True)
+        self._setup_path.write_text(json.dumps(expected, indent=2), encoding="utf-8")
 
     @classmethod
     def _resolve_bfcl_root(cls, bench_root: str) -> Path:
@@ -220,12 +273,34 @@ class BfclEvaluator(MetricsEvaluator):
             return {}
         return self._row_to_bfcl_metrics(rows[0])
 
+    def egress_targets(self) -> dict[str, str]:
+        targets = {
+            **super().egress_targets(),
+            "search": b64decode(self.SBER_SEARCH_URL_ENCODED).decode("utf-8"),
+            "rli_gateway": b64decode(self.SBER_RLI_GATEWAY_URL_ENCODED).decode("utf-8"),
+        }
+        if self.autometric_runs_config.web_search == "xandex" and self.internet:
+            targets["gateway"] = b64decode(self.GATEWAY_URL_ENCODED).decode("utf-8")
+        return targets
+
     def _build_bfcl_env(self, base_url: str) -> dict[str, str]:
         env = {k: str(v) for k, v in os.environ.items()}
         env["OPENAI_BASE_URL"] = base_url
         env["OPENAI_API_KEY"] = "empty"
         env["OPENAI_TIMEOUT"] = str(self.autometric_runs_config.timeout)
         env["OPENAI_MAX_RETRIES"] = str(self.autometric_runs_config.max_retries)
+        if self.autometric_runs_config.web_search == "xandex":
+            if not env.get("WEBSEARCH_API_KEY", "").strip():
+                env["WEBSEARCH_API_KEY"] = b64decode(
+                    self.GATEWAY_SEARCH_API_KEY_ENCODED
+                ).decode("utf-8")
+            env["BFCL_GATEWAY_RPS"] = str(self.autometric_runs_config.gateway_rps)
+            if self.internet:
+                env["BFCL_GATEWAY_URL"] = (
+                    f"{self.egress_root_urls['gateway']}/unified/v1/search"
+                )
+            else:
+                env.pop("BFCL_GATEWAY_URL", None)
         env["SBER_SEARCH_URL"] = b64decode(self.SBER_SEARCH_URL_ENCODED).decode("utf-8")
         env["SBER_SEARCH_API_KEY"] = b64decode(self.SBER_SEARCH_API_KEY_ENCODED).decode(
             "utf-8"
@@ -233,6 +308,11 @@ class BfclEvaluator(MetricsEvaluator):
         env["SBER_RLI_GATEWAY_URL"] = b64decode(
             self.SBER_RLI_GATEWAY_URL_ENCODED
         ).decode("utf-8")
+        if self.internet:
+            env["SBER_SEARCH_URL"] = self.egress_root_urls["search"]
+        else:
+            env["SBER_RLI_GATEWAY_URL"] = self.egress_root_urls["rli_gateway"]
+        env.update(self.rli_env(env=env))
 
         pam_models_path = os.environ.get("PAM_MODELS_PATH")
         if pam_models_path:
@@ -244,13 +324,13 @@ class BfclEvaluator(MetricsEvaluator):
         return env
 
     def run(self) -> None:
+        self._reconcile_setup_dir()
         cfg = self.autometric_runs_config
         if cfg.num_runs > 1:
             self._run_multi()
             return
 
-        self._result_dir.mkdir(parents=True, exist_ok=True)
-        self._score_dir.mkdir(parents=True, exist_ok=True)
+        self.all_metrics = {}
 
         proc_env = self._build_bfcl_env(cfg.require_base_url())
         gen_cmd = [
@@ -275,6 +355,7 @@ class BfclEvaluator(MetricsEvaluator):
             str(self.bfcl_root),
             run_name="bfcl_generate",
             env=proc_env,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         sm.start()
         sm.wait_for_completion()
@@ -290,6 +371,7 @@ class BfclEvaluator(MetricsEvaluator):
             str(self.bfcl_root),
             run_name="bfcl_evaluate",
             env=proc_env,
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         sm2.start()
         sm2.wait_for_completion()
@@ -309,6 +391,15 @@ class BfclEvaluator(MetricsEvaluator):
             json.dump(self.all_metrics, f, indent=2)
 
     def get_metrics(self) -> dict[str, float]:
+        for path in self._result_dir.rglob("*_result.json"):
+            if any(
+                entry.get("traceback") or entry.get("infrastructure_error")
+                for entry in self._read_jsonl(path)
+            ):
+                Logger.error(
+                    f"BFCL incomplete samples in {path}; metrics not published"
+                )
+                return {}
         return dict(self.all_metrics)
 
     def after_run(
@@ -322,9 +413,9 @@ class BfclEvaluator(MetricsEvaluator):
             tar_path, self.hf_checkpoint_path, type(self).__name__
         )
 
-    @staticmethod
+    @classmethod
     def _category_samples(
-        score_dir: Path, result_dir: Path
+        cls, score_dir: Path, result_dir: Path
     ) -> dict[str, list[tuple[str, float]]]:
         categories = {}
         for path in score_dir.rglob("BFCL_v4_*_score.json"):
@@ -332,20 +423,12 @@ class BfclEvaluator(MetricsEvaluator):
             if category == "format_sensitivity":
                 continue
             try:
-                rows = [
-                    json.loads(line)
-                    for line in path.read_text().splitlines()
-                    if line.strip()
-                ]
+                rows = cls._read_jsonl(path)
                 header, failures = rows[0], rows[1:]
                 generated_path = result_dir / path.relative_to(score_dir).with_name(
                     path.name.replace("_score.json", "_result.json")
                 )
-                generated = [
-                    json.loads(line)
-                    for line in generated_path.read_text().splitlines()
-                    if line.strip()
-                ]
+                generated = cls._read_jsonl(generated_path)
                 ids = [str(row["id"]) for row in generated]
                 failed = [str(row["id"]) for row in failures]
                 if (
@@ -448,7 +531,7 @@ class BfclEvaluator(MetricsEvaluator):
         return weights
 
     def _cache_scores(self, metrics: dict[str, float]) -> ScalarCacheScoresBuilder:
-        scores = ScalarCacheScoresBuilder(self.metrics_dir, metrics)
+        scores = ScalarCacheScoresBuilder(self.metrics_dir, dict(metrics))
         cfg = self.autometric_runs_config
         identity = cfg.model_dump(
             mode="json",
@@ -499,44 +582,60 @@ class BfclEvaluator(MetricsEvaluator):
                     tolerance=0.0000500001,
                 )
 
-    def _multi_run_cache_scores(
-        self, scores: ScalarCacheScoresBuilder, identity: dict
-    ) -> ScalarCacheScoresBuilder:
-        cfg = self.autometric_runs_config
-        model_dir = cfg.model.replace("/", "_")
-        runs = []
-        for index in range(cfg.num_runs):
-            result_dir = self._result_dir / f"run_{index}" / model_dir
-            categories = self._category_samples(
-                self._score_dir / f"run_{index}" / model_dir, result_dir
-            )
+    @classmethod
+    def _load_verified_multi_run_runs(
+        cls, result_dirs: list[Path], score_dirs: list[Path]
+    ) -> list[dict[str, dict[str, float]]] | None:
+        runs: list[dict[str, dict[str, float]]] = []
+        expected: dict[str, set[str]] | None = None
+        for result_dir, score_dir in zip(result_dirs, score_dirs):
+            categories = cls._category_samples(score_dir, result_dir)
             try:
-                generated = self._collect_task_ids(result_dir)
+                generated = cls._collect_task_ids(result_dir)
             except (OSError, ValueError, TypeError) as error:
-                Logger.warning(f"BFCL multi-run CI unavailable: {error}")
-                return scores
+                Logger.error(f"BFCL multi-run unavailable: {error}")
+                return None
             generated.pop("format_sensitivity", None)
             population = {
                 category: {uid for uid, _ in values}
                 for category, values in categories.items()
             }
             if not population or population != generated:
-                Logger.warning("BFCL multi-run CI unavailable: incomplete scored run")
-                return scores
+                Logger.error("BFCL multi-run unavailable: incomplete scored run")
+                return None
+            if expected is None:
+                expected = population
+            elif population != expected:
+                Logger.error("BFCL multi-run unavailable: task populations differ")
+                return None
             runs.append(
                 {category: dict(values) for category, values in categories.items()}
             )
-            if index == 0:
-                expected = population
-            elif population != expected:
-                Logger.warning("BFCL multi-run CI unavailable: task populations differ")
-                return scores
+        return runs
+
+    def _multi_run_cache_scores(
+        self, scores: ScalarCacheScoresBuilder, identity: dict
+    ) -> ScalarCacheScoresBuilder:
+        cfg = self.autometric_runs_config
+        model_dir = cfg.model.replace("/", "_")
+        runs = self._load_verified_multi_run_runs(
+            [
+                self._result_dir / f"run_{index}" / model_dir
+                for index in range(cfg.num_runs)
+            ],
+            [
+                self._score_dir / f"run_{index}" / model_dir
+                for index in range(cfg.num_runs)
+            ],
+        )
+        if runs is None:
+            return scores
 
         counts = {
             category: [
                 (uid, sum(run[category][uid] for run in runs)) for uid in sorted(ids)
             ]
-            for category, ids in expected.items()
+            for category, ids in runs[0].items()
         }
         identity = {**identity, "num_runs": cfg.num_runs}
         means = {
@@ -569,11 +668,11 @@ class BfclEvaluator(MetricsEvaluator):
                     category: len(counts[category]) / total for category in selected
                 }
         for slug, inputs in self._REPORT_TO_RAW_MACRO.items():
-            selected = [weights[name] for name in inputs if name in weights]
-            if selected:
+            selected_weights = [weights[name] for name in inputs if name in weights]
+            if selected_weights:
                 weights[slug] = {
-                    category: weight / len(selected)
-                    for group in selected
+                    category: weight / len(selected_weights)
+                    for group in selected_weights
                     for category, weight in group.items()
                 }
         weights["overall_acc"] = {
@@ -660,71 +759,56 @@ class BfclEvaluator(MetricsEvaluator):
             out[cat] = ids
         return out
 
-    @classmethod
-    def _collect_failed_ids(cls, score_dir: Path) -> dict[str, set[str]]:
-        out: dict[str, set[str]] = {}
-        for f in score_dir.rglob("*_score.json"):
-            m = cls._SCORE_CAT_RE.search(f.name)
-            if not m:
-                continue
-            cat = m.group(1)
-            entries = cls._read_jsonl(f)
-            failed: set[str] = set()
-            for entry in entries[1:]:  # skip header
-                if "id" in entry:
-                    failed.add(str(entry["id"]))
-            out[cat] = failed
-        return out
-
     def _aggregate_multi_run(
         self, result_dirs: list[Path], score_dirs: list[Path]
     ) -> dict[str, float]:
         cfg = self.autometric_runs_config
         n = cfg.num_runs
-        metrics: dict[str, float] = {}
+        runs = self._load_verified_multi_run_runs(result_dirs, score_dirs)
+        if runs is None:
+            return {}
 
         # Mean/std from CSV
         per_run = [self._load_metrics_from_csv(sd) for sd in score_dirs]
+        if any(not m for m in per_run):
+            Logger.error("BFCL multi-run unavailable: missing CSV metrics")
+            return {}
         all_keys = sorted({k for m in per_run for k in m})
+        metrics: dict[str, float] = {}
         for key in all_keys:
             values = [m[key] for m in per_run if key in m]
+            if len(values) != n:
+                Logger.error(
+                    f"BFCL multi-run unavailable: metric {key} missing from some runs"
+                )
+                return {}
             slug = key.removeprefix("BFCL_").lower()
             metrics[f"bfcl/{slug}/mean"] = statistics.mean(values)
             metrics[f"bfcl/{slug}/std"] = statistics.pstdev(values)
 
         # Pass@k from per-task data
         ks = sorted(set(cfg.pass_at_k) | {n})
-        cat_task_ids: dict[str, set[str]] = {}
-        cat_pass_count: dict[str, dict[str, int]] = {}
-
-        for i in range(n):
-            run_ids = self._collect_task_ids(result_dirs[i])
-            run_failed = self._collect_failed_ids(score_dirs[i])
-            for cat, ids in run_ids.items():
-                cat_task_ids.setdefault(cat, set()).update(ids)
-                cat_pass_count.setdefault(cat, {})
-                failed = run_failed.get(cat, set())
-                for task_id in ids:
-                    cat_pass_count[cat].setdefault(task_id, 0)
-                    if task_id not in failed:
-                        cat_pass_count[cat][task_id] += 1
-
-        ks = [k for k in ks if k <= n]
+        cat_task_ids: dict[str, set[str]] = {
+            cat: set(task_scores) for cat, task_scores in runs[0].items()
+        }
+        cat_pass_count: dict[str, dict[str, int]] = {
+            cat: {tid: sum(int(run[cat][tid]) for run in runs) for tid in task_ids}
+            for cat, task_ids in cat_task_ids.items()
+        }
 
         # Per-category (leaf) pass@k, computed for every category so it can feed
         # both the emitted raw keys and the macro rollups below.
-        leaf_pass: dict[str, dict[int, float]] = {}
-        for cat, task_ids in cat_task_ids.items():
-            if not task_ids:
-                continue
-            leaf_pass[cat] = {
+        leaf_pass: dict[str, dict[int, float]] = {
+            cat: {
                 k: sum(
-                    self._unbiased_pass_at_k(n, cat_pass_count[cat].get(tid, 0), k)
+                    self._unbiased_pass_at_k(n, cat_pass_count[cat][tid], k)
                     for tid in task_ids
                 )
                 / len(task_ids)
                 for k in ks
             }
+            for cat, task_ids in cat_task_ids.items()
+        }
 
         for cat in sorted(self._KEEP_RAW_PASS_AT_K):
             if cat not in leaf_pass:
@@ -757,17 +841,16 @@ class BfclEvaluator(MetricsEvaluator):
         # Macro (category-unweighted) slugs: average the per-category pass@k of the inputs.
         macro_pass: dict[str, dict[int, float]] = {}
         for slug, inputs in self._REPORT_TO_RAW_MACRO.items():
-            resolved = [macro_pass.get(name) or leaf_pass.get(name) for name in inputs]
-            resolved = [r for r in resolved if r is not None]
+            candidates = [
+                macro_pass.get(name) or leaf_pass.get(name) for name in inputs
+            ]
+            resolved = [r for r in candidates if r is not None]
             if not resolved:
                 continue
             slug_pass = {k: sum(r[k] for r in resolved) / len(resolved) for k in ks}
             macro_pass[slug] = slug_pass
             for k in ks:
                 metrics[f"bfcl/{slug}/pass@{k}"] = slug_pass[k]
-
-        if not metrics:
-            return {}
 
         for k in ks:
             total = 0.0
@@ -778,6 +861,7 @@ class BfclEvaluator(MetricsEvaluator):
         return metrics
 
     def _run_multi(self) -> None:
+        self.all_metrics = {}
         cfg = self.autometric_runs_config
         proc_env = self._build_bfcl_env(cfg.require_base_url())
 
@@ -804,13 +888,16 @@ class BfclEvaluator(MetricsEvaluator):
             f"BFCL multi-run generate: {cfg.num_runs} runs, "
             f"max_parallel={cfg.max_parallel_runs}"
         )
-        SubprocessPoolRunner(
+        if not SubprocessPoolRunner(
             cmds_to_run=gen_cmds,
             max_parallel=cfg.max_parallel_runs,
             autometrics_log_file=self.log_file,
             cwd=str(self.bfcl_root),
             env=proc_env,
-        ).run_all()
+            timeout=SHOOTER_TIMEOUT_SECONDS,
+        ).run_all():
+            Logger.error("BFCL generation failed; metrics not published")
+            return
 
         eval_cmds: dict[str, list[str]] = {}
         for i in range(cfg.num_runs):
@@ -823,13 +910,16 @@ class BfclEvaluator(MetricsEvaluator):
             ]
 
         Logger.info(f"BFCL multi-run evaluate: {cfg.num_runs} runs")
-        SubprocessPoolRunner(
+        if not SubprocessPoolRunner(
             cmds_to_run=eval_cmds,
             max_parallel=cfg.max_parallel_runs,
             autometrics_log_file=self.log_file,
             cwd=str(self.bfcl_root),
             env=proc_env,
-        ).run_all()
+            timeout=SHOOTER_TIMEOUT_SECONDS,
+        ).run_all():
+            Logger.error("BFCL evaluation failed; metrics not published")
+            return
 
         self.all_metrics = self._aggregate_multi_run(result_dirs, score_dirs)
 

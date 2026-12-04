@@ -14,9 +14,7 @@ doc_to_text: '{{question}}
 
   In the final answer, output only the letter of the correct option (A-D), with no explanation.
 
-  Answer:
-
-  '
+  Answer:'
 doc_to_target: '{{golden_answer}}'
 metric_list:
 - metric: exact_match
@@ -26,6 +24,7 @@ metric_list:
   ignore_punctuation: true
 generation_kwargs:
   until:
+  - "\n"
   - </s>
   - <|im_end|>
   - <|eot_id|>
@@ -45,7 +44,7 @@ filter_list:
     regex_pattern: (?is)\b([A-D])\b
   - function: take_first
 metadata:
-  version: 1.0
+  version: 2.0
 fewshot_config:
   sampler: first_n
   samples:

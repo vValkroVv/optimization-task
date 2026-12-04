@@ -196,6 +196,22 @@ def test_activation_checkpointing_counts_each_dispatch_once(monkeypatch):
         assert float(accum.local.sum()) == T * K, label
 
 
+def test_no_grad_dispatch_is_monitored():
+    block = _Block()
+    source = _source(block)
+    state = _state(1)
+    source.batch_start(state)
+
+    with torch.no_grad():
+        for _ in range(FORWARDS):
+            block(torch.randn(T, E), torch.randint(0, E, (T, K)))
+
+    source.after_optimizer_step(state)
+    accum = source._accum["moe"]
+    assert int(accum.cursor) == FORWARDS
+    assert int(accum.sums["global"].sum()) == T * K * FORWARDS
+
+
 @pytest.mark.parametrize("delivered", ["no_mask", "wrong_size"])
 def test_a_forward_without_a_usable_mask_takes_the_full_histogram(delivered):
     """K=2: the fallback mask is one entry per token, not per assignment."""

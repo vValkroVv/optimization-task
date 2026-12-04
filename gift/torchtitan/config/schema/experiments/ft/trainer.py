@@ -7,6 +7,9 @@ from torchtitan.config.schema.experiments.ft.config.job_config import FaultToler
 from torchtitan.config.schema.experiments.ft.optimizer import (
     FTOptimizersContainerConfig,
 )
+from torchtitan.config.schema.datasets.streaming.text.dataloader import (
+    StreamingTextDataLoaderConfig,
+)
 from torchtitan.config.schema.trainer import TrainerConfig
 
 
@@ -26,3 +29,11 @@ class FaultTolerantTrainerConfig(TrainerConfig):
     checkpoint: FTCheckpointManagerConfig = field(
         default_factory=FTCheckpointManagerConfig
     )
+
+    def __post_init__(self):
+        TrainerConfig.__post_init__(self)
+        if (
+            isinstance(self.dataloader, StreamingTextDataLoaderConfig)
+            and self.dataloader.sft_mode
+        ):
+            raise ValueError("FaultTolerantTrainer does not support SFT mode")

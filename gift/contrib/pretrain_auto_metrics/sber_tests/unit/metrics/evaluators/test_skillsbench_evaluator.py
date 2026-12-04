@@ -8,12 +8,10 @@ from node_runner.src.config_model import (
     DEFAULT_REQUEST_TIMEOUT,
     ModelInfoConfig,
     SkillsBenchEvaluatorConfig,
-    SweBenchEvaluatorConfig,
 )
 from node_runner.src.job_dispatcher import JD
 from node_runner.src.metrics.evaluators import skillsbench as skillsbench_module
 from node_runner.src.metrics.evaluators.skillsbench import SkillsBenchEvaluator
-
 
 pytestmark = pytest.mark.unit
 
@@ -28,6 +26,7 @@ def evaluator_factory(tmp_path: Path):
                 base_url="http://localhost:29999",
             )
         evaluator = SkillsBenchEvaluator()
+        config.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
         evaluator.setup(
             autometric_runs_config=config,
             artifacts_path=tmp_path / "artifacts",
@@ -99,12 +98,14 @@ class TestConfig:
         assert config.n_concurrent is None
         assert config.venv_python == "/home/user/terminal_bench_env/bin/python"
 
-    def test_fields_match_swe_bench(self):
-        skillsbench_fields = set(SkillsBenchEvaluatorConfig.model_fields)
-        swe_bench_fields = set(SweBenchEvaluatorConfig.model_fields)
-
-        assert skillsbench_fields - {"conditions", "text_only"} <= swe_bench_fields
-        assert len(skillsbench_fields) <= len(swe_bench_fields)
+    def test_shooter_payload_keeps_skillsbench_environment_options(self):
+        config = SkillsBenchEvaluatorConfig(
+            **{"env-prefix": "skills", "env-version": "v2", "conditions": ["no-skill"]}
+        )
+        payload = config.to_dict()
+        assert payload["env-prefix"] == "skills"
+        assert payload["env-version"] == "v2"
+        assert payload["conditions"] == ["no-skill"]
 
     def test_aliases_and_serialization(self):
         config = SkillsBenchEvaluatorConfig(
@@ -274,7 +275,7 @@ class TestEvaluator:
         calls = []
 
         class FakeSubprocessManager:
-            def __init__(self, cmd, log_file, cwd, run_name, env):
+            def __init__(self, cmd, log_file, cwd, run_name, env, timeout=None):
                 calls.append((cmd, log_file, cwd, run_name, env))
 
             def start(self):

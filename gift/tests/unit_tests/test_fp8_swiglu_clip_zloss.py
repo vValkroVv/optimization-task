@@ -17,11 +17,15 @@ Three things, each against the reference that isolates it:
   z-loss gradient on top.
 """
 
+from typing import Any, cast
+
 import os
 
 import pytest
 import torch
 import torch.nn.functional as F
+
+from torchtitan.protocols.batch import BatchMetadata
 
 os.environ.setdefault("DG_CACHE_FORCE_SKIP", "1")
 
@@ -35,6 +39,7 @@ from torchtitan.models.common.ffn import FeedForward  # noqa: E402
 from torchtitan.models.common.regularization import (  # noqa: E402
     hidden_z_loss,
     HiddenZLoss,
+    bind_hidden_token_mask,
 )
 from torchtitan.ops.float8.cuda_gemm import FP8Linear  # noqa: E402
 
@@ -55,7 +60,7 @@ def _expected_counts(gate: torch.Tensor, up: torch.Tensor, limit: float) -> list
     ]
 
 
-def _clipped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float):
+def _clipped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> Any:
     return F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
 
 
@@ -82,7 +87,7 @@ def _feed_forward(
 
 
 @pytest.mark.parametrize("fused", [True, False], ids=["fused", "bf16_swiglu"])
-def test_an_fp8_feed_forward_clips_and_counts_exactly(fused):
+def test_an_fp8_feed_forward_clips_and_counts_exactly(fused: Any) -> None:
     ffn = _feed_forward(fused=fused, limit=LIMIT)
     ffn.swiglu_clip_counts = torch.zeros(3, dtype=torch.int64, device=DEV)
     x = torch.randn(2, 128, DIM, dtype=torch.bfloat16, device=DEV)
@@ -103,7 +108,7 @@ def test_an_fp8_feed_forward_clips_and_counts_exactly(fused):
     assert _rel_error(out, expected) < 0.066
 
 
-def test_the_fused_kernel_counts_only_the_real_rows():
+def test_the_fused_kernel_counts_only_the_real_rows() -> None:
     """The fused kernel scans the 128-padded GEMM output: the padding rows must
     not be counted, and the scanned count covers only the real rows."""
     ffn = _feed_forward(fused=True, limit=LIMIT)
@@ -118,7 +123,7 @@ def test_the_fused_kernel_counts_only_the_real_rows():
     assert ffn.swiglu_clip_counts.tolist() == _expected_counts(gate, up, LIMIT)
 
 
-def test_no_slot_means_no_counting_and_the_same_output():
+def test_no_slot_means_no_counting_and_the_same_output() -> None:
     """An unmonitored step clamps exactly as a monitored one."""
     x = torch.randn(2, 128, DIM, dtype=torch.bfloat16, device=DEV)
     ffn = _feed_forward(fused=True, limit=LIMIT)
@@ -129,21 +134,36 @@ def test_no_slot_means_no_counting_and_the_same_output():
     assert torch.equal(unmonitored, monitored)
 
 
-def test_a_gate_z_loss_is_refused_on_the_fused_swiglu():
+def test_a_gate_z_loss_is_refused_on_the_fused_swiglu() -> None:
     with pytest.raises(ValueError, match="dense_fused_swiglu_quant=False"):
         _feed_forward(fused=True, w1_z_loss=1e-2)
 
 
-def _forward_backward(ffn: FeedForward, x: torch.Tensor, cotangent: torch.Tensor):
+class _MaskedFeedForward(torch.nn.Module):
+    def __init__(self, ffn: FeedForward):
+        super().__init__()
+        self.ffn = ffn
+        bind_hidden_token_mask(self)
+
+    def forward(self, x, *, batch_metadata):
+        return self.ffn(x)
+
+
+def _forward_backward(
+    ffn: FeedForward, x: torch.Tensor, cotangent: torch.Tensor
+) -> Any:
     ffn.train()
     for p in ffn.parameters():
         p.grad = None
-    out = ffn(x)
+    mask = torch.ones(x.shape[:-1], dtype=torch.bool, device=x.device)
+    out = _MaskedFeedForward(ffn)(x, batch_metadata=BatchMetadata(token_mask=mask))
     (out.float() * cotangent).sum().backward()
-    return out.detach(), {name: p.grad.clone() for name, p in ffn.named_parameters()}
+    return out.detach(), {
+        name: cast(torch.Tensor, p.grad).clone() for name, p in ffn.named_parameters()
+    }
 
 
-def test_an_fp8_gate_z_loss_is_grad_only():
+def test_an_fp8_gate_z_loss_is_grad_only() -> None:
     coef = 1.0
     x = torch.randn(2, 128, DIM, dtype=torch.bfloat16, device=DEV)
     # Small, so the z-loss gradient dominates the w1 gradient it lands on and
@@ -160,10 +180,14 @@ def test_an_fp8_gate_z_loss_is_grad_only():
     assert torch.equal(grads_on["w3.weight"], grads_off["w3.weight"])
 
     # ... and w1 gets d(z-loss)/d(gate) on top, through the fp8 wgrad.
+    ffn.eval()
     with torch.no_grad():
         gate = ffn.w1(x)
+    ffn.train()
     gate = gate.detach().requires_grad_(True)
-    hidden_z_loss(gate, coef=coef).backward()
+    mask = torch.ones(gate.shape[:-1], dtype=torch.bool, device=gate.device)
+    hidden_z_loss(gate, coef=coef, token_mask=mask).backward()
+    assert gate.grad is not None
     expected_delta = gate.grad.float().reshape(-1, HIDDEN).t() @ x.float().reshape(
         -1, DIM
     )
@@ -175,7 +199,7 @@ def test_an_fp8_gate_z_loss_is_grad_only():
 # --- sparse ---
 
 
-def _fp8_experts(*, fused: bool, limit: float = 0.0, z_loss: float = 0.0):
+def _fp8_experts(*, fused: bool, limit: float = 0.0, z_loss: float = 0.0) -> Any:
     pytest.importorskip("deep_gemm")
     pytest.importorskip("deep_ep")
     from torchtitan.models.common.moe import GroupedExperts
@@ -203,7 +227,7 @@ NUM_EXPERTS, EXPERT_DIM, EXPERT_HIDDEN, GROUP = 2, 256, 256, 128
 ROUTED = [100, 128]
 
 
-def _expert_inputs():
+def _expert_inputs() -> Any:
     """A padded expert-major payload, as an fp8 dispatch hands it over."""
     from torchtitan.distributed.deepep.fp8_state import FP8DispatchState
 
@@ -224,7 +248,7 @@ def _expert_inputs():
     return x, num_tokens_E, state
 
 
-def test_fp8_experts_count_the_same_with_and_without_the_fused_swiglu():
+def test_fp8_experts_count_the_same_with_and_without_the_fused_swiglu() -> None:
     """Both SwiGLUs count on the same bf16 fc1 output, over the routed rows."""
     x, num_tokens_E, state = _expert_inputs()
     counts = {}
@@ -241,28 +265,32 @@ def test_fp8_experts_count_the_same_with_and_without_the_fused_swiglu():
     assert 0 < gate_clamped < scanned and 0 < up_clamped < scanned
 
 
-def test_an_fp8_expert_gate_z_loss_is_grad_only():
-    from torchtitan.models.common.moe.experts.gmm import _routed_row_mask
-
+def test_an_fp8_expert_gate_z_loss_is_grad_only() -> None:
     coef = 1.0
     x, num_tokens_E, state = _expert_inputs()
     # Small, so the z-loss gradient dominates the w13 gradient it lands on and
     # the fp8 quantization of the sum does not hide it.
     cotangent = 1e-6 * torch.randn(x.shape[0], EXPERT_DIM, device=DEV)
+    routed_mask = (
+        torch.arange(GROUP, device=DEV)[None, :]
+        < torch.tensor(ROUTED, device=DEV)[:, None]
+    ).reshape(-1)
 
-    def run(z_loss: float):
+    def run(z_loss: float) -> Any:
         experts = _fp8_experts(fused=False, z_loss=z_loss)
         experts.train()
         seen = {}
         apply_z_loss = experts._apply_hidden_z_loss
 
-        def spy(h, **kwargs):
+        def spy(h: Any, **kwargs: Any) -> Any:
             seen["fc1"] = h.detach()
             return apply_z_loss(h, **kwargs)
 
         experts._apply_hidden_z_loss = spy
         out = experts._fp8_experts_forward(x, num_tokens_E, state)
         (out.float() * cotangent).sum().backward()
+        assert experts.w13_E2FD.grad is not None
+        assert experts.w2_EDF.grad is not None
         return out.detach(), experts.w13_E2FD.grad, experts.w2_EDF.grad, seen["fc1"]
 
     out_off, w13_off, w2_off, _ = run(0.0)
@@ -273,14 +301,16 @@ def test_an_fp8_expert_gate_z_loss_is_grad_only():
     # Only the gate half of w13 carries the z-loss.
     assert torch.equal(w13_on[:, 1], w13_off[:, 1])
 
-    # ... and it gets d(z-loss)/d(gate) on top, over the routed rows only,
-    # through the fp8 wgrad.
-    mask = _routed_row_mask(
-        x.shape[0], state.padded_group_sizes_t, num_tokens_E
-    ).float()
+    # Routed physical assignments determine both the population and denominator.
+    # Dispatcher padding must contribute no regularizer gradient.
     gate = fc1[:, :EXPERT_HIDDEN].float().requires_grad_(True)
     lse = torch.logsumexp(gate.abs(), dim=-1)
-    (coef * (lse.square() * mask).sum() / mask.sum()).backward()
+    penalty = (
+        coef * (lse.square() * routed_mask).sum() / routed_mask.sum(dtype=torch.int64)
+    )
+    penalty.backward()
+    assert torch.count_nonzero(gate.grad[~routed_mask]) == 0
+    assert gate.grad is not None
     expected_delta = torch.stack(
         [
             gate.grad[e * GROUP : (e + 1) * GROUP].t()

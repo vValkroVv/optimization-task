@@ -5,7 +5,7 @@ from typing import Any
 from ..config_model import (
     ExternalApiInferenceConfig,
     GlobalsConfig,
-    InferenceConfig,
+    InferenceConfigUnion,
     ObmProxyConfig,
     RouterConfig,
     SglangInferenceConfig,
@@ -19,11 +19,11 @@ from .sglang.sglang_pd_engine import SglangPdEngine
 
 
 class InferenceManager:
-    _inference_config: InferenceConfig
+    _inference_config: InferenceConfigUnion
     _global_node_rank: int
     _gpus_per_node: int
     _globals_config: GlobalsConfig
-    _hf_checkpoint_path: Path
+    _hf_checkpoint_path: Path | None
     _router_config: RouterConfig
     _obm_proxy_config: ObmProxyConfig
     _registered_nodes: dict[int, str]
@@ -33,7 +33,7 @@ class InferenceManager:
     def setup(
         cls,
         *,
-        inference_config: InferenceConfig,
+        inference_config: InferenceConfigUnion,
         global_node_rank: int,
         gpus_per_node: int,
         globals_config: GlobalsConfig,
@@ -70,11 +70,19 @@ class InferenceManager:
         model_name: str,
         judge_index: int,
     ) -> InferenceEngine:
-        ports_per_engine = WORKER_PORT_OFFSET + 1
+        evaluated_replicas = 1
+        if isinstance(cls._inference_config, SglangInferenceConfig):
+            evaluated_replicas = cls._inference_config.local_dpa_replicas(
+                cls._gpus_per_node
+            )
+        first_judge_port = (
+            cls._router_config.port + WORKER_PORT_OFFSET + evaluated_replicas
+        )
+        ports_per_judge = WORKER_PORT_OFFSET + 1
         engine_slot = judge_index + 1
         router_config = cls._router_config.model_copy(
             update={
-                "port": cls._router_config.port + ports_per_engine * engine_slot,
+                "port": first_judge_port + ports_per_judge * judge_index,
                 "prometheus_port": cls._router_config.prometheus_port + engine_slot,
             }
         )
@@ -111,7 +119,7 @@ class InferenceManager:
                 f"Model checkpoint path {hf_checkpoint_path} does not exist"
             )
         inference_config = SglangInferenceConfig.for_secondary_preset(
-            model_name, cls._secondary_inference
+            model_name, cls._secondary_inference, hf_checkpoint_path
         )
         return cls._setup_inference_engine(
             inference_config=inference_config,
@@ -126,7 +134,7 @@ class InferenceManager:
     def _setup_inference_engine(
         cls,
         *,
-        inference_config: InferenceConfig,
+        inference_config: InferenceConfigUnion,
         hf_checkpoint_path: Path | None,
         obm_proxy_config: ObmProxyConfig | None,
         log_profile: str,
@@ -157,6 +165,8 @@ class InferenceManager:
                 "hf_checkpoint_path is required for non-external-api inference"
             )
 
+        engine_cls: type[SglangEngine]
+        side_configs: tuple[SglangInferenceConfig, ...]
         if inference_config.engine_type == "sglang_pd":
             engine_cls = SglangPdEngine
             side_configs = (inference_config.prefill, inference_config.decode)
@@ -171,6 +181,10 @@ class InferenceManager:
             cls._maybe_update_tokenizer_path_from_checkpoint(
                 inference_config=side_config,
                 hf_checkpoint_path=hf_checkpoint_path,
+            )
+        if obm_proxy_config is not None and obm_proxy_config.tokenizer_path is None:
+            obm_proxy_config = obm_proxy_config.model_copy(
+                update={"tokenizer_path": inference_config.tokenizer_path}
             )
         return engine_cls(
             hf_checkpoint_path=hf_checkpoint_path,
@@ -188,7 +202,7 @@ class InferenceManager:
     @classmethod
     def _maybe_update_tokenizer_path_from_checkpoint(
         cls,
-        inference_config: InferenceConfig,
+        inference_config: SglangInferenceConfig,
         hf_checkpoint_path: Path,
     ) -> None:
         processor_candidates = [

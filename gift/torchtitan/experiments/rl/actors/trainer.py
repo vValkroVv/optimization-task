@@ -32,6 +32,8 @@ from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.tools import utils
 from torchtitan.tools.logging import init_logger
 
+from torchtitan.protocols.batch import BatchMetadata
+
 logger = logging.getLogger(__name__)
 
 
@@ -383,10 +385,24 @@ class PolicyTrainer(Actor, Configurable):
         advantages = local_batch.advantages.to(device)
 
         attention_masks = create_varlen_metadata_for_document(positions)
+        token_mask = local_batch.token_mask.to(device)
+        token_labels_mask = local_batch.token_labels_mask.to(device)
+        metadata = BatchMetadata(
+            positions=positions,
+            token_mask=token_mask,
+            token_labels_mask=(
+                token_labels_mask
+                if getattr(model, "_needs_token_labels_mask", True)
+                else None
+            ),
+            pre_shift_target_counts=token_labels_mask.sum(dim=-1, dtype=torch.int64),
+        )
 
         with sl.log_trace_span("model_forward"):
             logits = model(
-                token_ids, attention_masks=attention_masks, positions=positions
+                token_ids,
+                attention_masks=attention_masks,
+                batch_metadata=metadata,
             )
         policy_logprobs = compute_logprobs(logits, labels)
 

@@ -553,7 +553,7 @@ class FIMTransform:
 
         parts = self.split_context_into_doc(self._as_numpy_tokens(tokens))
         parts = [self.sample_transform(part, fim_rates, rng) for part in parts]
-        # no padding here: the collator pads to seq_len and masks pad labels
+        # Padding follows FIM in the collator, preserving physical token lengths.
         tokens_transformed = np.concatenate(parts).astype(np.int64)[: self.max_seq_len]
         return torch.from_numpy(tokens_transformed)
 

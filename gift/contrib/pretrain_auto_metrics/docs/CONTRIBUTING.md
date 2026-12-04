@@ -41,7 +41,7 @@
 
 ## Ветки, коммиты, MR
 
-1. Ветка от актуального `origin/dev`, MR в `dev`. `main` это последний релиз: в неё не мержат и не пушат, её двигает релиз-бот.
+1. Обычные изменения: ветка от актуального `origin/dev`, MR в `dev`. Для срочной выкладки из `main` действует hotfix-процесс ниже.
 2. Один MR = одна задача. Рефакторинг, форматирование и правки соседних компонентов едут отдельными MR
    (см. [Blast radius](../.agents/skills/pam-code-style/SKILL.md#blast-radius)).
 3. Не двигать указатели сабмодулей, если это не суть изменения.
@@ -53,9 +53,9 @@
 | Стейдж | Что проверяет | Как чинить локально |
 |---|---|---|
 | `lint` | `ruff check` / `ruff format --check`, `yamllint -d relaxed` (без `contrib/`); не на Draft | `ruff check . --exclude contrib && ruff format . --exclude contrib` |
-| `validate` | `check:submodules`: каждый сабмодуль в `contrib/` на последнем коммите своего `main`/`master`; `check:mr_target`: MR открыт не в `main`; `check:refs`: каждый пин `build_utils/refs.env` стоит на HEAD ветки по умолчанию своего репозитория | `git submodule update --remote contrib/<name>` и закоммитить указатель; MR в `main` пересоздать в `dev`; пин подвинуть на HEAD ветки по умолчанию, новому пину `X_REF` добавить `X_REPO_URL` в `refs.env` |
+| `validate` | `check:submodules`: каждый сабмодуль в `contrib/` на последнем коммите своего `main`/`master`; `check:mr_target`: в `main` допускается только `hotfix/*` из проекта PAM; `check:refs`: каждый пин `build_utils/refs.env` стоит на HEAD ветки по умолчанию своего репозитория | `git submodule update --remote contrib/<name>` и закоммитить указатель; обычный MR в `main` пересоздать в `dev`; пин подвинуть на HEAD ветки по умолчанию, новому пину `X_REF` добавить `X_REPO_URL` в `refs.env` |
 | `unit` | `test:unit`: `pytest -m unit sber_tests`, покрытие `node_runner` 100% с ветками | команда из [`sber_tests/README.md`](../sber_tests/README.md#как-запускать) |
-| `integration` | `test:integrational` (только MR в `dev`): ручной и блокирующий, после зелёного `test:unit`; e2e на CPU на реплее записанных генераций в образе `PAM_IMAGE`. После успешных CPU-тестов доступен ручной [`review:pam`](./ci_pipeline_map.md#ручное-ревью-mr), который не блокирует merge | `pytest -m e2e sber_tests/e2e/test_e2e.py` с `PAM_E2E_OVERLAY=sber_tests/test_data/configs/10b_test_replay.yaml` и `PAM_E2E_CHECKPOINT=<пустой каталог>` |
+| `integration` | `test:integrational` после зелёного `test:unit`: ручной на MR в `dev`, автоматический на hotfix-MR в `main`, блокирующий в обоих случаях; e2e на CPU на реплее записанных генераций в образе `PAM_IMAGE`. На MR в `dev` после успешных CPU-тестов доступен ручной [`review:pam`](./ci_pipeline_map.md#ручное-ревью-mr), который не блокирует merge | `pytest -m e2e sber_tests/e2e/test_e2e.py` с `PAM_E2E_OVERLAY=sber_tests/test_data/configs/10b_test_replay.yaml` и `PAM_E2E_CHECKPOINT=<пустой каталог>` |
 
 Линтеры не блокируют merge, но замечания по стилю всё равно придут на ревью. GPU-e2e на MR не запускаются, их гоняет ночь на `dev`.
 
@@ -68,7 +68,9 @@
 - Красная ночь релиз не выпускает, `main` и Papaya остаются на прошлой версии. Причину ищут по логам e2e; если виноват MR, его чинят или откатывают в `dev`.
 - Версия растёт в patch. Minor/major: мейнтейнер ставит тег `vX.Y.0` на `main` (Code → Tags), следующая ночь продолжит от него.
 - `VERSION` и `images.json` руками не правят: их пишет релиз. `images.json` задаёт образы, на которых job_submitter запускает замеры из этого клона.
-- Hotfix: ветка `hotfix/*` от `main`, MR в `main` (мержит мейнтейнер), сразу же MR `main` → `dev`. Пока он не влит, ночной релиз падает на не-fast-forward push, тег при этом не создаётся. Тег на hotfix не ставится.
+- Для срочного исправления кода создайте `hotfix/*` от актуального `main` в проекте PAM и откройте MR в `main`. Входы образа из `.image_inputs` обновляются через `dev`. После проверок MR, включая CPU-интеграцию, мейнтейнер выполняет merge.
+- Push хотфикса в `main` запускает `release:hotfix`: бот выпускает следующий patch-тег и обновляет `VERSION` без сборки или перетегирования образов. Push релизного коммита запускает доставку кода с тега на o1/o2/o5. Релиз-бот возвращает релизный коммит в `dev` обычным merge.
+- Проверьте SHA тега, успешность трёх доставок и `git merge-base --is-ancestor <тег> origin/dev`. Если тег и `main` уже опубликованы, а синхронизация упала, верните `main` в `dev` через MR без squash. Повторный выпуск версии для этого не нужен.
 
 ## Стиль кода
 

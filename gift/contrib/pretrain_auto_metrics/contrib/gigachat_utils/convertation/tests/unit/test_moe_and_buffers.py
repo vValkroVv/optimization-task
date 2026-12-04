@@ -160,7 +160,7 @@ class TestLegacyUnshardGigafsdpModel:
         """Test that all buffer types are processed"""
         mock_giga_fsdp.EMA_SUFFIX = "_ema"
 
-        from mapper_gigafsdp_to_monolith import legacy_unshard_gigafsdp_model
+        from mapper_gigafsdp_to_monolith import _legacy_unshard_gigafsdp_model
 
         # Create state dicts with all buffer types
         # Each rank has shard_size elements for each buffer
@@ -206,7 +206,7 @@ class TestLegacyUnshardGigafsdpModel:
             "fsdp_group_size": 2,
         }
 
-        result = legacy_unshard_gigafsdp_model(state_dicts, meta)
+        result = _legacy_unshard_gigafsdp_model(state_dicts, meta)
 
         # Result structure: {tp_size: [state_dict]}
         assert 1 in result
@@ -222,7 +222,7 @@ class TestLegacyUnshardGigafsdpModel:
         """Test that missing buffer types are skipped gracefully"""
         mock_giga_fsdp.EMA_SUFFIX = "_ema"
 
-        from mapper_gigafsdp_to_monolith import legacy_unshard_gigafsdp_model
+        from mapper_gigafsdp_to_monolith import _legacy_unshard_gigafsdp_model
 
         # Only main buffer present, each rank has 16 elements
         state_dicts = [
@@ -246,7 +246,7 @@ class TestLegacyUnshardGigafsdpModel:
         }
 
         # Should not raise
-        result = legacy_unshard_gigafsdp_model(state_dicts, meta)
+        result = _legacy_unshard_gigafsdp_model(state_dicts, meta)
 
         assert 1 in result
         model_sd = result[1][0]
@@ -258,7 +258,7 @@ class TestLegacyUnshardGigafsdpModel:
         """Test that EMA weights are processed alongside regular weights"""
         mock_giga_fsdp.EMA_SUFFIX = "_ema"
 
-        from mapper_gigafsdp_to_monolith import legacy_unshard_gigafsdp_model
+        from mapper_gigafsdp_to_monolith import _legacy_unshard_gigafsdp_model
 
         # Each rank has 16 elements for both main and EMA
         state_dicts = [
@@ -292,7 +292,7 @@ class TestLegacyUnshardGigafsdpModel:
             "fsdp_group_size": 2,
         }
 
-        result = legacy_unshard_gigafsdp_model(state_dicts, meta)
+        result = _legacy_unshard_gigafsdp_model(state_dicts, meta)
 
         model_sd = result[1][0]
         assert "model.layers.0.weight" in model_sd

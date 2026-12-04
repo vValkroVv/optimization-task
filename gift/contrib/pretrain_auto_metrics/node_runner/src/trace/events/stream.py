@@ -1,20 +1,26 @@
 import threading
 import traceback
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, ParamSpec
 
 from .model import JOB_EVENT_ID, EventStatus, PhaseName
 from .writer import EventWriter
+
+if TYPE_CHECKING:
+    from ...config_manager import ConfigManager
+    from ...orkestration_manager import BarrierResponse
+
+P = ParamSpec("P")
 
 
 class EventsStream:
     _writer: Optional[EventWriter] = None
 
     @classmethod
-    def setup(cls, config_manager) -> None:
+    def setup(cls, config_manager: "ConfigManager", *, mode: str | None = None) -> None:
         if not config_manager.is_master:
             return
         trace_id = str(config_manager.job_id)
@@ -26,7 +32,7 @@ class EventsStream:
             ),
             trace_id=trace_id,
         )
-        cls._record_job(config_manager)
+        cls._record_job(config_manager, mode=mode)
 
     @classmethod
     def close(cls, status: EventStatus = "ok") -> None:
@@ -43,7 +49,7 @@ class EventsStream:
         *,
         phase: PhaseName,
         secondary_model: Optional[str] = None,
-    ):
+    ) -> AbstractContextManager[None]:
         return cls._event(
             kind="shooter",
             name=evaluator_name,
@@ -61,12 +67,14 @@ class EventsStream:
         cls._emit(kind="barrier", event="end", name=stage, status="ok")
 
     @classmethod
-    def barrier(cls, endpoint: Callable) -> Callable:
+    def barrier(
+        cls, endpoint: Callable[P, "BarrierResponse"]
+    ) -> Callable[P, "BarrierResponse"]:
         lock = threading.Lock()
         ended: dict[str, bool] = {}
 
         @wraps(endpoint)
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> "BarrierResponse":
             response = endpoint(*args, **kwargs)
             with lock:
                 if response.stage not in ended:
@@ -81,7 +89,7 @@ class EventsStream:
 
     @classmethod
     @contextmanager
-    def _event(cls, *, kind: str, name: str, **fields) -> Iterator[None]:
+    def _event(cls, *, kind: str, name: str, **fields: object) -> Iterator[None]:
         cls._emit(kind=kind, event="start", name=name, **fields)
         status, error = "ok", None
         try:
@@ -95,18 +103,22 @@ class EventsStream:
             )
 
     @classmethod
-    def _emit(cls, **kwargs) -> None:
+    def _emit(cls, **kwargs: object) -> None:
         if cls._writer is not None:
             cls._writer.emit(**kwargs)
 
     @classmethod
-    def _record_job(cls, config_manager) -> None:
+    def _record_job(
+        cls, config_manager: "ConfigManager", *, mode: str | None = None
+    ) -> None:
+        assert config_manager.config is not None
         offset = datetime.now().astimezone().utcoffset()
         model_info = config_manager.config.autometrics.model_info
         cls._emit(
             kind="job",
             event="start",
             name="job",
+            mode=mode,
             run_name=config_manager.config.run_name,
             checkpoint_path=str(config_manager.checkpoint_path),
             model_class=model_info.model_class,
@@ -114,4 +126,5 @@ class EventsStream:
             model_username=model_info.username,
             global_nnodes=config_manager.global_nnodes,
             tz_offset_seconds=offset.total_seconds() if offset is not None else 0.0,
+            inference_args=config_manager.config.autometrics.inference.trace_args(),
         )

@@ -220,12 +220,22 @@ def _amax(value: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
     return value.max() if dim is None else value.amax(dim=dim)
 
 
-def histogram(values: torch.Tensor, nbins: int) -> torch.Tensor:
-    """Count occurrences of each index, without a device sync: ``(nbins + 1,)``."""
+def histogram(
+    values: torch.Tensor, nbins: int, *, ignore_index: int | None = None
+) -> torch.Tensor:
+    """Count indices without a device sync: ``(nbins + 1,)``, including overflow.
+
+    ``ignore_index`` contributes zero to every bin.
+    """
     flat = values.detach().to(torch.long).flatten()
+    weights = (
+        torch.ones_like(flat, dtype=torch.float32)
+        if ignore_index is None
+        else (flat != ignore_index).to(torch.float32)
+    )
     flat = flat.masked_fill((flat < 0) | (flat >= nbins), nbins)
     out = torch.zeros(nbins + 1, dtype=torch.float32, device=flat.device)
-    return out.scatter_add_(0, flat, torch.ones_like(flat, dtype=torch.float32))
+    return out.scatter_add_(0, flat, weights)
 
 
 def _mask_fraction(mask: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:

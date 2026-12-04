@@ -164,6 +164,7 @@ def _build_evaluator(
     model_info: ModelInfoConfig,
 ) -> GigaMetricJudgedEvaluator:
     ev = GigaMetricJudgedEvaluator()
+    cfg.egress_root_urls = {"rli": "http://127.0.0.2:29999"}
     ev.setup(
         autometric_runs_config=cfg,
         artifacts_path=artifacts_path,
@@ -315,7 +316,7 @@ class TestGigaMetricJudgedWriteJudgedConfig:
         assert judge["model"] == "openai"
         assert judge["name"] == "judge-a"
         assert judge["api_url"] == self.JUDGE_API
-        assert judge["parameters"] == {"timeout": 21600}
+        assert judge["parameters"] == {"timeout": 7200}
         # В самих бенчах судья не дублируется и спец-флагов нет.
         for bench in ("bbh", "hle"):
             assert "judge_llm_config" not in data["benchmarks"][bench]
@@ -414,7 +415,9 @@ class TestGigaMetricJudgedRunOnModelName:
         captured: dict[str, object] = {"start": 0, "wait": 0, "log_error": 0}
 
         class _SP:
-            def __init__(self, cmd, log_file, cwd=None, env=None, run_name=None):
+            def __init__(
+                self, cmd, log_file, cwd=None, env=None, run_name=None, timeout=None
+            ):
                 captured["cmd"] = cmd
 
             def start(self):

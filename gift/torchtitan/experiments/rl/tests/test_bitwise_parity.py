@@ -65,6 +65,8 @@ from torchtitan.experiments.rl.models.vllm_registry import (
 from torchtitan.models.common.attention import VarlenMetadata
 from torchtitan.tools import utils
 
+from torchtitan.protocols.batch import BatchMetadata
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -264,7 +266,18 @@ def compute_trainer_prefill_logprobs(model, token_ids, device):
     # which can break torch.compile with symbolic shapes.
     positions = torch.arange(max_len, device=device).unsqueeze(0).expand(len(seqs), -1)
 
-    logits = model(padded, attention_masks=attention_masks, positions=positions)
+    physical = (
+        torch.arange(max_len, device=device)[None, :]
+        < torch.tensor([t.shape[0] for t in input_tensors], device=device)[:, None]
+    )
+    metadata = BatchMetadata(
+        positions=positions, token_mask=physical, token_labels_mask=physical
+    )
+    logits = model(
+        padded,
+        attention_masks=attention_masks,
+        batch_metadata=metadata,
+    )
     # Config-based TP returns logits as a Replicate DTensor; downstream code
     # (slicing per-sample, ``gather`` with plain-tensor indices) expects a
     # plain tensor — materialize once here. Same pattern as ``compute_logprobs``

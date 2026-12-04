@@ -1,0 +1,218 @@
+# Twelve trunk layers; all within-block dimensions and init match the 37B model.
+config_version: 1
+imports:
+  - ../presets/init/gift_hybrid.yaml
+  - ../presets/train/fp8_full.yaml
+  - ../presets/callbacks/monitored.yaml
+
+model:
+  label: gift_37b_crop_sft
+  config:
+    type: gift_3_5
+    dim: 2560
+    vocab_size: 128256
+    tok_embeddings: {padding_idx: null, zero_padded_inputs: true}
+    norm: &norm {type: gated_rmsnorm, eps: 1.0e-6, zero_centered: false}
+    init:
+      router_gate:
+        weight:
+          type: renorm_keep_std
+          init: {type: normal, std: 0.01976423537605237}
+    lm_head:
+      type: unembedding
+      logit_softcap: 30.0
+      param_init: {weight: {type: zeros}}
+    rope:
+      type: complex
+      dim: 64
+      theta: 100000.0
+      max_seq_len: 32768
+      scaling: {type: yarn, rope_factor: 32.0, original_seq_len: 32768}
+    blocks:
+      gdn_dense: &gdn_dense
+        attention: &gdn
+          type: gdn
+          num_k_heads: 16
+          num_v_heads: 32
+          head_k_dim: 128
+          head_v_dim: 128
+          conv_size: 4
+          o_norm: {activation: sigmoid, eps: 1.0e-6, zero_centered: false}
+          o_norm_output_multiplier: 2.0
+        feed_forward: &dense {hidden_dim: 8192, swiglu_limit: 10.0}
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: &post_attn_norm
+          <<: *norm
+          param_init: {weight: {type: zeros}}
+        post_ffn_norm: *norm
+      gdn_moe: &gdn_moe
+        attention: *gdn
+        moe: &moe
+          load_balance_strategy: adaptive
+          load_balance_coeff: 0.001
+          router_aux_loss_coef: 0.0001
+          experts:
+            hidden_dim: 768
+            num_experts: 192
+            swiglu_limit: 10.0
+            token_dispatcher:
+              type: hybridep
+              pad_multiple: 128
+              token_drop:
+                strategy: fixed_capacity
+                expert_capacity_tokens: 11008
+                drop_by_group_capacity: true
+          router: {top_k: 8, route_norm: true, route_scale: 2.5, score_func: sigmoid}
+          shared_experts: {hidden_dim: 768, swiglu_limit: 10.0}
+        attention_norm: *norm
+        ffn_norm: *norm
+        post_attn_norm: *post_attn_norm
+        post_ffn_norm: *norm
+      gdn_first_moe:
+        <<: *gdn_moe
+        moe:
+          <<: *moe
+          load_balance_coeff: 0.0015
+      mla_moe: &mla_moe
+        <<: *gdn_moe
+        attention: &mla
+          type: mla
+          n_heads: 32
+          gate: {}
+          kv_norm: *norm
+          q_norm: *norm
+          q_lora_rank: 1536
+          use_mla_scaling_factor: true
+          kv_lora_rank: 512
+          qk_nope_head_dim: 128
+          qk_rope_head_dim: 64
+          v_head_dim: 128
+          inner_attention: {type: flash_varlen_fa3}
+      mla_last:
+        <<: *mla_moe
+        attention: &mla_capped
+          <<: *mla
+          inner_attention: {type: flash_varlen_fa3, softcap: 1000.0}
+      mtp:
+        <<: *gdn_dense
+        attention: *mla_capped
+    layers:
+      - {block: gdn_dense}
+      - {block: gdn_first_moe}
+      - {block: gdn_moe}
+      - {block: mla_moe}
+      - {block: gdn_moe, repeat: 3}
+      - {block: mla_moe}
+      - {block: gdn_moe, repeat: 3}
+      - {block: mla_last}
+    mtp:
+      draft_input_postnorm: true
+      layers: [{block: mtp}]
+    hidden_z_loss_patterns:
+      'layers.*.post_attn_norm': {coef: 1.0e-7, on: input}
+      'layers.*.post_ffn_norm': {coef: 1.0e-7, on: input}
+      'layers.11.attention.kv_latent': {coef: 1.0e-8}
+      'mtp.layers.0.block.attention.kv_latent': {coef: 1.0e-8}
+
+loss:
+  type: mtp
+  loss_weights: [0.1]
+  num_chunks: 16
+
+hf_assets_path: /workspace-SR008.nfs2/vkropotin/mr95-sft-10b-20261028/tokenizer_v5.1
+dataloader:
+  type: streaming_text
+  sft_mode: true
+  packed_sft: true
+  pad_token_id: 0
+  padding_multiple: 32768
+  logical_batch_size: 6
+  dataset:
+    streams:
+      - local: /workspace-SR008.nfs2/vkropotin/mr95-sft-10b-20261028/mds
+        split: ''
+    shuffle: false
+    shuffle_seed: 131072
+    num_canonical_nodes: 1
+    partition_algo: orig
+  drop_last: true
+  num_workers: 0
+  prefetch_factor: null
+  persistent_workers: false
+  pin_memory: true
+
+optimizer:
+  name: AdamW
+  lr: 2.82842712474619e-5
+  beta1: 0.9
+  beta2: 0.95
+  eps: 1.0e-20
+  # Composer decoupled_adamw WD / base LR: equal multiplicative decay.
+  weight_decay: 0.0862670273047588
+lr_scheduler:
+  total_steps: 6000
+  warmup_steps: 333
+  warmup_start_factor: 0.0
+  decay_ratio: 0.0
+training:
+  local_batch_size: 1
+  global_batch_size: 48
+  seq_len: 32768
+  steps: 6000
+  max_norm: 1.0
+parallelism:
+  fsdp_backend: gfsdp2
+  gfsdp_match_fsdp2_init: true
+  data_parallel_replicate_degree: 1
+  data_parallel_shard_degree: 8
+  expert_parallel_degree: 8
+  pipeline_parallel_degree: 1
+activation_checkpoint: {mode: full}
+fp8:
+  deep_gemm_warmup_on_start: false
+  dense_include_linear_layers: '.*\.(w1|w2|w3|wo|o_proj|qkv_proj|z_proj)$'
+  sparse_deep_gemm_num_sms: 116
+compile:
+  enable: true
+  components: [model, loss]
+  recompile_limit: 64
+checkpoint:
+  enable: true
+  interval: 100
+  keep_latest_k: 3
+  enable_first_step_checkpoint: true
+  last_save_model_only: false
+  initial_load_path: null
+debug: {seed: 131072}
+metrics: {enable_tensorboard: true, log_freq: 1}
+callbacks:
+  ema: {type: ema, decay: 0.99, update_period: 8, start_step: 400}
+  system_metrics:
+    memory_log_interval: 1
+    host_log_interval: 25
+  monitoring:
+    log_interval: 25
+    sources:
+      modelling:
+        capture_grad_inputs: false
+        capture_swiglu_clips: true
+        metrics:
+          - name: amax
+            pipeline: [{op: abs_max}]
+            reduce: {stages: [{group: dp, op: max}, {group: cp, op: max}]}
+          - name: amean
+            pipeline: [{op: abs}, {op: mean}]
+            reduce: &over_data_mean
+              stages: [{group: dp, op: mean}, {group: cp, op: mean}]
+          - {name: rms, pipeline: [{op: rms}], reduce: *over_data_mean}
+          - {name: finite_ratio, pipeline: [{op: finite_ratio}], reduce: *over_data_mean}
+      optimizer:
+        metrics:
+          - {name: abs_max, pipeline: [{op: abs_max}]}
+          - {name: finite_ratio, pipeline: [{op: finite_ratio}]}
+          - {name: l2_norm, pipeline: [{op: norm}]}
+          - {name: rms, pipeline: [{op: rms}]}
+          - {name: nan_count, pipeline: [{op: nan_count}]}
+  timers:
+    interval: 25

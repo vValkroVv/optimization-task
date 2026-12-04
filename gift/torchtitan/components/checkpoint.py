@@ -647,20 +647,63 @@ class CheckpointManager(Configurable):
             loaded = self.sd_adapter.from_hf(hf_state_dict)
             warn_unmapped_hf_entries(state_dict, loaded)
             self.states[MODEL].load_state_dict(loaded)
-        elif self.checkpoint_adapter is not None:
-            self.checkpoint_adapter.load(
-                state_dict,
-                checkpoint_id=checkpoint_id,
-                process_group=self.pg,
-                load_model=is_model_part_of_load,
-            )
         else:
-            dcp.load(state_dict, checkpoint_id=checkpoint_id)
 
-            # TODO: Since we flatten the model states in state_dict, we need to
-            # manually call load_state_dict() for the model. Need to fix this.
-            if is_model_part_of_load and MODEL in self.states:
-                self.states[MODEL].load_state_dict(state_dict)
+            @functools.cache
+            def read_metadata() -> dcp.Metadata:
+                return dcp.FileSystemReader(checkpoint_id).read_metadata()
+
+            if DATALOADER in state_dict:
+                metadata_keys = read_metadata().state_dict_metadata
+                if any(
+                    name == "dataloader.logical_batch"
+                    or name.startswith("dataloader.logical_batch.")
+                    for name in metadata_keys
+                ):
+                    raise ValueError(
+                        "Partial logical-batch checkpoints are unsupported; "
+                        "use a native-format checkpoint."
+                    )
+                if "dataloader.data_geometry" in metadata_keys or any(
+                    name.startswith("dataloader.") and name.endswith(".sft_resume")
+                    for name in metadata_keys
+                ):
+                    raise ValueError(
+                        "Legacy Streaming SFT resume checkpoints are unsupported; "
+                        "use a native-format checkpoint."
+                    )
+
+            if OPTIMIZER in state_dict:
+                optimizer = state_dict[OPTIMIZER]
+                load_target = getattr(optimizer, "checkpoint_load_state", None)
+                if load_target is not None:
+                    optimizer = load_target(
+                        read_metadata=read_metadata, state_key=OPTIMIZER
+                    )
+                state_dict = dict(state_dict)
+                scheduler = state_dict.get(LR_SCHEDULER)
+                if (
+                    scheduler is not None
+                    and getattr(optimizer, "restore_scheduler_position_only", False)
+                    is True
+                ):
+                    state_dict[LR_SCHEDULER] = scheduler.position_only_load_state()
+                if self.checkpoint_adapter is not None:
+                    optimizer = self.checkpoint_adapter.wrap_optimizer_state(optimizer)
+                state_dict[OPTIMIZER] = optimizer
+
+            if self.checkpoint_adapter is not None:
+                self.checkpoint_adapter.load(
+                    state_dict,
+                    checkpoint_id=checkpoint_id,
+                    process_group=self.pg,
+                    load_model=is_model_part_of_load,
+                )
+            else:
+                dcp.load(state_dict, checkpoint_id=checkpoint_id)
+                # Flattened model states need an explicit application.
+                if is_model_part_of_load and MODEL in self.states:
+                    self.states[MODEL].load_state_dict(state_dict)
 
     @sl.log_trace_span("checkpoint_save")
     @torch.no_grad()
@@ -893,7 +936,7 @@ class CheckpointManager(Configurable):
         states = state_dict if state_dict is not None else self.states
         sd = {k: v for k, v in states.items() if k != MODEL}
         adapter = self.checkpoint_adapter
-        if adapter is not None and OPTIMIZER in sd:
+        if adapter is not None and not for_load and OPTIMIZER in sd:
             sd[OPTIMIZER] = adapter.wrap_optimizer_state(sd[OPTIMIZER])
         if MODEL in states:
             if adapter is None:

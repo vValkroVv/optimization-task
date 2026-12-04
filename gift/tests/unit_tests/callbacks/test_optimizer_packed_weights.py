@@ -13,6 +13,8 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, Shard
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 
+from torchtitan.callbacks.base import Event, ObserverState
+
 from torchtitan.callbacks.metrics.reducers import (
     finalize_pending_reductions,
     ParallelReducer,
@@ -84,7 +86,12 @@ def _models(kind, mesh, *, split_reference=False):
         full = torch.arange(param.numel(), dtype=torch.float32).reshape(param.shape)
         full = (full - 5) / 8
         parts = model.named_weight_slices().get(name) if split_reference else None
-        if parts is None:
+        if split_reference and parts is None:
+            for expert in range(full.shape[0]):
+                reference.register_parameter(
+                    f"{name}__expert_idx_{expert}", nn.Parameter(full[expert].clone())
+                )
+        elif parts is None:
             reference.register_parameter(name, nn.Parameter(full.clone()))
         else:
             for expert in range(full.shape[0]):
@@ -114,18 +121,17 @@ def _capture(model, config, mesh, *, ragged=False):
             "exp_avg": param * 0.02,
             "exp_avg_sq": param * param * 0.001 + 0.01,
         }
-    group = SimpleNamespace(
-        part_index=0,
-        group_index=0,
-        params=params,
-        optimizer_type=torch.optim.AdamW,
-        hparams={"lr": 0.01, "weight_decay": 0.1, "betas": (0.9, 0.99), "eps": 1e-8},
-    )
-    state = SimpleNamespace(
-        model_parts=[model],
+    optimizer = torch.optim.AdamW(params, lr=0.01, weight_decay=0.1, betas=(0.9, 0.99))
+    for param in params:
+        optimizer.state[param] = states[id(param)]
+    state = ObserverState(
+        event=Event.before_optimizer_step,
+        model_parts=(model,),
         step=1,
-        optimizer_groups=lambda: (group,),
-        optimizer_state=lambda param: states[id(param)],
+        parallel_dims=None,
+        device=torch.device("cpu"),
+        config=None,
+        _optimizers=(optimizer,),
     )
     dims = SimpleNamespace(
         pp_enabled=False,

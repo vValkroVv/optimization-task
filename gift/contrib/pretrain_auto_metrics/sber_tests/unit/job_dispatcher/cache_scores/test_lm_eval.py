@@ -1,3 +1,5 @@
+import base64
+import gzip
 import json
 from pathlib import Path
 
@@ -132,6 +134,46 @@ def test_group_rows_carry_the_subtask_as_subset(tmp_path: Path) -> None:
             "score": 0.0,
         },
     ]
+
+
+@pytest.mark.parametrize("prefix", ["obm_enc_", "lm_eval_enc_"])
+def test_encoded_run_files_build_the_same_rows_as_plain_ones(
+    tmp_path: Path, prefix: str
+) -> None:
+    plain_dir = tmp_path / "plain"
+    encoded_dir = tmp_path / "encoded"
+    plain_dir.mkdir()
+    encoded_dir.mkdir()
+    write_run(
+        plain_dir,
+        "mmlu",
+        TIMESTAMP,
+        results={
+            "mmlu": {"acc,none": 0.5},
+            "mmlu_nutrition": {"acc,none": 0.5},
+        },
+        group_subtasks={"mmlu": ["mmlu_nutrition"]},
+        n_shot={"mmlu_nutrition": 5},
+        n_samples={"mmlu_nutrition": {"effective": 2}},
+    )
+    write_samples(
+        plain_dir,
+        "mmlu_nutrition",
+        TIMESTAMP,
+        [
+            {"doc_id": 0, "doc_hash": "ff00", "filter": "none", "acc": 1.0},
+            {"doc_id": 1, "doc_hash": "ee11", "filter": "none", "acc": 0.0},
+        ],
+    )
+    for plain in plain_dir.iterdir():
+        name = base64.urlsafe_b64encode(plain.name.encode()).decode()
+        with gzip.open(encoded_dir / f"{prefix}{name}", "wt") as f:
+            f.write(plain.read_text())
+
+    encoded_rows = build(encoded_dir)
+
+    assert encoded_rows == build(plain_dir)
+    assert len(encoded_rows) == 2
 
 
 def test_task_without_subtasks_scores_the_all_subset(tmp_path: Path) -> None:

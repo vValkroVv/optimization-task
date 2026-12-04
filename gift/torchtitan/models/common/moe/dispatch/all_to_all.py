@@ -109,6 +109,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher[AllToAllDispatchMetadata]):
         num_local_tokens_per_expert_E: torch.Tensor,
         *,
         score_before_experts: bool,
+        capacity_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, AllToAllDispatchMetadata]:
         """Reorder tokens, then all-to-all dispatch to expert-parallel ranks.
 
@@ -136,6 +137,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher[AllToAllDispatchMetadata]):
             topk_expert_ids_TK,
             num_experts=num_local_tokens_per_expert_E.numel(),
             ep_group=ep_mesh.get_group(),
+            capacity_mask=capacity_mask_T,
         )
         requested_counts = num_local_tokens_per_expert_E
         if keep is not None:
@@ -145,19 +147,6 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher[AllToAllDispatchMetadata]):
                 topk_expert_ids_TK.reshape(-1).clamp_min(0),
                 keep.reshape(-1).to(requested_counts.dtype),
             )
-        (
-            routed_input_ND,
-            token_indices_experts_sorted_N,
-            topk_scores_experts_sorted_N,
-        ) = local_reorder(
-            x_TD,
-            topk_scores_TK,
-            topk_expert_ids_TK,
-            top_k=topk_scores_TK.size(-1),
-            score_before_experts=score_before_experts,
-            keep_mask=keep,
-        )
-
         # generate the input splits and output splits for all-to-all
         with torch.no_grad():
             num_global_tokens_per_local_expert_E = all_to_all_single(
@@ -190,6 +179,19 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher[AllToAllDispatchMetadata]):
             )
             input_splits_list = input_splits.tolist()
             output_splits_list = output_splits.tolist()
+
+        (
+            routed_input_ND,
+            token_indices_experts_sorted_N,
+            topk_scores_experts_sorted_N,
+        ) = local_reorder(
+            x_TD,
+            topk_scores_TK,
+            topk_expert_ids_TK,
+            top_k=topk_scores_TK.size(-1),
+            score_before_experts=score_before_experts,
+            num_routes=sum(input_splits_list),
+        )
 
         # All-to-all dispatch tokens to EP ranks
         routed_input_RD = all_to_all_single_autograd(

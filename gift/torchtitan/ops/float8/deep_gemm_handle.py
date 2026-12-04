@@ -7,42 +7,10 @@
 from __future__ import annotations
 
 import warnings
-from typing import Protocol
 
 import torch
-from torch._library.opaque_object import CustomClassBase, register_opaque_type
 
 _deep_gemm = None
-
-
-class _PreparedExpertWeightProvider(Protocol):
-    def resolve_fp8_weight(
-        self, projection: str, expected_generation: int | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, int]: ...
-
-
-class PreparedExpertWeight(CustomClassBase):
-    """Identifies a GFSDP projection without retaining its borrowed FP8 planes."""
-
-    def __init__(
-        self,
-        provider: _PreparedExpertWeightProvider | None = None,
-        projection: str = "",
-        generation: int | None = None,
-    ):
-        self._provider = provider
-        self._projection = projection
-        self._generation = generation
-
-    def _resolve(self) -> tuple[torch.Tensor, torch.Tensor, int]:
-        assert self._provider is not None
-        return self._provider.resolve_fp8_weight(self._projection, self._generation)
-
-    def __fx_repr__(self):
-        return "PreparedExpertWeight()", {"PreparedExpertWeight": PreparedExpertWeight}
-
-
-register_opaque_type(PreparedExpertWeight, typ="reference")
 
 
 def _load_deep_gemm():
@@ -155,7 +123,7 @@ def _(
 
 @torch.library.custom_op(
     "torchtitan::m_grouped_fp8_gemm_nt_contiguous",
-    mutates_args=(),
+    mutates_args={"d"},
     device_types="cuda",
 )
 def _m_grouped_fp8_gemm_nt_contiguous(
@@ -163,31 +131,24 @@ def _m_grouped_fp8_gemm_nt_contiguous(
     a_scale: torch.Tensor,
     b_data: torch.Tensor,
     b_scale: torch.Tensor,
+    d: torch.Tensor,
     m_indices: torch.Tensor,
-) -> torch.Tensor:
-    """Return a fresh bf16 result so selective AC can cache the GEMM output."""
-    return _m_grouped_fp8_gemm(a_data, a_scale, b_data, b_scale, m_indices)
-
-
-def _m_grouped_fp8_gemm(
-    a_data: torch.Tensor,
-    a_scale: torch.Tensor,
-    b_data: torch.Tensor,
-    b_scale: torch.Tensor,
-    m_indices: torch.Tensor,
-) -> torch.Tensor:
+) -> None:
+    """DeepGEMM's m-grouped contiguous fp8 GEMM, writing into ``d``."""
     assert (
         a_data.is_cuda
         and a_scale.is_cuda
         and b_data.is_cuda
         and b_scale.is_cuda
+        and d.is_cuda
         and m_indices.is_cuda
     )
     assert a_data.dtype == b_data.dtype == torch.float8_e4m3fn, (
         f"{a_data.dtype=} {b_data.dtype=}"
     )
     assert a_scale.dtype == b_scale.dtype == torch.float32
-    assert a_data.is_contiguous() and b_data.is_contiguous()
+    assert d.dtype == torch.bfloat16
+    assert a_data.is_contiguous() and b_data.is_contiguous() and d.is_contiguous()
     assert a_data.shape[0] == m_indices.numel(), (
         f"{a_data.shape[0]=} {m_indices.numel()=}"
     )
@@ -197,14 +158,16 @@ def _m_grouped_fp8_gemm(
     assert seq_len_a0 == seq_len_a1
     assert hid_dim_a0 // 128 == hid_dim_a1
 
-    out = torch.empty(
-        (seq_len_a0, b_data.shape[1]), dtype=torch.bfloat16, device=a_data.device
+    num_groups, int_dim, _ = b_data.shape
+    assert int_dim == d.shape[1]
+
+    # Empty batch: ``d`` has no rows either, so there is nothing to write.
+    if seq_len_a0 == 0:
+        return
+
+    _load_deep_gemm().m_grouped_fp8_gemm_nt_contiguous(
+        (a_data, a_scale), (b_data, b_scale), d, m_indices
     )
-    if seq_len_a0:
-        _load_deep_gemm().m_grouped_fp8_gemm_nt_contiguous(
-            (a_data, a_scale), (b_data, b_scale), out, m_indices
-        )
-    return out
 
 
 @_m_grouped_fp8_gemm_nt_contiguous.register_fake
@@ -213,109 +176,11 @@ def _(
     a_scale: torch.Tensor,
     b_data: torch.Tensor,
     b_scale: torch.Tensor,
+    d: torch.Tensor,
     m_indices: torch.Tensor,
-) -> torch.Tensor:
-    return torch.empty(
-        (a_data.shape[0], b_data.shape[1]), dtype=torch.bfloat16, device=a_data.device
-    )
-
-
-@torch.library.custom_op(
-    "torchtitan::bind_prepared_fp8_weight",
-    mutates_args=(),
-    tags=(torch.Tag.cudagraph_unsafe,),
-)
-def _bind_prepared_fp8_weight(
-    like: torch.Tensor, weight: PreparedExpertWeight
-) -> PreparedExpertWeight:
-    # SAC saves this small reference independently of the GEMM result.
-    _, _, generation = weight._resolve()
-    return PreparedExpertWeight(weight._provider, weight._projection, generation)
-
-
-@_bind_prepared_fp8_weight.register_fake
-def _(like: torch.Tensor, weight: PreparedExpertWeight) -> PreparedExpertWeight:
-    return PreparedExpertWeight()
-
-
-@torch.library.custom_op(
-    "torchtitan::m_grouped_fp8_gemm_prepared_weight",
-    mutates_args=(),
-    tags=(torch.Tag.cudagraph_unsafe,),
-)
-def _m_grouped_fp8_gemm_prepared_weight(
-    a_data: torch.Tensor,
-    a_scale: torch.Tensor,
-    weight: PreparedExpertWeight,
-    m_indices: torch.Tensor,
-    out_features: int,
-) -> torch.Tensor:
-    b_data, b_scale, _ = weight._resolve()
-    assert b_data.shape[1] == out_features
-    return _m_grouped_fp8_gemm(a_data, a_scale, b_data, b_scale, m_indices)
-
-
-@_m_grouped_fp8_gemm_prepared_weight.register_fake
-def _(
-    a_data: torch.Tensor,
-    a_scale: torch.Tensor,
-    weight: PreparedExpertWeight,
-    m_indices: torch.Tensor,
-    out_features: int,
-) -> torch.Tensor:
-    return torch.empty(
-        (a_data.shape[0], out_features), dtype=torch.bfloat16, device=a_data.device
-    )
-
-
-def _transpose_fp8_weight(
-    data: torch.Tensor, scale: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    from torchtitan.ops.float8.triton_kernels.block_transpose import (
-        transpose_last_two_dims_fn,
-    )
-
-    return transpose_last_two_dims_fn(data), transpose_last_two_dims_fn(scale)
-
-
-@torch.library.custom_op(
-    "torchtitan::transpose_prepared_fp8_weight",
-    mutates_args=(),
-    tags=(torch.Tag.cudagraph_unsafe,),
-)
-def _transpose_prepared_fp8_weight(
-    like: torch.Tensor,
-    weight: PreparedExpertWeight,
-    num_experts: int,
-    out_features: int,
-    in_features: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # Pre-backward unshard may have placed the generation in a different slot.
-    data, scale, _ = weight._resolve()
-    assert data.shape == (num_experts, out_features, in_features)
-    return _transpose_fp8_weight(data, scale)
-
-
-@_transpose_prepared_fp8_weight.register_fake
-def _(
-    like: torch.Tensor,
-    weight: PreparedExpertWeight,
-    num_experts: int,
-    out_features: int,
-    in_features: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        torch.empty(
-            (num_experts, in_features, out_features),
-            dtype=torch.float8_e4m3fn,
-            device=like.device,
-        ),
-        torch.empty(
-            (num_experts, in_features // 128, out_features // 128),
-            dtype=torch.float32,
-            device=like.device,
-        ),
-    )
+) -> None:
+    """Fake m-grouped GEMM: writes ``d`` in place and returns nothing."""
+    return None
 
 
 class _DeepGemmHandle:
@@ -345,8 +210,9 @@ class _DeepGemmHandle:
         self,
         a: tuple[torch.Tensor, torch.Tensor],
         b: tuple[torch.Tensor, torch.Tensor],
+        d: torch.Tensor,
         m_indices: torch.Tensor,
-    ) -> torch.Tensor:
-        return torch.ops.torchtitan.m_grouped_fp8_gemm_nt_contiguous(
-            a[0], a[1], b[0], b[1], m_indices
+    ) -> None:
+        torch.ops.torchtitan.m_grouped_fp8_gemm_nt_contiguous(
+            a[0], a[1], b[0], b[1], d, m_indices
         )

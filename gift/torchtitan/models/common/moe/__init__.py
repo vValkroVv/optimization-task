@@ -2,6 +2,8 @@ import math
 from typing import TYPE_CHECKING, TypeAlias
 
 import torch
+
+from torchtitan.protocols.batch import BatchMetadata
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental import local_map
 
@@ -16,9 +18,13 @@ from torchtitan.models.common.moe.dispatch import (
     LocalTokenDispatcher,
 )
 from torchtitan.models.common.moe.experts import GroupedExperts
-from torchtitan.models.common.moe.losses import router_z_loss, sequence_aux_loss
 from torchtitan.models.common.moe.router import (
     TokenChoiceTopKRouter,
+)
+from torchtitan.models.common.aux_loss_math import (
+    align_token_mask,
+    router_z_loss,
+    sequence_aux_loss,
 )
 from torchtitan.models.common.regularization import (
     AddAuxiliaryLoss,
@@ -76,6 +82,7 @@ class MoE(Module):
         #       to work with gradient accumulation.
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.router_z_loss_coef = config.router_z_loss_coef
+        self.router_balance_without_prefix = config.router_balance_without_prefix
         self.load_balance_coeff = config.load_balance_coeff
         self.load_balance_strategy = config.load_balance_strategy
         if self.load_balance_coeff:
@@ -100,7 +107,11 @@ class MoE(Module):
         )
 
     def forward(
-        self, x_BLD: torch.Tensor, token_mask: torch.Tensor | None = None
+        self,
+        x_BLD: torch.Tensor,
+        *,
+        batch_metadata: BatchMetadata,
+        expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward over ``(B, L, D)`` input.
 
@@ -109,10 +120,26 @@ class MoE(Module):
         desired input layouts and the Partial output back to sp_layout. Operates on
         DTensors; the DTensor→local conversion happens at the GroupedExperts boundary.
 
-        ``token_mask`` keeps padding out of the auxiliary losses and the bias counts;
-        it does not change routing or dispatch.
+        ``token_mask`` excludes padding from assignments before capacity selection
+        and dispatch. ``token_labels_mask`` selects the shared statistical population.
         """
-        B, L, D = x_BLD.shape
+        token_labels_mask = batch_metadata.token_labels_mask
+        token_mask = batch_metadata.token_mask
+        if (
+            self.router_balance_without_prefix
+            and token_labels_mask is None
+            and token_mask is not None
+        ):
+            raise ValueError(
+                "Router prefix masking requires BatchMetadata.token_labels_mask"
+            )
+        balance_mask = (
+            token_labels_mask if self.router_balance_without_prefix else token_mask
+        )
+        horizon = batch_metadata.input_horizon_mask
+        # The root horizon aliases physical validity; MTP adds a narrower one.
+        if horizon is not None and horizon is not token_mask:
+            balance_mask = horizon if balance_mask is None else balance_mask & horizon
 
         # topk_scores_BLK and topk_expert_ids_BLK shape (B, L, K)
         # scores_BLE / logits_BLE shape (B, L, E) (post- / pre-activation)
@@ -121,7 +148,11 @@ class MoE(Module):
             topk_expert_ids_BLK,
             scores_BLE,
             logits_BLE,
-        ) = self.router(x_BLD, self.expert_bias_E)
+        ) = self.router(x_BLD, self.expert_bias_E, expert_indices=expert_indices)
+        if token_mask is not None:
+            padding_BL1 = ~token_mask.unsqueeze(-1)
+            topk_expert_ids_BLK = topk_expert_ids_BLK.masked_fill(padding_BL1, -1)
+            topk_scores_BLK = topk_scores_BLK.masked_fill(padding_BL1, 0)
 
         # Build routing map with scatter. scatter_ does not support mixed
         # local Tensor / DTensor arguments, so run the scatter on local tensors
@@ -134,8 +165,8 @@ class MoE(Module):
         ) -> torch.Tensor:
             return torch.zeros_like(scores_BLE, dtype=torch.bool).scatter_(
                 -1,
-                topk_expert_ids_BLK,
-                True,
+                topk_expert_ids_BLK.clamp_min(0),
+                topk_expert_ids_BLK >= 0,
             )
 
         if isinstance(topk_expert_ids_BLK, DTensor):
@@ -166,16 +197,28 @@ class MoE(Module):
         #       first in the forward pass, and then in the backward pass. However, this has no
         #       effect on the expert bias update thanks to the torch.sign() operator.
         with torch.no_grad():
-            counted_BLE = routing_map_BLE
-            if token_mask is not None:
-                counted_BLE = counted_BLE & token_mask.unsqueeze(-1)
-            self.tokens_per_expert_E.add_(counted_BLE.sum(dim=(0, 1)))
+            counts_E = num_local_tokens_per_expert_E
+            if balance_mask is not None:
+                counted_BLE = routing_map_BLE & align_token_mask(
+                    routing_map_BLE, balance_mask, feature_dim=True
+                ).unsqueeze(-1)
+                counts_E = counted_BLE.sum(dim=(0, 1))
+            self.tokens_per_expert_E.add_(counts_E)
 
+        expert_kwargs = (
+            {"token_mask": token_mask}
+            if (
+                getattr(self.experts, "needs_token_mask", False)
+                or getattr(self.experts, "needs_capacity_mask", False)
+            )
+            else {}
+        )
         out_TD = self.experts(
             x_BLD,
             topk_scores_BLK,
             topk_expert_ids_BLK,
             num_local_tokens_per_expert_E,
+            **expert_kwargs,
         )
 
         # shared_experts runs in parallel with deepep combine communication.
@@ -194,20 +237,26 @@ class MoE(Module):
         if self.training and self.router_aux_loss_coef > 0.0:
             aux = sequence_aux_loss(
                 scores_BLE,
-                token_mask=token_mask,
+                token_mask=balance_mask,
                 top_k=self.router.top_k,
                 score_func=self.router.score_func,
                 coef=self.router_aux_loss_coef,
             )
             out_BLD = AddAuxiliaryLoss.apply(
-                out_BLD, aux, *aux_loss_args(self, "router_aux_loss")
+                out_BLD,
+                aux,
+                *aux_loss_args(self, "router_aux_loss"),
             )
         if self.training and self.router_z_loss_coef > 0.0:
             z = router_z_loss(
-                logits_BLE, coef=self.router_z_loss_coef, token_mask=token_mask
+                logits_BLE,
+                coef=self.router_z_loss_coef,
+                token_mask=balance_mask,
             )
             out_BLD = AddAuxiliaryLoss.apply(
-                out_BLD, z, *aux_loss_args(self, "router_z_loss")
+                out_BLD,
+                z,
+                *aux_loss_args(self, "router_z_loss"),
             )
         return out_BLD
 

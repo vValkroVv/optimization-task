@@ -3,15 +3,19 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
-from ...config_model import ModelInfoConfig, Nl2RepoEvaluatorConfig
+from ...config_model import (
+    MetricsEvaluatorConfig,
+    ModelInfoConfig,
+    Nl2RepoEvaluatorConfig,
+)
 from ...job_dispatcher import JD
 from ...job_dispatcher.cache_scores.scalar import ScalarCacheScoresBuilder
 from ...job_dispatcher.measurement import MeasurementUpload
 from ...logger import Logger
 from ...metrics.evaluators.interface import MetricsEvaluator
-from ...subprocess_manager import SubprocessManager
+from ...subprocess_manager import SHOOTER_TIMEOUT_SECONDS, SubprocessManager
 from .harbor import task_rewards
 
 NL2REPO_VERSION_FILE = "/home/user/nl2repo/nl2repo_version.txt"
@@ -19,15 +23,20 @@ NL2REPO_VERSION_FILE = "/home/user/nl2repo/nl2repo_version.txt"
 
 class Nl2RepoEvaluator(MetricsEvaluator):
     LATENCY = True
+    autometric_runs_config: Nl2RepoEvaluatorConfig
+    artifacts_path: Path
+    metrics_dir: Path
 
     def setup(
         self,
-        autometric_runs_config: Nl2RepoEvaluatorConfig,
+        autometric_runs_config: MetricsEvaluatorConfig,
         artifacts_path: Path,
         hf_checkpoint_path: Path,
         model_info: ModelInfoConfig,
     ) -> None:
-        self.autometric_runs_config = autometric_runs_config
+        self.autometric_runs_config = cast(
+            Nl2RepoEvaluatorConfig, autometric_runs_config
+        )
         self.artifacts_path = Path(artifacts_path)
         self.hf_checkpoint_path = Path(hf_checkpoint_path)
         self.model_info = model_info
@@ -38,7 +47,7 @@ class Nl2RepoEvaluator(MetricsEvaluator):
 
     def _build_env(self) -> dict[str, str]:
         env = dict(os.environ)
-        env["RLI_API_BASE"] = self.get_rli_url()
+        env.update(self.rli_env())
         repo_root = self.node_runner_root.parent
         python_paths = [
             "/home/user/terminal_bench_env",
@@ -166,6 +175,7 @@ class Nl2RepoEvaluator(MetricsEvaluator):
             cwd=str(self.node_runner_root),
             run_name="nl2repo",
             env=self._build_env(),
+            timeout=SHOOTER_TIMEOUT_SECONDS,
         )
         manager.start()
         manager.wait_for_completion()
@@ -215,7 +225,7 @@ class Nl2RepoEvaluator(MetricsEvaluator):
         )
 
     def _cache_scores(self, metrics: dict[str, float]) -> ScalarCacheScoresBuilder:
-        scores = ScalarCacheScoresBuilder(self.metrics_dir, metrics)
+        scores = ScalarCacheScoresBuilder(self.metrics_dir, dict(metrics))
         payload = self._load_metrics_payload()
         if payload is None or not self._is_publishable_payload(payload):
             return scores
