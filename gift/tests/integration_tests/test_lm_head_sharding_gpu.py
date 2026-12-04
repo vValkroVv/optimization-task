@@ -76,7 +76,8 @@ def _local_shard(param: torch.Tensor) -> torch.Tensor:
         assert param.placements == (Shard(0),)
         return param.detach().to_local(grad_placements=(Shard(0),))
     assert isinstance(param, RaggedShardDTensor)
-    return param.detach().to_local()
+    with torch.no_grad():
+        return param.detach().to_local()
 
 
 class _NativeDecoder(nn.Module):
