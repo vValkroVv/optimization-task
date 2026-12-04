@@ -7,16 +7,16 @@
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
-from types import MethodType
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TypeAlias
 
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+from torchtitan.components._lm_head_observation import select_head_observation
 from torchtitan.config import CompileConfig, Configurable
 from torchtitan.config.schema.components.loss import (
     BaseLossConfig,
@@ -25,32 +25,17 @@ from torchtitan.config.schema.components.loss import (
     MSELossConfig,
     MTPLossConfig,
 )
-from torchtitan.distributed._lm_head_hooks import (
-    head_exposes_logits as _head_exposes_logits,
-    head_has_non_native_forward_pre_hooks,
-)
+from torchtitan.distributed._lm_head_hooks import head_has_non_native_forward_pre_hooks
 from torchtitan.distributed.fsdp import (
     deferred_head_groups,
     get_fsdp_param_groups,
     shares_fsdp_group_outside_head,
 )
-from torchtitan.ops.cuda_ce import (
-    cuda_ce,
-    cuda_ce_stats_supported,
-    cuda_ce_supported,
-    cuda_ce_with_stats,
-    cuda_ce_with_topk,
-    prepare_cuda_ce,
-    prepare_cuda_ce_topk_lut,
-)
+from torchtitan.ops.cuda_ce import cuda_ce, cuda_ce_supported, prepare_cuda_ce
 from torchtitan.tools.logging import logger
 from torchtitan.models.common.aux_loss_math import vocabulary_z_loss_per_token
 from torchtitan.models.common.regularization import apply_softcap
 from torchtitan.protocols.batch import BatchMetadata
-
-if TYPE_CHECKING:
-    from torchtitan.callbacks.sources.modelling_source import HeadModellingHook
-    from torchtitan.callbacks.sources.trainer_source import HeadTopKHook
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -529,132 +514,6 @@ def _head_has_parameter_hooks(head: nn.Module) -> bool:
     )
 
 
-def _stock_head_observers(
-    head: nn.Module,
-) -> tuple["HeadTopKHook | None", "HeadModellingHook | None"]:
-    hooks = head._forward_hooks.values()
-    if (
-        all(isinstance(hook, MethodType) for hook in hooks)
-        or head._compiled_call_impl is not None
-        or torch.compiler.is_compiling()
-    ):
-        return None, None
-    # The accuracy source also imports loss classes for MTP labels.
-    from torchtitan.callbacks.sources.modelling_source import HeadModellingHook
-    from torchtitan.callbacks.sources.trainer_source import HeadTopKHook
-
-    topk = modelling = None
-    for hook in hooks:
-        if type(hook) is HeadTopKHook:
-            if topk is not None:
-                return None, None
-            topk = hook
-        elif type(hook) is HeadModellingHook:
-            if modelling is not None:
-                return None, None
-            modelling = hook
-    return topk, modelling
-
-
-@contextmanager
-def _defer_head_observers(
-    topk: "HeadTopKHook | None", modelling: "HeadModellingHook | None"
-):
-    with ExitStack() as stack:
-        if topk is not None:
-            stack.enter_context(topk.defer())
-        if modelling is not None:
-            stack.enter_context(modelling.defer())
-        yield
-
-
-def _observe_head_chunk(
-    logits: torch.Tensor,
-    label_chunk: torch.Tensor,
-    ce_scales: torch.Tensor,
-    softcap: float,
-    main_batch: int,
-    topk_lut: torch.Tensor | None,
-    observers: tuple[Callable, ...],
-    topk: "HeadTopKHook | None",
-    modelling: "HeadModellingHook | None",
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    projection = logits
-    if modelling is not None:
-        assert modelling.projection is not None
-        hidden, projection = modelling.projection
-        # A stock full-backward hook returns a protected view of the raw
-        # projection. Backpropagate from the exact tensor seen by the forward
-        # hook so autograd never traverses that view after CE overwrites it.
-        if logits is not projection and not (
-            logits._base is projection
-            and logits.shape == projection.shape
-            and logits.stride() == projection.stride()
-            and logits.storage_offset() == projection.storage_offset()
-        ):
-            projection = None
-
-    dlogits = (
-        projection.detach()
-        if projection is not None
-        and projection.requires_grad
-        and projection._base is None
-        and cuda_ce_supported(projection, label_chunk)
-        else None
-    )
-    token_losses = ids = output_stats = grad_output_stats = None
-    if modelling is not None:
-        observed = (
-            cuda_ce_with_stats(
-                dlogits,
-                label_chunk,
-                ce_scales,
-                softcap,
-                main_batch if topk is not None else 0,
-                softcap_lut=topk_lut,
-            )
-            if dlogits is not None
-            else None
-        )
-        if observed is None:
-            dlogits = None
-        else:
-            token_losses, ids, output_stats, grad_output_stats = observed
-            assert projection is not None
-            logits = projection
-    elif topk is not None and dlogits is not None:
-        observed_topk = cuda_ce_with_topk(
-            dlogits,
-            label_chunk,
-            ce_scales,
-            softcap,
-            main_batch,
-            topk.k,
-            softcap_lut=topk_lut,
-        )
-        if observed_topk is not None:
-            token_losses, ids = observed_topk
-
-    if dlogits is None:
-        logits = apply_softcap(logits, softcap)
-    if topk is not None and ids is None:
-        with torch.no_grad():
-            scores = logits.detach()
-            if dlogits is not None:
-                scores = apply_softcap(scores, softcap)
-            # Native selection needs the original geometry to preserve ties.
-            ids = scores.topk(topk.k, dim=-1).indices[:main_batch]
-    for observer in observers:
-        if observer is modelling:
-            modelling.capture_forward(hidden, logits, output_stats)
-        elif observer is topk:
-            assert ids is not None
-            topk.emit(ids)
-    if modelling is not None:
-        modelling.capture_backward(hidden, logits, grad_output_stats)
-    return logits, dlogits, token_losses
-
-
 class ChunkedCELoss(CrossEntropyLoss):
     """Chunked cross-entropy loss that splits the sequence dimension to reduce peak memory.
 
@@ -840,11 +699,9 @@ class ChunkedCELoss(CrossEntropyLoss):
 
         total_loss = hidden_states.new_zeros((), dtype=torch.float32)
 
-        observers: tuple[Callable, ...] = ()
-        modelling = capture_topk = backward_observer = None
+        observation = None
         ce_scales = None
         softcap = 0.0
-        main_batch = hidden_states.shape[0] // num_heads
         if (
             optimize_head
             and hidden_states.is_cuda
@@ -880,55 +737,36 @@ class ChunkedCELoss(CrossEntropyLoss):
                         fp32.tiny <= softcap <= 1.0 / fp32.tiny
                         and "hidden_z_loss"
                         not in getattr(lm_head, "_aux_loss_kinds", ())
+                        # Native softcap runs before sharding casts its output.
+                        and not (
+                            fsdp_head is not None
+                            and torch.is_autocast_enabled(hidden_states.device.type)
+                            and torch.get_autocast_dtype(hidden_states.device.type)
+                            != torch.bfloat16
+                            and fsdp_head._get_fsdp_state()._mp_policy.output_dtype
+                            == torch.bfloat16
+                        )
                     )
                 )
             ):
-                topk, candidate = _stock_head_observers(lm_head)
-                if topk is not None and topk.should_capture():
-                    capture_topk = topk
-                if (
-                    candidate is not None
-                    and candidate.should_capture()
-                    and needs_input_grad
-                    and type(hidden_states) is torch.Tensor
-                    and type(labels) is torch.Tensor
-                    and labels.device == hidden_states.device
-                    and (capture_topk is None or capture_topk.k == 20)
-                    and cuda_ce_stats_supported(
-                        softcap, hidden_states.device, lm_head.out_features
-                    )
-                ):
-                    modelling = candidate
-                    backward_observer = candidate.backward
-                if topk is not None or modelling is not None:
-                    observers = tuple(
-                        hook
-                        for hook in lm_head._forward_hooks.values()
-                        if hook is topk or hook is modelling
-                    )
-                if _head_exposes_logits(
+                main_batch = hidden_states.shape[0] // num_heads
+                compatible, observation = select_head_observation(
                     lm_head,
-                    forward_observers=observers,
-                    backward_observer=backward_observer,
-                ):
-                    observers = ()
-                    modelling = capture_topk = backward_observer = None
-                else:
+                    main_batch,
+                    allow_modelling=(
+                        needs_input_grad
+                        and type(hidden_states) is torch.Tensor
+                        and type(labels) is torch.Tensor
+                        and labels.device == hidden_states.device
+                    ),
+                )
+                if compatible:
                     prepare_cuda_ce()
                     ce_scales = self._ce_gradient_scales(
                         valid_target_counts,
                         self.execution_scale / main_batch,
                         mtp_weight,
                     )
-
-        topk_lut = (
-            prepare_cuda_ce_topk_lut(softcap, hidden_states.device)
-            if capture_topk is not None
-            and capture_topk.k == 20
-            or modelling is not None
-            and softcap > 0.0
-            else None
-        )
 
         # Keep the weight unsharded across chunks, coalesce the per-chunk grad
         # syncs into one reduce-scatter, and give back what the caller set.
@@ -959,8 +797,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                 direct_dw = select_direct_head_dw(
                     lm_head,
                     h_chunks,
-                    forward_observers=observers,
-                    backward_observer=backward_observer,
+                    observed=observation.hooks if observation is not None else ((), ()),
                 )
             fsdp_head.set_reshard_after_forward(False)
             fsdp_head.set_reshard_after_backward(False)
@@ -983,10 +820,15 @@ class ChunkedCELoss(CrossEntropyLoss):
                     (hidden_states.shape[0],), hidden_states.shape[1], dtype=torch.int64
                 )
             )
+        capture = (
+            observation if observation is not None and observation.active else None
+        )
+        project = capture.project if capture is not None else lm_head
+        consume = capture.consume if capture is not None else cuda_ce
         completed = False
         token_offset = 0
         try:
-            with direct_dw or nullcontext():
+            with capture or nullcontext(), direct_dw or nullcontext():
                 last_idx = len(label_chunks) - 1
                 for i, label_chunk in enumerate(label_chunks):
                     h_chunk = h_chunks[i]
@@ -1029,19 +871,12 @@ class ChunkedCELoss(CrossEntropyLoss):
                             )
 
                     token_end = token_offset + label_chunk.shape[1]
-                    with (
-                        hidden_loss_chunk(
-                            lm_head,
-                            token_start=token_offset,
-                            token_end=token_end,
-                            batch_metadata=batch_metadata,
-                            row_token_counts=row_token_counts,
-                        ),
-                        (
-                            _defer_head_observers(capture_topk, modelling)
-                            if capture_topk is not None or modelling is not None
-                            else nullcontext()
-                        ),
+                    with hidden_loss_chunk(
+                        lm_head,
+                        token_start=token_offset,
+                        token_end=token_end,
+                        batch_metadata=batch_metadata,
+                        row_token_counts=row_token_counts,
                     ):
                         projection_kwargs: dict[str, object] = {}
                         if direct_dw is not None:
@@ -1049,60 +884,39 @@ class ChunkedCELoss(CrossEntropyLoss):
                         raw_logits = ce_scales is not None and softcap > 0.0
                         if raw_logits:
                             projection_kwargs["raw_logits"] = True
-                        logits = lm_head(h_chunk, **projection_kwargs)
-                        token_losses = None
-                        if capture_topk is not None or modelling is not None:
-                            assert ce_scales is not None
-                            logits, dlogits, token_losses = _observe_head_chunk(
-                                logits,
-                                label_chunk,
-                                ce_scales,
-                                softcap,
-                                main_batch,
-                                topk_lut,
-                                observers,
-                                capture_topk,
-                                modelling,
+                        logits = project(h_chunk, **projection_kwargs)
+                        dlogits = token_losses = None
+                        if (
+                            ce_scales is not None
+                            and logits.requires_grad
+                            and logits._base is None
+                            and cuda_ce_supported(logits, label_chunk)
+                        ):
+                            dlogits = logits.detach()
+                            token_losses = consume(
+                                dlogits, label_chunk, ce_scales, softcap
                             )
-                        else:
-                            dlogits = (
-                                logits.detach()
-                                if ce_scales is not None
-                                and logits.requires_grad
-                                and logits._base is None
-                                and cuda_ce_supported(logits, label_chunk)
-                                else None
-                            )
-                            if raw_logits and dlogits is None:
+                        if token_losses is None:
+                            dlogits = None
+                            if raw_logits:
                                 logits = apply_softcap(logits, softcap)
-                        if dlogits is not None:
-                            assert ce_scales is not None
-                            if token_losses is None:
-                                token_losses = cuda_ce(
-                                    dlogits, label_chunk, ce_scales, softcap
-                                )
-                            chunk_loss = self._chunk_loss(
-                                logits,
-                                label_chunk,
-                                num_heads=num_heads,
-                                valid_target_counts=valid_target_counts,
-                                token_losses=token_losses,
-                            )
-                            if not self._cuda_ce_logged:
-                                logger.info("CUDA CE active (softcap=%g)", softcap)
-                                self._cuda_ce_logged = True
-                        else:
-                            chunk_loss = self._chunk_loss(
-                                logits,
-                                label_chunk,
-                                num_heads=num_heads,
-                                valid_target_counts=valid_target_counts,
-                            )
+                            if capture is not None:
+                                capture.capture_reference(logits)
                             if optimize_head and not self._cuda_ce_fallback_logged:
                                 logger.warning(
                                     "CUDA CE unavailable for this loss call; using reference CE"
                                 )
                                 self._cuda_ce_fallback_logged = True
+                        elif not self._cuda_ce_logged:
+                            logger.info("CUDA CE active (softcap=%g)", softcap)
+                            self._cuda_ce_logged = True
+                        chunk_loss = self._chunk_loss(
+                            logits,
+                            label_chunk,
+                            num_heads=num_heads,
+                            valid_target_counts=valid_target_counts,
+                            token_losses=token_losses,
+                        )
                         if argmax_sink is not None:
                             # Greedy predictions for the acceptance counters, taken from
                             # the logits this loop already materializes; cat over the

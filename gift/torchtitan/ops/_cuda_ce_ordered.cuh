@@ -43,12 +43,12 @@ __device__ void clear_ignored_row(uint4* vectors, float* row_loss, int base) {
     if (base == 0 && threadIdx.x == 0) *row_loss = 0.0f;
 }
 
-template <int ctas, int threads, bool softcap, bool reciprocal, bool monitored, bool stats>
+template <int ctas, int threads, bool softcap, bool reciprocal, bool topk, bool stats, bool save_dy>
 __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     __nv_bfloat16* logits, const int64_t* target, float* loss,
     const float* scales, int64_t chunk_tokens, float cap, float inv_cap,
     const uint16_t* softcap_lut, uint64_t* candidates, int64_t capture_tokens,
-    CEStats observation
+    CEStats observation, __nv_bfloat16* public_gradient
 ) {
     constexpr int tiles = tiles_per_row / ctas;
     constexpr int part = tiles * tile_width;
@@ -56,8 +56,8 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     constexpr int warps_per_tile = (threads / 32) / tiles;
     static_assert(4 % warps_per_tile == 0);
     static_assert(!reciprocal || softcap);
-    static_assert(!monitored || !softcap || reciprocal);
-    static_assert(!stats || (monitored && part <= stats_values_per_part));
+    static_assert(!topk || !softcap || reciprocal);
+    static_assert(!stats || part <= stats_values_per_part);
     const auto cluster = cg::this_cluster();
     const int rank = cluster.block_rank();
     const int64_t row = static_cast<int64_t>(blockIdx.x) / ctas;
@@ -66,12 +66,18 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     const int tile = thread_warp / warps_per_tile;
     const int warp = thread_warp % warps_per_tile;
     const int base = rank * part;
-    auto* vectors = reinterpret_cast<uint4*>(logits + row * fast_vocab) + base / vector_width;
+    const int64_t vector_offset = (row * fast_vocab + base) / vector_width;
+    auto* vectors = reinterpret_cast<uint4*>(logits) + vector_offset;
     const int64_t source_label = target[row];
     const bool ignored = source_label == ignore_index;
-    const bool capture = monitored && row < capture_tokens;
+    const bool capture = topk && row < capture_tokens;
     if (ignored && !capture && !stats) {
         clear_ignored_row<part, threads>(vectors, loss + row, base);
+        if constexpr (save_dy) {
+            clear_ignored_row<part, threads>(
+                reinterpret_cast<uint4*>(public_gradient) + vector_offset, loss + row, base
+            );
+        }
         return;
     }
     CUDA_KERNEL_ASSERT(ignored || (source_label >= 0 && source_label < fast_vocab));
@@ -81,7 +87,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     auto* output_cache = reinterpret_cast<uint32_t*>(staged + part / vector_width);
     auto* gradient_cache = output_cache + stats_cache_bins;
     __shared__ float tile_max[tiles], tile_sum[tiles];
-    __shared__ uint32_t metric_raw_tile_max[monitored ? tiles : 1];
+    __shared__ uint32_t metric_raw_tile_max[topk ? tiles : 1];
     __shared__ float warp_data[tiles][4];
     __shared__ float prefix[tiles_per_row];
     __shared__ float log_denominator;
@@ -128,7 +134,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         for (int i = 1; i < warps_per_tile; ++i) {
             local_max = fmaxf(local_max, warp_data[tile][i]);
         }
-        if constexpr (monitored) {
+        if constexpr (topk) {
             if (capture) metric_raw_tile_max[tile] = topk_score(__float_as_uint(local_max) >> 16);
         }
         if constexpr (reciprocal) {
@@ -145,13 +151,15 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         clear_stats_cache(gradient_cache);
         __syncthreads();
     }
-    if constexpr (monitored) {
+    if constexpr (topk) {
         if (capture) {
             emit_topk_candidates<part, threads, softcap>(
                 staged, metric_raw_tile_max, base, tiles, softcap_lut,
                 candidates + row * topk_candidate_slots, cluster
             );
         }
+    }
+    if constexpr (topk || stats) {
         if (ignored) {
             // All blocks must finish reading the cluster's cutoff state.
             cluster.sync();
@@ -270,7 +278,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         if (start < fast_vocab) {
             uint4 values = staged[vector];
             const unsigned int pairs[] = {values.x, values.y, values.z, values.w};
-            unsigned int output[4];
+            unsigned int output[4], dy[save_dy ? 4 : 1];
             #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
                 const int index = start + pair * 2;
@@ -287,6 +295,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
                     (low - static_cast<float>(label == index)) * scale,
                     (high - static_cast<float>(label == index + 1)) * scale
                 );
+                if constexpr (save_dy) dy[pair] = output[pair];
                 if constexpr (stats) {
                     squares.output += observe_stats_pair(
                         public_output_pair<softcap>(pairs[pair], softcap_lut),
@@ -306,6 +315,10 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
                 }
             }
             vectors[vector] = make_uint4(output[0], output[1], output[2], output[3]);
+            if constexpr (save_dy) {
+                reinterpret_cast<uint4*>(public_gradient)[vector_offset + vector] =
+                    make_uint4(dy[0], dy[1], dy[2], dy[3]);
+            }
         }
     }
     if constexpr (stats) {

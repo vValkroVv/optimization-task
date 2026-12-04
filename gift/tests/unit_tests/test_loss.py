@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from typing import Any
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -6,6 +7,7 @@ from typing import Any
 # LICENSE file in the root directory of this source tree.
 
 import unittest
+from unittest.mock import patch
 
 
 import torch
@@ -19,10 +21,12 @@ from torchtitan.components.loss import (
     IGNORE_INDEX,
     MSELoss,
     _ce_gradient_scales,
-    _head_exposes_logits,
     unpack_language_targets,
 )
+from torchtitan.distributed._lm_head_hooks import head_exposes_logits
+from torchtitan.distributed.gfsdp.fully_shard import GFSDPModule
 from torchtitan.models.common import Linear, Unembedding
+from torchtitan.models.common.regularization import apply_softcap
 
 
 class TestLoss(unittest.TestCase):
@@ -207,12 +211,80 @@ class _FakeDecoder(nn.Module):
 class TestChunkedCELoss(unittest.TestCase):
     def test_heads_with_output_hooks_keep_the_reference_projection(self) -> None:
         model, _ = self._make_model_and_loss()
-        self.assertFalse(_head_exposes_logits(model.output))
+        self.assertFalse(head_exposes_logits(model.output))
         with model.output.register_forward_hook(lambda *_: None):
-            self.assertTrue(_head_exposes_logits(model.output))
+            self.assertTrue(head_exposes_logits(model.output))
         with model.output.register_full_backward_hook(lambda *_: None):
-            self.assertTrue(_head_exposes_logits(model.output))
-        self.assertFalse(_head_exposes_logits(model.output))
+            self.assertTrue(head_exposes_logits(model.output))
+        self.assertFalse(head_exposes_logits(model.output))
+
+    def test_cuda_ce_preserves_softcap_before_fsdp_output_cast(self) -> None:
+        class CastingState:
+            _mp_policy = torch.distributed.fsdp.MixedPrecisionPolicy(
+                output_dtype=torch.bfloat16
+            )
+            _state_ctx = SimpleNamespace(is_last_backward=True)
+            _auto_reshard_after_forward = False
+            _fsdp_param_groups = ()
+
+            def _lazy_init(self):
+                pass
+
+            def _pre_forward(self, module, args, kwargs):
+                return args, kwargs
+
+            def _post_forward(self, module, args, output):
+                return output.bfloat16()
+
+        class ShardedHead(GFSDPModule, Unembedding):
+            _gfsdp_orig_cls = Unembedding
+
+            def _get_fsdp_state(self):
+                return state
+
+        state = CastingState()
+        head = Unembedding(
+            Unembedding.Config(in_features=2, out_features=32, logit_softcap=3.0)
+        )
+        head.__class__ = ShardedHead
+        head.register_forward_pre_hook(state._pre_forward, with_kwargs=True)
+        head.register_forward_hook(state._post_forward)
+        with torch.no_grad():
+            head.weight.copy_(
+                torch.linspace(-8, 8, head.weight.numel()).view_as(head.weight)
+            )
+        hidden = torch.tensor([[[1.0, 0.0], [1.0, 1.0]]], dtype=torch.bfloat16)
+        labels = torch.tensor([[2, 20]])
+
+        def run(use_cuda_ce: bool):
+            loss = ChunkedCELoss(
+                ChunkedCELoss.Config(num_chunks=1, use_cuda_ce=use_cuda_ce)
+            )
+            loss.set_lm_head(head)
+            inputs = hidden.clone().requires_grad_()
+            head.zero_grad(set_to_none=True)
+            result = loss(inputs, labels)
+            result.backward()
+            return result, inputs.grad, head.weight.grad
+
+        with torch.autocast("cpu", dtype=torch.float16):
+            self.assertFalse(
+                torch.equal(
+                    head(hidden), apply_softcap(head(hidden, raw_logits=True), 3.0)
+                )
+            )
+            reference = run(False)
+            with (
+                patch.object(torch.Tensor, "is_cuda", property(lambda tensor: True)),
+                patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+                patch(
+                    "torchtitan.components.loss.prepare_cuda_ce",
+                    side_effect=AssertionError("CUDA CE would cap after the FSDP cast"),
+                ),
+            ):
+                actual = run(True)
+        for got, want in zip(actual, reference, strict=True):
+            torch.testing.assert_close(got, want, atol=0, rtol=0)
 
     def test_cuda_ce_scales_use_mtp_weight_and_full_row_counts(self) -> None:
         token_losses = torch.ones((4, 3), requires_grad=True)

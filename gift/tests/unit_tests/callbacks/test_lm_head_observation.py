@@ -1,4 +1,4 @@
-"""Exercise the monitor handoff through real module hooks and autograd on CPU."""
+"""Check LM-head monitoring at the loss boundary."""
 
 from types import SimpleNamespace
 
@@ -9,11 +9,19 @@ from torch import nn
 from tests.unit_tests.callbacks.trainer_stub import make_trainer, snapshot
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.metrics.stats import apply_stat_op
+from torchtitan.callbacks.sources import modelling_source
 from torchtitan.callbacks.sources.modelling_source import ModellingSource, _HEAD_STATS
 from torchtitan.callbacks.sources.trainer_source import TrainerSource
-from torchtitan.components import loss as loss_module
+from torchtitan.components import _lm_head_observation, loss as loss_module
 from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
-from torchtitan.config.schema.callbacks.metrics.sample import AxisSpec
+from torchtitan.config.schema.callbacks.metrics.sample import (
+    AxisSpec,
+    MetricConfig,
+    MetricStepConfig,
+    ReduceConfig,
+    ReduceStageConfig,
+    StatOpConfig,
+)
 from torchtitan.models.common.embeddings.token_debeddings import Unembedding
 from torchtitan.models.common.regularization import (
     HiddenZLoss,
@@ -21,6 +29,106 @@ from torchtitan.models.common.regularization import (
     attach_hidden_z_loss,
 )
 from torchtitan.protocols.batch import BatchMetadata
+
+
+def _run(
+    cap=0.0,
+    *,
+    use_cuda_ce=False,
+    mode="full",
+    hook=None,
+    metric=None,
+    device="cpu",
+    vocab=32,
+):
+    config = Unembedding.Config(in_features=4, out_features=vocab, logit_softcap=cap)
+    head = config.build().to(device=device, dtype=torch.bfloat16)
+    rng = torch.Generator(device=device).manual_seed(7)
+    hidden = torch.randn(
+        (2, 2, 5, 4), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    weights = torch.linspace(-32, 32, vocab * 4, device=device).view(vocab, 4)
+    with torch.no_grad():
+        head.weight.copy_(weights)
+        if metric is not None:
+            head.weight[: vocab // 2].fill_(-0.5)
+            head.weight[vocab // 2 :].fill_(-1)
+            hidden.fill_(1)
+    if hook == "hidden_z":
+        attach_hidden_z_loss(HiddenZLoss(coef=0.1, on="input"), head)
+
+    loss = MTPLoss(
+        MTPLoss.Config(loss_weights=[0.3], num_chunks=2, use_cuda_ce=use_cuda_ce)
+    )
+    loss.set_lm_head(head)
+    labels = torch.tensor(
+        [[2, 20, IGNORE_INDEX, 30, 3], [3, 5, 6, 9, IGNORE_INDEX]], device=device
+    )
+    valid = labels.ne(IGNORE_INDEX)
+    batch = BatchMetadata(
+        token_labels_mask=valid, pre_shift_target_counts=valid.sum(-1)
+    )
+    dims = SimpleNamespace(
+        pp=1, cp=1, tp=1, pp_enabled=False, get_optional_mesh=lambda _: None
+    )
+    model = nn.ModuleDict({"lm_head": head})
+    trainer = make_trainer(
+        model_parts=[model], parallel_dims=dims, loss_fn=loss, device=device
+    )
+    state = snapshot(trainer, labels=labels)
+    accuracy = None
+    if mode in ("full", "topk", "hidden+topk"):
+        accuracy = TrainerSource(TrainerSource.Config(topk_accuracy=[1, 5, 20]))
+    modelling = None
+    if mode in ("full", "hidden", "hidden+topk"):
+        config = ModellingSource.Config(
+            capture_inputs=True,
+            capture_grad_inputs=True,
+            capture_forward=mode == "full",
+            capture_backward=mode == "full",
+            include_patterns=["^lm_head$"],
+            **({"metrics": [metric]} if metric is not None else {}),
+        )
+        modelling = ModellingSource(config)
+    sources = [source for source in (accuracy, modelling) if source is not None]
+    for source in sources:
+        source.reducer = ParallelReducer(parallel_dims=dims)
+        source.fit_start(state)
+        source.active = True
+        source.batch_start(state)
+
+    saved = []
+
+    def install_output_hook(*args):
+        remover.remove()
+
+        def save_output(_module, _inputs, output):
+            # Keep the original allocation to detect accidental in-place reuse.
+            saved.append(output.detach())
+
+        head.register_forward_hook(save_output)
+
+    if hook == "pre":
+        remover = head.register_forward_pre_hook(install_output_hook)
+    elif hook == "weight":
+        remover = head.weight.register_hook(install_output_hook)
+
+    try:
+        value = loss(hidden.requires_grad_(), labels, batch_metadata=batch)
+        value.backward()
+        ids, counts, records = (), None, {}
+        if accuracy:
+            ids = tuple(accuracy._topk_chunks)
+            accuracy.after_forward(state)
+            counts = accuracy._counts
+        if modelling:
+            modelling.batch_end(state)
+            records = {record.name: record for record in modelling.drain()}
+        training = (value.detach(), hidden.grad, head.weight.grad)
+        return training, (ids, counts), records, saved
+    finally:
+        for source in sources:
+            source.close()
 
 
 def _reference_stats(tensor):
@@ -34,202 +142,122 @@ def _reference_stats(tensor):
     return torch.stack(values)
 
 
-def _simulate_cuda_ce(logits, labels, scales, cap, main_rows, *, softcap_lut):
-    del softcap_lut
-    raw = logits.detach().clone().requires_grad_()
-    public = apply_softcap(raw, cap)
-    token_losses = loss_module._cross_entropy_per_token(public.float(), labels)
-    grad_raw, grad_public = torch.autograd.grad(
-        (token_losses * scales[:, None]).sum(), (raw, public)
-    )
-    ids = public.detach().topk(20, dim=-1).indices[:main_rows] if main_rows else None
-    logits.copy_(grad_raw)
-    return (
-        token_losses.detach(),
-        ids,
-        _reference_stats(public),
-        _reference_stats(grad_public),
-    )
-
-
-def _run(
-    cap,
-    enabled,
-    *,
-    external_pre_hook=False,
-    weight_hook=False,
-    hidden_z_loss=False,
-    monitoring=True,
-):
-    head = Unembedding.Config(in_features=4, out_features=32, logit_softcap=cap).build()
-    head.to(torch.bfloat16)
-    with torch.no_grad():
-        head.weight.copy_(torch.arange(128).reshape(32, 4) / 32 - 2)
-    if hidden_z_loss:
-        attach_hidden_z_loss(HiddenZLoss(coef=0.1, on="input"), head)
-    model = nn.ModuleDict({"lm_head": head})
-    loss = MTPLoss(
-        MTPLoss.Config(loss_weights=[0.3], num_chunks=2, use_cuda_ce=enabled)
-    )
-    loss.set_lm_head(head)
-    labels = torch.tensor([[2, 20, IGNORE_INDEX, 30, 3], [3, 5, 6, 9, IGNORE_INDEX]])
-    valid = labels.ne(IGNORE_INDEX)
-    batch = BatchMetadata(
-        token_labels_mask=valid, pre_shift_target_counts=valid.sum(-1)
-    )
-    dims = SimpleNamespace(
-        pp=1, cp=1, tp=1, pp_enabled=False, get_optional_mesh=lambda _: None
-    )
-    trainer = make_trainer(model_parts=[model], parallel_dims=dims, loss_fn=loss)
-    state = snapshot(trainer, labels=labels)
-    sources = (
-        TrainerSource(TrainerSource.Config(topk_accuracy=[1, 5, 20])),
-        ModellingSource(
-            ModellingSource.Config(
-                capture_inputs=True,
-                capture_forward=True,
-                capture_grad_inputs=True,
-                capture_backward=True,
-                include_patterns=["^lm_head$"],
-            )
-        ),
-    )
-    for source in sources if monitoring else ():
-        source.reducer = ParallelReducer(parallel_dims=dims)
-        source.fit_start(state)
-        source.active = True
-        source.batch_start(state)
-
-    saved_logits = []
-    if external_pre_hook:
-
-        def install_output_hook(module, args):
-            pre_handle.remove()
-
-            def keep_output(_module, _args, output):
-                saved_logits.append(output.detach())
-                forward_handle.remove()
-
-            forward_handle = module.register_forward_hook(keep_output)
-
-        pre_handle = head.register_forward_pre_hook(install_output_hook)
-    if weight_hook:
-
-        def install_from_backward(grad):
-            parameter_handle.remove()
-            head.register_forward_hook(
-                lambda module, args, output: saved_logits.append(output.detach())
-            )
-
-        parameter_handle = head.weight.register_hook(install_from_backward)
-
-    rng = torch.Generator().manual_seed(7)
-    hidden = torch.randn(
-        (2, 2, 5, 4), dtype=torch.bfloat16, generator=rng
-    ).requires_grad_()
-    value = loss(hidden, labels, batch_metadata=batch)
-    value.backward()
-    if not monitoring:
-        return value, hidden.grad, head.weight.grad
-    accuracy, modelling = sources
-    captured_rows = [chunk.shape[0] for chunk in accuracy._topk_chunks]
-    accuracy.after_forward(state)
-    modelling.batch_end(state)
-    records = {
-        record.name: (record.value, record.pending_stages)
-        for record in modelling.drain()
-    }
-    for source in sources:
-        source.close()
-    return (
-        value,
-        hidden.grad,
-        head.weight.grad,
-        accuracy._counts,
-        records,
-        saved_logits,
-        captured_rows,
-    )
-
-
-def _emulate_cuda_device(monkeypatch):
-    # Exercise the actual loss entry point without substituting module calls,
-    # hooks, storage or autograd. The fake kernel really mutates the logits.
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: True))
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
-    monkeypatch.setattr(loss_module, "cuda_ce_stats_supported", lambda *args: True)
-    monkeypatch.setattr(loss_module, "cuda_ce_supported", lambda *args: True)
+@pytest.fixture
+def cuda_calls(monkeypatch):
+    # Keep real module/autograd behavior on CPU and substitute only the CUDA ops.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
     monkeypatch.setattr(loss_module, "prepare_cuda_ce", lambda: None)
-    monkeypatch.setattr(loss_module, "prepare_cuda_ce_topk_lut", lambda *args: None)
-    from torchtitan.ops import cuda_ce
+    monkeypatch.setattr(modelling_source, "bf16_modelling_stats", _reference_stats)
+    calls = []
 
-    monkeypatch.setattr(cuda_ce, "bf16_modelling_stats_supported", lambda tensor: True)
-    monkeypatch.setattr(cuda_ce, "bf16_modelling_stats", _reference_stats)
+    def simulate(logits, labels, scales, cap, *, main_rows=0, topk=0, stats=False):
+        raw = logits.detach().clone().requires_grad_()
+        public = apply_softcap(raw, cap)
+        losses = loss_module._cross_entropy_per_token(public.float(), labels)
+        grad_raw, grad_public = torch.autograd.grad(
+            (losses * scales[:, None]).sum(), (raw, public)
+        )
+        logits.copy_(grad_raw)
+        ids = public.detach().topk(topk, dim=-1).indices[:main_rows] if topk else None
+        out = _reference_stats(public) if stats else None
+        grad = _reference_stats(grad_public) if stats else None
+        return losses.detach(), ids, out, grad
+
+    def observed(*args, main_rows, topk, stats, softcap_cache):
+        calls.append((main_rows, topk, stats))
+        return simulate(*args, main_rows=main_rows, topk=topk, stats=stats)
+
+    def plain(*args):
+        calls.append("plain")
+        return simulate(*args)[0]
+
+    monkeypatch.setattr(_lm_head_observation, "cuda_ce_observed", observed)
+    monkeypatch.setattr(_lm_head_observation, "cuda_ce", plain)
+    monkeypatch.setattr(loss_module, "cuda_ce", plain)
+    return calls
 
 
 @pytest.mark.parametrize(
-    "cap,route",
+    "cap,mode,hook,dispatch",
     [
-        (0.0, "observe"),
-        (30.0, "observe"),
-        (30.0, "decline"),
-        (0.0, "external"),
-        (0.0, "weight_hook"),
-        (0.0, "hidden_z"),
-        (30.0, "hidden_z"),
+        (0.0, "full", None, (2, 20, True)),
+        (30.0, "full", None, (2, 20, True)),
+        (30.0, "topk", None, (2, 20, False)),
+        (0.0, "hidden", None, "plain"),
+        (30.0, "hidden+topk", None, (2, 20, False)),
+        (30.0, "full", "pre", None),
+        (0.0, "full", "weight", None),
+        (0.0, "full", "hidden_z", (2, 20, True)),
+        (30.0, "full", "hidden_z", None),
+        (0.0, "off", "hidden_z", "plain"),
     ],
 )
-def test_head_observation_matches_the_public_hooks(monkeypatch, cap, route):
-    kwargs = dict(
-        external_pre_hook=route == "external",
-        weight_hook=route == "weight_hook",
-        hidden_z_loss=route == "hidden_z",
+def test_observation_matches_public_hooks(cuda_calls, cap, mode, hook, dispatch):
+    kwargs = dict(cap=cap, mode=mode, hook=hook)
+    base, (base_ids, base_counts), base_records, base_saved = _run(**kwargs)
+    if hook == "hidden_z":
+        assert not torch.equal(base[1], _run(cap, mode="off")[0][1])
+
+    training, (ids, counts), records, saved = _run(**kwargs, use_cuda_ce=True)
+    assert cuda_calls == ([] if dispatch is None else [dispatch, dispatch])
+    rows = 2 if dispatch else 4
+    torch.testing.assert_close(ids, tuple(chunk[:rows] for chunk in base_ids))
+    torch.testing.assert_close((training, counts), (base, base_counts))
+    assert list(records) == list(base_records)
+    for name, record in records.items():
+        torch.testing.assert_close(record.value, base_records[name].value)
+        assert record.pending_stages == base_records[name].pending_stages
+    if hook in ("pre", "weight"):
+        assert len(saved) == (2 if hook == "pre" else 1)
+        torch.testing.assert_close(saved, base_saved)
+
+
+def test_head_metric_runs_reduce_even_if_step_has_stat(cuda_calls):
+    mean = ReduceStageConfig(group="dp", op="mean")
+    metric = MetricConfig(
+        name="amean",
+        reduce=ReduceConfig(group="dp"),
+        steps=[
+            MetricStepConfig(kind="reduce", stat=StatOpConfig(op="abs"), reduce=mean),
+            MetricStepConfig(kind="stat", stat=StatOpConfig(op="mean")),
+            MetricStepConfig(kind="reduce", reduce=mean),
+        ],
     )
-    reference = _run(cap, False, **kwargs)
-    _emulate_cuda_device(monkeypatch)
-    observed = []
-
-    def fake(*args, **kwargs):
-        observed.append(args[4])
-        return None if route == "decline" else _simulate_cuda_ce(*args, **kwargs)
-
-    monkeypatch.setattr(loss_module, "cuda_ce_with_stats", fake)
-    result = _run(cap, True, **kwargs)
-    native_hooks = (
-        route in ("external", "weight_hook") or route == "hidden_z" and cap > 0.0
+    _, _, records, _ = _run(use_cuda_ce=True, metric=metric)
+    torch.testing.assert_close(
+        records["activations_amean/lm_head_output.0"].value, torch.tensor(-3.0)
     )
-    assert observed == ([] if native_hooks else [2, 2])
-    assert result[-1] == ([4, 4] if native_hooks else [2, 2])
-    for actual, expected in zip(result[:4], reference[:4]):
-        torch.testing.assert_close(actual, expected)
-    assert result[4].keys() == reference[4].keys()
-    assert len(result[4]) == 12
-    for name in result[4]:
-        actual, pending = result[4][name]
-        expected, expected_pending = reference[4][name]
-        torch.testing.assert_close(actual, expected)
-        assert pending == expected_pending
-    if route in ("external", "weight_hook"):
-        assert len(result[5]) == len(reference[5]) == 1
-        torch.testing.assert_close(result[5][0], reference[5][0])
 
 
-def test_unobserved_cuda_ce_keeps_the_stock_input_hidden_penalty(monkeypatch):
-    reference = _run(0.0, False, hidden_z_loss=True, monitoring=False)
-    without_hidden_z = _run(0.0, False, monitoring=False)
-    assert not torch.equal(reference[1], without_hidden_z[1])
-    _emulate_cuda_device(monkeypatch)
-    consumed = []
-
-    def fake(logits, labels, scales, cap):
-        consumed.append(cap)
-        losses, _, _, _ = _simulate_cuda_ce(
-            logits, labels, scales, cap, 0, softcap_lut=None
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="requires CUDA compute capability 9.0 or higher",
+)
+def test_cuda_fallback_preserves_unobserved_training_bits(caplog):
+    # This vocabulary selects generic CUDA CE, even on a full Hopper GPU.
+    kwargs = dict(cap=30.0, device="cuda", vocab=513)
+    with caplog.at_level("INFO"):
+        expected_training, *_ = _run(**kwargs, use_cuda_ce=True, mode="off")
+        assert "CUDA CE active (softcap=30)" in caplog.messages
+        caplog.clear()
+        training, (ids, counts), records, _ = _run(**kwargs, use_cuda_ce=True)
+        assert "CUDA CE active (softcap=30)" in caplog.messages
+    for actual, expected in zip(training, expected_training):
+        assert torch.equal(
+            actual.flatten().view(torch.uint8), expected.flatten().view(torch.uint8)
         )
-        return losses
 
-    monkeypatch.setattr(loss_module, "cuda_ce", fake)
-    result = _run(0.0, True, hidden_z_loss=True, monitoring=False)
-    assert consumed == [0.0, 0.0]
-    for actual, expected in zip(result, reference):
-        torch.testing.assert_close(actual, expected)
+    # Use the public BF16 softcap and native sorted top-k as monitor oracles.
+    _, (native_ids, native_counts), native_records, _ = _run(**kwargs)
+    torch.testing.assert_close(ids, tuple(chunk[:2] for chunk in native_ids))
+    torch.testing.assert_close(counts, native_counts)
+    assert list(records) == list(native_records)
+    for name, record in records.items():
+        if name.endswith("_grad_output.0"):
+            # CE implementations can differ by a BF16 rounding step.
+            torch.testing.assert_close(
+                record.value, native_records[name].value, rtol=0.01, atol=1e-5
+            )
+        elif name.endswith("_output.0"):
+            torch.testing.assert_close(record.value, native_records[name].value)

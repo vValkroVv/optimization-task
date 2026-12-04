@@ -1,6 +1,5 @@
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
 import re
 import time
 
@@ -532,18 +531,14 @@ class HeadTopKHook:
     def should_capture(self) -> bool:
         return not self.deferred and self.source._should_capture_topk()
 
-    @contextmanager
-    def defer(self):
-        previous = self.deferred
-        self.deferred = True
-        try:
-            yield
-        finally:
-            self.deferred = previous
-
     def __call__(self, module: nn.Module, inputs: tuple, output: object) -> None:
         if not self.deferred:
             self.source._logits_hook(module, inputs, output)
+
+    def capture_output(self, logits: torch.Tensor, main_rows: int) -> None:
+        # Native selection needs the original geometry to preserve ties.
+        with torch.no_grad():
+            self.emit(self.source._global_topk_ids(logits)[:main_rows])
 
     def emit(self, ids: torch.Tensor) -> None:
         self.source._topk_chunks.append(ids)

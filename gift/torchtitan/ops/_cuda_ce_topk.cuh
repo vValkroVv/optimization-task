@@ -65,6 +65,21 @@ __device__ void count_score_digits(
     }
 }
 
+template <typename Scan>
+__device__ __forceinline__ uint32_t select_digit(
+    cg::cluster_group cluster, const uint32_t* bins, typename Scan::TempStorage& scan,
+    int digit, uint32_t k
+) {
+    uint32_t count = 0;
+    #pragma unroll
+    for (int other = 0; other < cluster_ctas; ++other) {
+        count += cluster.map_shared_rank(bins, other)[digit];
+    }
+    uint32_t preceding;
+    Scan(scan).ExclusiveSum(count, preceding);
+    return preceding < k && preceding + count >= k ? k - preceding : 0;
+}
+
 template <int part, int threads, bool softcap>
 __device__ void emit_topk_candidates(
     const uint4* staged, const uint32_t* tile_maxima, int base, int tiles,
@@ -92,16 +107,10 @@ __device__ void emit_topk_candidates(
     cluster.sync();
     if (rank == 0) {
         const int digit = radix_digits - 1 - threadIdx.x;
-        uint32_t count = 0;
-        #pragma unroll
-        for (int other = 0; other < cluster_ctas; ++other) {
-            count += cluster.map_shared_rank(bins, other)[digit];
-        }
-        uint32_t preceding;
-        Scan(scan).ExclusiveSum(count, preceding);
-        if (preceding < accuracy_topk && preceding + count >= accuracy_topk) {
+        const uint32_t k = select_digit<Scan>(cluster, bins, scan, digit, accuracy_topk);
+        if (k != 0) {
             high = digit;
-            remaining = accuracy_topk - preceding;
+            remaining = k;
         }
     }
     cluster.sync();
@@ -112,14 +121,7 @@ __device__ void emit_topk_candidates(
     cluster.sync();
     if (rank == 0) {
         const int digit = radix_digits - 1 - threadIdx.x;
-        uint32_t count = 0;
-        #pragma unroll
-        for (int other = 0; other < cluster_ctas; ++other) {
-            count += cluster.map_shared_rank(bins, other)[digit];
-        }
-        uint32_t preceding;
-        Scan(scan).ExclusiveSum(count, preceding);
-        if (preceding < remaining_k && preceding + count >= remaining_k) {
+        if (select_digit<Scan>(cluster, bins, scan, digit, remaining_k) != 0) {
             const uint32_t raw_cutoff = (high_digit << 8) | digit;
             first_tie = raw_cutoff;
             above_tie = raw_cutoff + 1;

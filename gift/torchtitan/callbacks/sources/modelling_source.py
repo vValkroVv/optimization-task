@@ -1,7 +1,6 @@
 import math
 import operator
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import reduce
 from typing import Any, NamedTuple, TypeAlias, TypeVar
@@ -57,6 +56,7 @@ from torchtitan.callbacks.sources.moe_units import (
 from torchtitan.distributed.pipeline_parallel import in_metadata_probe
 from torchtitan.models.common.ffn import FeedForward
 from torchtitan.models.common.moe import GroupedExperts
+from torchtitan.ops.cuda_ce import bf16_modelling_stats, bf16_modelling_stats_supported
 from torchtitan.ops.float8.fp8_tensor import Float8BlockwiseQTensor
 from torchtitan.tools.logging import logger
 
@@ -505,32 +505,32 @@ class ModellingSource(MonitorSource):
 
     def _attach_hooks(self) -> None:
         """Register the module hooks."""
+        capture_forward = self.config.capture_forward or self.config.capture_inputs
+        capture_backward = (
+            self.config.capture_backward or self.config.capture_grad_inputs
+        )
+        plan = self._head_stats_plan() if self._allow_head_observation else ()
         for fqn, module in self._targets:
-            capture_forward = self.config.capture_forward or self.config.capture_inputs
-            capture_backward = (
-                self.config.capture_backward or self.config.capture_grad_inputs
-            )
-            plan = (
-                self._head_stats_plan()
-                if self._allow_head_observation and fqn.rsplit(".", 1)[-1] == "lm_head"
-                else ()
-            )
-            if plan and (capture_forward or capture_backward):
+            if (
+                plan
+                and fqn.rsplit(".", 1)[-1] == "lm_head"
+                and (capture_forward or capture_backward)
+            ):
                 hook = HeadModellingHook(self, fqn, plan)
                 self._handles.append(module.register_forward_hook(hook))
                 if capture_backward:
                     self._handles.append(
                         module.register_full_backward_hook(hook.backward)
                     )
-            else:
-                if capture_forward:
-                    self._handles.append(
-                        module.register_forward_hook(self._forward_hook(fqn))
-                    )
-                if capture_backward:
-                    self._handles.append(
-                        module.register_full_backward_hook(self._backward_hook(fqn))
-                    )
+                continue
+            if capture_forward:
+                self._handles.append(
+                    module.register_forward_hook(self._forward_hook(fqn))
+                )
+            if capture_backward:
+                self._handles.append(
+                    module.register_full_backward_hook(self._backward_hook(fqn))
+                )
         if self.config.moe.needs_router:
             for unit in self._units:
                 pre_hook, router_hook = self._router_hooks(unit)
@@ -665,7 +665,9 @@ class ModellingSource(MonitorSource):
                 return ()
             index, stats = entry
             steps = metric.effective_steps()
-            if tuple(step.stat for step in steps[: len(stats)]) != stats or any(
+            if tuple((step.kind, step.stat) for step in steps[: len(stats)]) != tuple(
+                (MetricStepKind.stat, stat) for stat in stats
+            ) or any(
                 step.kind != MetricStepKind.reduce for step in steps[len(stats) :]
             ):
                 return ()
@@ -1236,7 +1238,13 @@ class HeadModellingHook:
         self._forward_hook = source._forward_hook(fqn)
         self._backward_hook = source._backward_hook(fqn)
         self.deferred = False
-        self.projection: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.projection: torch.Tensor | None = None
+        self.grad_output: tuple[torch.Tensor, int | None] | None = None
+
+    @property
+    def output_stats(self) -> bool:
+        config = self.source.config
+        return config.capture_forward or config.capture_backward
 
     def should_capture(self) -> bool:
         return (
@@ -1247,21 +1255,34 @@ class HeadModellingHook:
             and not self.source._is_recompute()
         )
 
-    @contextmanager
-    def defer(self):
-        previous = self.deferred, self.projection
-        self.deferred = True
-        self.projection = None
-        try:
-            yield
-        finally:
-            self.deferred, self.projection = previous
-
     def __call__(self, module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
-        if self.deferred:
-            self.projection = (inputs[0], output)
-        else:
+        if not self.deferred:
             self._forward_hook(module, inputs, output)
+            return
+        self.projection = output
+        hidden = inputs[0]
+        if self.source.config.capture_inputs:
+            self._capture_hidden("input", _CaptureKind.activation, hidden)
+        # The module hook sees the input after the native sharding and hidden
+        # loss pre-hooks, which may have changed the tensor and its gradient.
+        if (
+            self.source.config.capture_grad_inputs
+            or self.source.config.capture_backward
+        ):
+            hidden.register_hook(self._capture_gradients)
+
+    def _capture_gradients(self, grad: torch.Tensor) -> None:
+        kind = _CaptureKind.gradient
+        if self.source.config.capture_grad_inputs:
+            self._capture_hidden("grad_input", kind, grad)
+        # Distributed metric reduction uses the native hook's record order.
+        if self.grad_output is not None:
+            value, numel = self.grad_output
+            self.grad_output = None
+            if numel is None:
+                self.source._capture(self.fqn, value, role="grad_output", kind=kind)
+            else:
+                self._capture_ready("grad_output", kind, value, numel)
 
     def backward(
         self, module: nn.Module, grad_input: tuple, grad_output: tuple
@@ -1285,62 +1306,34 @@ class HeadModellingHook:
     def _capture_hidden(
         self, role: str, kind: _CaptureKind, tensor: torch.Tensor
     ) -> None:
-        from torchtitan.ops.cuda_ce import (
-            bf16_modelling_stats,
-            bf16_modelling_stats_supported,
-        )
-
         if bf16_modelling_stats_supported(tensor):
             values = bf16_modelling_stats(tensor.detach())
             self._capture_ready(role, kind, values, tensor.numel())
         else:
             self.source._capture(self.fqn, tensor, role=role, kind=kind)
 
-    def capture_forward(
+    def emit(
         self,
-        hidden: torch.Tensor,
         logits: torch.Tensor,
-        output_stats: torch.Tensor | None,
+        output: torch.Tensor | None,
+        grad_output: torch.Tensor | None,
     ) -> None:
-        kind = _CaptureKind.activation
-        if self.source.config.capture_inputs:
-            self._capture_hidden("input", kind, hidden)
         if self.source.config.capture_forward:
-            if output_stats is None:
-                self.source._capture(self.fqn, logits, role="output", kind=kind)
-            else:
-                self._capture_ready("output", kind, output_stats, logits.numel())
+            assert output is not None
+            self._capture_ready(
+                "output", _CaptureKind.activation, output, logits.numel()
+            )
+        if self.source.config.capture_backward:
+            assert grad_output is not None
+            self.grad_output = grad_output, logits.numel()
 
-    def capture_backward(
-        self,
-        hidden: torch.Tensor,
-        logits: torch.Tensor,
-        grad_output_stats: torch.Tensor | None,
-    ) -> None:
-        config = self.source.config
-        if not (config.capture_grad_inputs or config.capture_backward):
-            return
-        kind = _CaptureKind.gradient
-        numel = logits.numel()
-        grad_output = None
+    def capture_output(self, logits: torch.Tensor) -> None:
+        if self.source.config.capture_forward:
+            self.source._capture(
+                self.fqn, logits, role="output", kind=_CaptureKind.activation
+            )
+        if self.source.config.capture_backward and logits.requires_grad:
+            logits.register_hook(self._capture_output_gradient)
 
-        def capture_output(grad):
-            nonlocal grad_output
-            grad_output = grad
-
-        def capture_input(grad):
-            if config.capture_grad_inputs:
-                self._capture_hidden("grad_input", kind, grad)
-            if config.capture_backward:
-                if grad_output_stats is not None:
-                    self._capture_ready("grad_output", kind, grad_output_stats, numel)
-                elif grad_output is not None:
-                    self.source._capture(
-                        self.fqn, grad_output, role="grad_output", kind=kind
-                    )
-
-        if config.capture_backward and grad_output_stats is None:
-            logits.register_hook(capture_output)
-        # The positional input from the module hook sits after native sharding
-        # pre-hooks. Its gradient is the full module hook's grad_input.
-        hidden.register_hook(capture_input)
+    def _capture_output_gradient(self, grad: torch.Tensor) -> None:
+        self.grad_output = grad, None

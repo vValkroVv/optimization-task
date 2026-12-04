@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from functools import cache
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -13,10 +14,6 @@ import torch
 import benchmark as bench
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.metrics.stats import MetricPipeline
-from torchtitan.callbacks.sources.modelling_source import (
-    HeadModellingHook,
-    ModellingSource,
-)
 from torchtitan.components.loss import MTPLoss, _ce_gradient_scales
 from torchtitan.config import CompileConfig, load_document
 from torchtitan.config.build import prepare_document
@@ -44,6 +41,7 @@ METRICS = (
 )
 
 
+@cache
 def monitored_config():
     path = TASK / "gift/configs/experiments/gift_moe_debug_monitored.yaml"
     return prepare_document(load_document(str(path))[0]).trainer_config.callbacks[
@@ -72,28 +70,12 @@ def compare_stats(actual, expected):
 
 
 def native_gradients(raw, target, counts, cap, loss):
-    # Replay the stock output boundary so both CEs receive the same raw projection.
-    class PublicOutput(torch.nn.Module):
-        def forward(self, logits):
-            return apply_softcap(logits, cap)
-
-    captured = {}
-
-    def capture(_fqn, tensors, *, role, kind):
-        captured[role] = tensors[0].detach()
-
-    source = ModellingSource(monitored_config().sources["modelling"])
-    source.active = True
-    source._capture = capture
-    projection = PublicOutput()
-    hook = HeadModellingHook(source, "lm_head", ())
-    with projection.register_full_backward_hook(hook.backward):
-        public = projection(raw.detach().requires_grad_())
-        loss.reset_components()
-        loss._chunk_loss(
-            public, target, num_heads=2, valid_target_counts=counts
-        ).backward()
-    return public.detach(), captured["grad_output"], captured["grad_input"]
+    raw = raw.detach().requires_grad_()
+    public = apply_softcap(raw, cap)
+    loss.reset_components()
+    value = loss._chunk_loss(public, target, num_heads=2, valid_target_counts=counts)
+    dy, dz = torch.autograd.grad(value, (public, raw))
+    return public.detach(), dy, dz
 
 
 def gradient_difference(actual, native):
@@ -167,7 +149,9 @@ def explain_gradients(args, device):
     for cap in (0.0, 30.0):
         public, native_dy, native_dz = native_gradients(raw, target, counts, cap, loss)
         dz = raw.clone()
-        observed = ops.cuda_ce_with_stats(dz, target, scales, cap, main_rows=args.batch)
+        observed = ops.cuda_ce_observed(
+            dz, target, scales, cap, main_rows=args.batch, topk=20, stats=True
+        )
         assert observed is not None, "observed CE route was unavailable"
         observed_loss, _, y_stats, dy_stats = observed
         plain_dz = raw.clone()
@@ -215,13 +199,21 @@ def directions(raw, target, scales, cap, main_rows):
     dy = y.clone()
     ops.cuda_ce(dy, target, scales, 0.0)
     z = raw.clone()
-    result = ops.cuda_ce_with_stats(z, target, scales, cap, main_rows=main_rows)
+    result = ops.cuda_ce_observed(
+        z,
+        target,
+        scales,
+        cap,
+        main_rows=main_rows,
+        topk=20 if main_rows else 0,
+        stats=True,
+    )
     assert result is not None, "observed CE route was unavailable"
     loss, ids, y_stats, dy_stats = result
     assert torch.equal(loss.view(torch.int32), reference_loss.view(torch.int32))
     assert torch.equal(z.view(torch.int16), reference_gradient.view(torch.int16))
     if main_rows:
-        assert torch.equal(ids, y[:main_rows].topk(20, dim=-1).indices)
+        assert torch.equal(ids, y.topk(20, dim=-1).indices[:main_rows])
     else:
         assert ids is None
     return {
@@ -267,15 +259,22 @@ def compare_chunk(args, device):
     scales = _ce_gradient_scales(counts, 1.0 / args.batch, weights[1])
     cap = 30.0
     check = directions(raw, target, scales, cap, args.batch)
-    lut = ops.prepare_cuda_ce_topk_lut(cap, device)
+    softcap_cache = {}
     work = torch.empty_like(raw)
 
     def plain(x):
         return ops.cuda_ce(x, target, scales, cap)
 
     def observed(x):
-        return ops.cuda_ce_with_stats(
-            x, target, scales, cap, args.batch, softcap_lut=lut
+        return ops.cuda_ce_observed(
+            x,
+            target,
+            scales,
+            cap,
+            main_rows=args.batch,
+            topk=20,
+            stats=True,
+            softcap_cache=softcap_cache,
         )
 
     arms = {"control_a": plain, "control_b": plain, "observed": observed}

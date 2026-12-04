@@ -6,10 +6,14 @@ import pytest
 import torch
 from torch.nn.modules import module as module_hooks
 
+from torchtitan.distributed._lm_head_hooks import (
+    head_exposes_logits,
+    head_has_non_native_forward_pre_hooks,
+)
 from torchtitan.distributed.gfsdp import _param_group
+from torchtitan.distributed.gfsdp.fully_shard import GFSDPModule
 from torchtitan.distributed.gfsdp._common import TrainingState
 from torchtitan.distributed.gfsdp._direct_head_dw import (
-    _has_native_hooks,
     DirectHeadDw,
     has_native_head_forward,
     select_direct_head_dw,
@@ -184,18 +188,25 @@ def test_plain_unembedding_projects_raw_logits_through_module_call():
 def test_direct_projection_rejects_replacing_pre_hooks():
     head = Unembedding(Unembedding.Config(in_features=2, out_features=3))
     state = GFSDPState()
+
+    class ShardedHead(GFSDPModule, Unembedding):
+        def _get_fsdp_state(self):
+            return state
+
+    head.__class__ = ShardedHead
     head.register_forward_pre_hook(state._pre_forward, with_kwargs=True)
     head.register_forward_hook(state._post_forward)
-    assert _has_native_hooks(head, state)
+    assert not head_exposes_logits(head, allow_output_cast=True)
+    assert not head_has_non_native_forward_pre_hooks(head)
 
     def replace_input(module, args):
         return (args[0].clone(),)
 
     with head.register_forward_pre_hook(replace_input):
-        assert not _has_native_hooks(head, state)
+        assert head_has_non_native_forward_pre_hooks(head)
     with module_hooks.register_module_forward_pre_hook(replace_input):
-        assert not _has_native_hooks(head, state)
-    assert _has_native_hooks(head, state)
+        assert head_has_non_native_forward_pre_hooks(head)
+    assert not head_has_non_native_forward_pre_hooks(head)
 
 
 def test_direct_projection_accepts_only_the_native_local_forward_wrapper():

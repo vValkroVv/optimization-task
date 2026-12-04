@@ -34,25 +34,15 @@ def _fake_cuda_ce(logits, labels, gradient_scales, cap):
     return logits.new_empty(labels.shape, dtype=torch.float32)
 
 
-def _fake_cuda_ce_with_topk(
-    logits, labels, gradient_scales, cap, main_rows, softcap_lut
+def _fake_cuda_ce_observed(
+    logits, labels, gradient_scales, cap, main_rows, stats, softcap_lut
 ):
     return (
         _fake_cuda_ce(logits, labels, gradient_scales, cap),
-        logits.new_empty((main_rows, labels.shape[1], 20), dtype=torch.int64),
-    )
-
-
-def _fake_cuda_ce_with_stats(
-    logits, labels, gradient_scales, cap, main_rows, softcap_lut
-):
-    losses, ids = _fake_cuda_ce_with_topk(
-        logits, labels, gradient_scales, cap, main_rows, softcap_lut
-    )
-    return (
-        losses,
-        ids if main_rows else None,
-        logits.new_empty((2, 13), dtype=torch.float32),
+        logits.new_empty((main_rows, labels.shape[1], 20), dtype=torch.int64)
+        if main_rows
+        else None,
+        logits.new_empty((2, 13), dtype=torch.float32) if stats else None,
     )
 
 
@@ -85,10 +75,7 @@ def prepare_cuda_ce() -> None:
         )
         torch.library.register_fake("torchtitan::cuda_ce_consume", _fake_cuda_ce)
         torch.library.register_fake(
-            "torchtitan::cuda_ce_consume_with_topk", _fake_cuda_ce_with_topk
-        )
-        torch.library.register_fake(
-            "torchtitan::cuda_ce_consume_with_stats", _fake_cuda_ce_with_stats
+            "torchtitan::cuda_ce_consume_observed", _fake_cuda_ce_observed
         )
         torch.library.register_fake(
             "torchtitan::bf16_modelling_stats", _fake_bf16_modelling_stats
@@ -112,105 +99,91 @@ def cuda_ce(
     return torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
 
 
+def _stats_grid_fits(tensor: torch.Tensor) -> bool:
+    width = tensor.shape[-1]
+    return tensor.numel() // width * ((width - 1) // 16384 + 1) <= 2**31 - 1
+
+
 @torch.compiler.disable
-def prepare_cuda_ce_topk_lut(cap: float, device: torch.device) -> torch.Tensor | None:
-    """Build the eager BF16 map once for a monitored chunked loss invocation."""
-    if (
-        cap != 30.0
-        or device.type != "cuda"
-        or torch.version.git_version != _TOPK_TORCH_REVISION
-        or torch.cuda.get_device_capability(device) != (9, 0)
-    ):
-        return None
-
-    from torchtitan.models.common.regularization import apply_softcap
-
-    patterns = torch.arange(65536, device=device, dtype=torch.int32)
-    logits = patterns.to(torch.int16).view(torch.bfloat16)
-    return apply_softcap(logits, cap)
-
-
-def cuda_ce_with_topk(
+def cuda_ce_observed(
     logits: torch.Tensor,
     labels: torch.Tensor,
     gradient_scales: torch.Tensor,
     cap: float,
-    main_rows: int,
-    k: int,
     *,
-    softcap_lut: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Consume logits and return native-ordered top-20 for leading main rows.
-
-    An unsupported configuration returns None with the logits still available
-    for ordinary native capture.
-    """
-    # This vocabulary always uses the pinned ATen CUDA multi-block gather.
-    # CUDA topk does not promise stable tie positions across PyTorch revisions.
-    if (
-        k != 20
-        or cap not in (0.0, 30.0)
-        or torch.version.git_version != _TOPK_TORCH_REVISION
-        or not cuda_ce_supported(logits, labels)
-        or not 0 < main_rows <= labels.shape[0]
-        or labels.shape[1] == 0
-        or logits.shape[2] != 128256
-        or torch.cuda.get_device_capability(logits.device) != (9, 0)
-    ):
-        return None
-
-    prepare_cuda_ce()
-    if cap > 0 and softcap_lut is None:
-        softcap_lut = prepare_cuda_ce_topk_lut(cap, logits.device)
-    losses, ids = torch.ops.torchtitan.cuda_ce_consume_with_topk(
-        logits, labels, gradient_scales, cap, main_rows, softcap_lut
-    )
-    return (losses, ids) if losses is not None else None
-
-
-def cuda_ce_stats_supported(cap: float, device: torch.device, vocab: int) -> bool:
-    """Check the device and public softcap contract of the monitored CE path."""
-    return (
-        cap in (0.0, 30.0)
-        and vocab == 128256
-        and device.type == "cuda"
-        and torch.version.git_version == _TOPK_TORCH_REVISION
-        and torch.cuda.get_device_capability(device) == (9, 0)
-    )
-
-
-def cuda_ce_with_stats(
-    logits: torch.Tensor,
-    labels: torch.Tensor,
-    gradient_scales: torch.Tensor,
-    cap: float,
     main_rows: int = 0,
-    *,
-    softcap_lut: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor] | None:
-    """Consume logits and report stats for public BF16 output and its gradient.
+    topk: int = 0,
+    stats: bool = False,
+    softcap_cache: dict[tuple[float, torch.device], torch.Tensor] | None = None,
+) -> (
+    tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+    | None
+):
+    """Consume detached logits and return loss, ordered IDs and public BF16 statistics.
 
-    The gradient observation is before the softcap VJP. Both observations
-    include all folded rows. A positive main_rows also captures top-20 IDs.
-    Return None without changing logits when the ordered kernel cannot run.
+    Statistics include all folded rows, with the BF16 gradient measured before
+    the softcap VJP. IDs include only the leading main rows. The caller may
+    reuse the eager softcap table among chunks of one loss call on one stream.
+    Return None without changing logits when the input layout is unsupported.
     """
     if (
         not cuda_ce_supported(logits, labels)
-        or not cuda_ce_stats_supported(cap, logits.device, logits.shape[2])
-        or not 0 <= main_rows <= labels.shape[0]
         or labels.numel() == 0
+        or (stats and not _stats_grid_fits(logits))
     ):
         return None
+    if not 0 <= main_rows <= labels.shape[0] or not 0 <= topk <= logits.shape[-1]:
+        raise ValueError("Invalid main row count or top-k for CUDA CE observation")
+
+    from torchtitan.models.common.regularization import apply_softcap
+
+    # Only this combination uses the pinned ATen multi-block gather and its
+    # width-20 sorting network. The stock fallback preserves the full geometry.
+    capture_ids = topk > 0 and main_rows > 0
+    fused_topk = (
+        capture_ids
+        and topk == 20
+        and cap in (0.0, 30.0)
+        and logits.shape[-1] == 128256
+        and labels.numel() <= (2**31 - 1) // 8
+        and logits.data_ptr() % 16 == 0
+        and torch.version.git_version == _TOPK_TORCH_REVISION
+        and torch.cuda.get_device_capability(logits.device) == (9, 0)
+    )
+    lut = None
+    if cap > 0 and (stats or fused_topk):
+        key = cap, logits.device
+        lut = softcap_cache.get(key) if softcap_cache is not None else None
+        if lut is None:
+            patterns = torch.arange(65536, device=logits.device, dtype=torch.int32)
+            lut = apply_softcap(patterns.to(torch.int16).view(torch.bfloat16), cap)
+            if softcap_cache is not None:
+                softcap_cache[key] = lut
 
     prepare_cuda_ce()
-    if cap > 0 and softcap_lut is None:
-        softcap_lut = prepare_cuda_ce_topk_lut(cap, logits.device)
-    losses, ids, values = torch.ops.torchtitan.cuda_ce_consume_with_stats(
-        logits, labels, gradient_scales, cap, main_rows, softcap_lut
-    )
-    if losses is None:
-        return None
-    return losses, ids, values[0], values[1]
+    observe = torch.ops.torchtitan.cuda_ce_consume_observed
+    if fused_topk:
+        losses, ids, values = observe(
+            logits, labels, gradient_scales, cap, main_rows, stats, lut
+        )
+        if losses is not None:
+            return (
+                losses,
+                ids,
+                values[0] if stats else None,
+                values[1] if stats else None,
+            )
+
+    ids = None
+    if capture_ids:
+        scores = apply_softcap(logits, cap)
+        ids = scores.topk(topk, dim=-1).indices[:main_rows]
+        del scores
+    if stats:
+        losses, _, values = observe(logits, labels, gradient_scales, cap, 0, True, lut)
+        return losses, ids, values[0], values[1]
+    losses = torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
+    return losses, ids, None, None
 
 
 def bf16_modelling_stats_supported(tensor: torch.Tensor) -> bool:
@@ -222,10 +195,7 @@ def bf16_modelling_stats_supported(tensor: torch.Tensor) -> bool:
         and tensor.ndim > 0
         and tensor.numel() > 0
         and tensor.is_contiguous()
-        and (
-            tensor.numel() // tensor.shape[-1] * ((tensor.shape[-1] - 1) // 16384 + 1)
-            <= 2**31 - 1
-        )
+        and _stats_grid_fits(tensor)
         and torch.cuda.get_device_capability(tensor.device) == (9, 0)
     )
 

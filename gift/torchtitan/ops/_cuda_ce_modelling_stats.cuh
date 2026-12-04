@@ -104,9 +104,10 @@ __device__ void finish_ce_stats_part(
     }
 }
 
+template <bool use_lut>
 __global__ void collect_bf16_stats(
     const uint16_t* values, int64_t width, int64_t parts,
-    StatsCount* histogram, double* row_squares
+    StatsCount* histogram, double* row_squares, const uint16_t* lut
 ) {
     using Reduce = cub::BlockReduce<double, threads>;
     __shared__ typename Reduce::TempStorage reduce;
@@ -121,7 +122,8 @@ __global__ void collect_bf16_stats(
     auto* local_histogram = stats_shard(histogram);
     double squares = 0.0;
     for (int i = threadIdx.x; i < count; i += threads) {
-        const uint32_t bits = values[start + i];
+        const uint16_t raw = values[start + i];
+        const uint16_t bits = use_lut ? lut[raw] : raw;
         count_stats_value(bits, cache, local_histogram);
         const double value = stats_value(bits);
         squares += value * value;
@@ -275,6 +277,35 @@ struct ModellingStatsScratch {
 
     StatsCount* counts() {
         return reinterpret_cast<StatsCount*>(histogram.data_ptr<int64_t>());
+    }
+
+    CEStats ce_observation() {
+        auto* hist = counts();
+        auto* squares = row_squares.data_ptr<double>();
+        return {
+            hist, hist + stats_shards * stats_bins,
+            squares, squares + row_squares.size(1) * row_squares.size(2)
+        };
+    }
+
+    void collect(
+        cudaStream_t stream, int tensor, const at::Tensor& values, const uint16_t* lut = nullptr
+    ) {
+        const int64_t parts = row_squares.size(2);
+        const int64_t blocks = row_squares.size(1) * parts;
+        const auto* bits = reinterpret_cast<const uint16_t*>(values.data_ptr<c10::BFloat16>());
+        auto* histogram = counts() + tensor * stats_shards * stats_bins;
+        auto* squares = row_squares.data_ptr<double>() + tensor * blocks;
+        if (lut) {
+            collect_bf16_stats<true><<<blocks, threads, 0, stream>>>(
+                bits, values.size(-1), parts, histogram, squares, lut
+            );
+        } else {
+            collect_bf16_stats<false><<<blocks, threads, 0, stream>>>(
+                bits, values.size(-1), parts, histogram, squares, nullptr
+            );
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
     at::Tensor finish(cudaStream_t stream, int64_t width) {

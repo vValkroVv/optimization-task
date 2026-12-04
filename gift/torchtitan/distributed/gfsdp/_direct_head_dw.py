@@ -1,6 +1,5 @@
 """Write chunked LM-head gradients into the native GFSDP reduction buffer."""
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
@@ -8,7 +7,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from torchtitan.distributed._lm_head_hooks import (
-    has_only_native_gfsdp_hooks as _has_native_hooks,
+    HeadHooks,
+    head_exposes_logits,
+    head_has_non_native_forward_pre_hooks,
 )
 
 from ._common import TrainingState
@@ -194,8 +195,7 @@ def select_direct_head_dw(
     head: torch.nn.Module,
     chunks: list[torch.Tensor],
     *,
-    forward_observers: tuple[Callable, ...] = (),
-    backward_observer: Callable | None = None,
+    observed: HeadHooks = ((), ()),
 ) -> DirectHeadDw | None:
     """Prepare direct FP32 accumulation for an eligible, synchronized GFSDP head."""
     from torchtitan.models.common.embeddings.token_debeddings import Unembedding
@@ -230,12 +230,8 @@ def select_direct_head_dw(
         or state._modules != (head,)
         or not state._own_grad_buffer
         or len(groups) != 1
-        or not _has_native_hooks(
-            head,
-            state,
-            forward_observers=forward_observers,
-            backward_observer=backward_observer,
-        )
+        or head_has_non_native_forward_pre_hooks(head)
+        or head_exposes_logits(head, observed, allow_output_cast=True)
     ):
         return None
     (group,) = groups
