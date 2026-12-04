@@ -545,7 +545,7 @@ def make_head(weight, world, cap, device):
     return head
 
 
-def create_head_call(args, record, device, world, arm):
+def create_head_call(args, record, device, world, arm, *, wrap_call=None):
     from torchtitan.components import loss as loss_module
     from torchtitan.config import CompileConfig
     from torchtitan.models.common.embeddings import token_debeddings
@@ -605,6 +605,9 @@ def create_head_call(args, record, device, world, arm):
         else:
             value.backward()
         return value.detach()
+
+    if wrap_call is not None:
+        call = wrap_call(head, loss, call)
 
     def output():
         call(reset=True)
