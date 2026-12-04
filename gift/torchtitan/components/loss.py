@@ -25,7 +25,10 @@ from torchtitan.config.schema.components.loss import (
     MSELossConfig,
     MTPLossConfig,
 )
-from torchtitan.distributed._lm_head_hooks import head_has_non_native_forward_pre_hooks
+from torchtitan.distributed._lm_head_hooks import (
+    head_can_defer_softcap,
+    head_has_non_native_forward_pre_hooks,
+)
 from torchtitan.distributed.fsdp import (
     deferred_head_groups,
     get_fsdp_param_groups,
@@ -737,15 +740,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                         fp32.tiny <= softcap <= 1.0 / fp32.tiny
                         and "hidden_z_loss"
                         not in getattr(lm_head, "_aux_loss_kinds", ())
-                        # Native softcap runs before sharding casts its output.
-                        and not (
-                            fsdp_head is not None
-                            and torch.is_autocast_enabled(hidden_states.device.type)
-                            and torch.get_autocast_dtype(hidden_states.device.type)
-                            != torch.bfloat16
-                            and fsdp_head._get_fsdp_state()._mp_policy.output_dtype
-                            == torch.bfloat16
-                        )
+                        and head_can_defer_softcap(lm_head, hidden_states.device)
                     )
                 )
             ):

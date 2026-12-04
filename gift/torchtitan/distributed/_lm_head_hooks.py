@@ -79,3 +79,19 @@ def head_has_non_native_forward_pre_hooks(
     return len(hooks) != 1 or not same_module_hook(
         hooks[0], head._get_fsdp_state()._pre_forward
     )
+
+
+def head_can_defer_softcap(head: torch.nn.Module, device: torch.device) -> bool:
+    """Check whether an FSDP cast changes the precision of a BF16 head's softcap."""
+    if not isinstance(head, FSDPModule):
+        return True
+    policy = head._get_fsdp_state()._mp_policy
+    if policy.output_dtype != torch.bfloat16:
+        return True
+
+    # Native softcap sees the projection before the BF16 output cast. Autocast
+    # controls linear's precision except for FP64 inputs, which it leaves alone.
+    input_dtype = policy.param_dtype if policy.cast_forward_inputs else None
+    if input_dtype != torch.float64 and torch.is_autocast_enabled(device.type):
+        return torch.get_autocast_dtype(device.type) == torch.bfloat16
+    return input_dtype in (None, torch.bfloat16)

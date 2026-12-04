@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 # Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -220,9 +221,6 @@ class TestChunkedCELoss(unittest.TestCase):
 
     def test_cuda_ce_preserves_softcap_before_fsdp_output_cast(self) -> None:
         class CastingState:
-            _mp_policy = torch.distributed.fsdp.MixedPrecisionPolicy(
-                output_dtype=torch.bfloat16
-            )
             _state_ctx = SimpleNamespace(is_last_backward=True)
             _auto_reshard_after_forward = False
             _fsdp_param_groups = ()
@@ -232,6 +230,8 @@ class TestChunkedCELoss(unittest.TestCase):
                 pass
 
             def _pre_forward(self, module, args, kwargs):
+                if self._mp_policy.cast_forward_inputs and self._mp_policy.param_dtype:
+                    args = tuple(arg.to(self._mp_policy.param_dtype) for arg in args)
                 return args, kwargs
 
             def _post_forward(self, module, args, output):
@@ -268,24 +268,41 @@ class TestChunkedCELoss(unittest.TestCase):
             result.backward()
             return result, inputs.grad, head.weight.grad
 
-        with torch.autocast("cpu", dtype=torch.float16):
-            self.assertFalse(
-                torch.equal(
-                    head(hidden), apply_softcap(head(hidden, raw_logits=True), 3.0)
-                )
+        for use_autocast in (True, False):
+            state._mp_policy = torch.distributed.fsdp.MixedPrecisionPolicy(
+                param_dtype=None if use_autocast else torch.float16,
+                output_dtype=torch.bfloat16,
             )
-            reference = run(False)
-            with (
-                patch.object(torch.Tensor, "is_cuda", property(lambda tensor: True)),
-                patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
-                patch(
-                    "torchtitan.components.loss.prepare_cuda_ce",
-                    side_effect=AssertionError("CUDA CE would cap after the FSDP cast"),
-                ),
-            ):
-                actual = run(True)
-        for got, want in zip(actual, reference, strict=True):
-            torch.testing.assert_close(got, want, atol=0, rtol=0)
+            head.to(dtype=torch.float32 if use_autocast else torch.float16)
+            autocast = (
+                torch.autocast("cpu", dtype=torch.float16)
+                if use_autocast
+                else nullcontext()
+            )
+            with self.subTest(use_autocast=use_autocast), autocast:
+                self.assertFalse(
+                    torch.equal(
+                        head(hidden), apply_softcap(head(hidden, raw_logits=True), 3.0)
+                    )
+                )
+                reference = run(False)
+                with (
+                    patch.object(
+                        torch.Tensor, "is_cuda", property(lambda tensor: True)
+                    ),
+                    patch.object(
+                        torch.cuda, "get_device_capability", return_value=(9, 0)
+                    ),
+                    patch(
+                        "torchtitan.components.loss.prepare_cuda_ce",
+                        side_effect=AssertionError(
+                            "CUDA CE would cap after the FSDP cast"
+                        ),
+                    ),
+                ):
+                    actual = run(True)
+                for got, want in zip(actual, reference, strict=True):
+                    torch.testing.assert_close(got, want, atol=0, rtol=0)
 
     def test_cuda_ce_scales_use_mtp_weight_and_full_row_counts(self) -> None:
         token_losses = torch.ones((4, 3), requires_grad=True)
