@@ -53,7 +53,13 @@ def _simulate_cuda_ce(logits, labels, scales, cap, main_rows, *, softcap_lut):
 
 
 def _run(
-    cap, enabled, *, external_pre_hook=False, hidden_z_loss=False, monitoring=True
+    cap,
+    enabled,
+    *,
+    external_pre_hook=False,
+    weight_hook=False,
+    hidden_z_loss=False,
+    monitoring=True,
 ):
     head = Unembedding.Config(in_features=4, out_features=32, logit_softcap=cap).build()
     head.to(torch.bfloat16)
@@ -107,6 +113,15 @@ def _run(
             forward_handle = module.register_forward_hook(keep_output)
 
         pre_handle = head.register_forward_pre_hook(install_output_hook)
+    if weight_hook:
+
+        def install_from_backward(grad):
+            parameter_handle.remove()
+            head.register_forward_hook(
+                lambda module, args, output: saved_logits.append(output.detach())
+            )
+
+        parameter_handle = head.weight.register_hook(install_from_backward)
 
     rng = torch.Generator().manual_seed(7)
     hidden = torch.randn(
@@ -159,13 +174,16 @@ def _emulate_cuda_device(monkeypatch):
         (30.0, "observe"),
         (30.0, "decline"),
         (0.0, "external"),
+        (0.0, "weight_hook"),
         (0.0, "hidden_z"),
         (30.0, "hidden_z"),
     ],
 )
 def test_head_observation_matches_the_public_hooks(monkeypatch, cap, route):
     kwargs = dict(
-        external_pre_hook=route == "external", hidden_z_loss=route == "hidden_z"
+        external_pre_hook=route == "external",
+        weight_hook=route == "weight_hook",
+        hidden_z_loss=route == "hidden_z",
     )
     reference = _run(cap, False, **kwargs)
     _emulate_cuda_device(monkeypatch)
@@ -177,7 +195,9 @@ def test_head_observation_matches_the_public_hooks(monkeypatch, cap, route):
 
     monkeypatch.setattr(loss_module, "cuda_ce_with_stats", fake)
     result = _run(cap, True, **kwargs)
-    native_hooks = route == "external" or route == "hidden_z" and cap > 0.0
+    native_hooks = (
+        route in ("external", "weight_hook") or route == "hidden_z" and cap > 0.0
+    )
     assert observed == ([] if native_hooks else [2, 2])
     assert result[-1] == ([4, 4] if native_hooks else [2, 2])
     for actual, expected in zip(result[:4], reference[:4]):
@@ -189,7 +209,7 @@ def test_head_observation_matches_the_public_hooks(monkeypatch, cap, route):
         expected, expected_pending = reference[4][name]
         torch.testing.assert_close(actual, expected)
         assert pending == expected_pending
-    if route == "external":
+    if route in ("external", "weight_hook"):
         assert len(result[5]) == len(reference[5]) == 1
         torch.testing.assert_close(result[5][0], reference[5][0])
 

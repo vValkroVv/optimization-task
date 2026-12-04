@@ -512,6 +512,23 @@ def _is_plain_fsdp(module: nn.Module) -> bool:
     return isinstance(module, FSDPModule) and not isinstance(module, GFSDPModule)
 
 
+def _head_has_parameter_hooks(head: nn.Module) -> bool:
+    # Arbitrary parameter hooks can install module observers during the first
+    # backward. Use native projection and CE for the entire multi-chunk call.
+    parameters = list(head.parameters(recurse=False))
+    if isinstance(head, FSDPModule):
+        parameters.extend(
+            getattr(param, "unsharded_param", None)
+            for group in get_fsdp_param_groups(head, initialize=False)
+            for param in group.fsdp_params
+        )
+    return any(
+        param is not None
+        and (param._backward_hooks or param._post_accumulate_grad_hooks)
+        for param in parameters
+    )
+
+
 def _stock_head_observers(
     head: nn.Module,
 ) -> tuple["HeadTopKHook | None", "HeadModellingHook | None"]:
@@ -852,6 +869,7 @@ class ChunkedCELoss(CrossEntropyLoss):
             if (
                 head_type in (Linear, Unembedding)
                 and has_native_head_forward(lm_head, head_type)
+                and (len(label_chunks) == 1 or not _head_has_parameter_hooks(lm_head))
                 and not head_has_non_native_forward_pre_hooks(
                     lm_head, allow_hidden_z_loss_input=softcap == 0.0
                 )
