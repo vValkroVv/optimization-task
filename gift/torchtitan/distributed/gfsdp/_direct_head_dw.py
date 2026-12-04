@@ -1,11 +1,15 @@
 """Write chunked LM-head gradients into the native GFSDP reduction buffer."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch.nn.modules import module as module_hooks
+
+from torchtitan.distributed._lm_head_hooks import (
+    has_only_native_gfsdp_hooks as _has_native_hooks,
+)
 
 from ._common import TrainingState
 from ._direct_head_dw_writer import _LtPlan, HeadDwWriter
@@ -13,21 +17,6 @@ from ._direct_head_dw_writer import _LtPlan, HeadDwWriter
 if TYPE_CHECKING:
     from ._param import GFSDPParam
     from ._param_group import GFSDPBufferContext, GFSDPParamGroup
-    from ._state import GFSDPState
-
-
-def _has_native_hooks(head: torch.nn.Module, state: "GFSDPState") -> bool:
-    # Hooks can change the planned input or add a gradient through the weight.
-    return (
-        tuple(head._forward_pre_hooks.values()) == (state._pre_forward,)
-        and tuple(head._forward_hooks.values()) == (state._post_forward,)
-        and not head._backward_pre_hooks
-        and not head._backward_hooks
-        and not module_hooks._global_forward_pre_hooks
-        and not module_hooks._global_forward_hooks
-        and not module_hooks._global_backward_pre_hooks
-        and not module_hooks._global_backward_hooks
-    )
 
 
 def has_native_head_forward(
@@ -202,7 +191,11 @@ class _DirectHeadLinear(torch.autograd.Function):
 
 
 def select_direct_head_dw(
-    head: torch.nn.Module, chunks: list[torch.Tensor]
+    head: torch.nn.Module,
+    chunks: list[torch.Tensor],
+    *,
+    forward_observers: tuple[Callable, ...] = (),
+    backward_observer: Callable | None = None,
 ) -> DirectHeadDw | None:
     """Prepare direct FP32 accumulation for an eligible, synchronized GFSDP head."""
     from torchtitan.models.common.embeddings.token_debeddings import Unembedding
@@ -237,7 +230,12 @@ def select_direct_head_dw(
         or state._modules != (head,)
         or not state._own_grad_buffer
         or len(groups) != 1
-        or not _has_native_hooks(head, state)
+        or not _has_native_hooks(
+            head,
+            state,
+            forward_observers=forward_observers,
+            backward_observer=backward_observer,
+        )
     ):
         return None
     (group,) = groups

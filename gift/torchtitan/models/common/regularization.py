@@ -282,6 +282,9 @@ def attach_hidden_z_loss(
         )
         return (spliced,) + args[1:]
 
+    # The cap-zero LM-head CE path can reuse logits with this input-only hook.
+    # Compare the live callable by identity, independent of its handle lifetime.
+    module._hidden_z_loss_input_hook = _pre_hook
     return module.register_forward_pre_hook(_pre_hook)
 
 

@@ -1,4 +1,6 @@
 from collections import deque
+from collections.abc import Callable
+from contextlib import contextmanager
 import re
 import time
 
@@ -99,14 +101,25 @@ class TrainerSource(MonitorSource):
             return
         self.close()
         pattern = re.compile(self.config.logits_module_pattern)
-        self._logits_hooked = False
-        for model_part in state.model_parts:
-            for module_name, module in model_part.named_modules():
-                if module_name and pattern.search(canonical_fqn(module_name)):
-                    self._handles.append(
-                        module.register_forward_hook(self._logits_hook)
-                    )
-                    self._logits_hooked = True
+        targets = [
+            module
+            for model_part in state.model_parts
+            for module_name, module in model_part.named_modules()
+            if module_name and pattern.search(canonical_fqn(module_name))
+        ]
+        self._logits_hooked = bool(targets)
+        hook: Callable[..., None] = self._logits_hook
+        if (
+            type(self) is TrainerSource
+            and len(targets) == 1
+            and all(
+                getattr(state.parallel_dims, axis, None) == 1
+                for axis in ("pp", "cp", "tp")
+            )
+        ):
+            hook = HeadTopKHook(self)
+        for module in targets:
+            self._handles.append(module.register_forward_hook(hook))
         if not self._logits_hooked and not state.parallel_dims.pp_enabled:
             raise ValueError(
                 f"TrainerSource: topk_accuracy is configured but no module "
@@ -128,14 +141,18 @@ class TrainerSource(MonitorSource):
         self._counts = None
 
     def _logits_hook(self, module: nn.Module, inputs: tuple, output: object) -> None:
-        if in_metadata_probe():
-            return
         del module, inputs
-        if not self.active or torch.compiler.is_compiling() or self._is_recompute():
-            return
-        if isinstance(output, (torch.Tensor, DTensor)):
+        if self._should_capture_topk() and isinstance(output, (torch.Tensor, DTensor)):
             with torch.no_grad():
                 self._topk_chunks.append(self._global_topk_ids(output))
+
+    def _should_capture_topk(self) -> bool:
+        return (
+            self.active
+            and not in_metadata_probe()
+            and not torch.compiler.is_compiling()
+            and not self._is_recompute()
+        )
 
     def _global_topk_ids(self, logits: torch.Tensor) -> torch.Tensor:
         """Top-k vocab ids per position; merges vocab shards under loss parallel."""
@@ -499,3 +516,34 @@ class TrainerSource(MonitorSource):
                 metrics=[MetricConfig(name=metric_name)],
             )
         )
+
+
+class HeadTopKHook:
+    """The stock accuracy hook can take compact IDs from the consuming loss."""
+
+    def __init__(self, source: TrainerSource) -> None:
+        self.source = source
+        self.deferred = False
+
+    @property
+    def k(self) -> int:
+        return self.source._ks[-1]
+
+    def should_capture(self) -> bool:
+        return not self.deferred and self.source._should_capture_topk()
+
+    @contextmanager
+    def defer(self):
+        previous = self.deferred
+        self.deferred = True
+        try:
+            yield
+        finally:
+            self.deferred = previous
+
+    def __call__(self, module: nn.Module, inputs: tuple, output: object) -> None:
+        if not self.deferred:
+            self.source._logits_hook(module, inputs, output)
+
+    def emit(self, ids: torch.Tensor) -> None:
+        self.source._topk_chunks.append(ids)

@@ -1,6 +1,7 @@
 import math
 import operator
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import reduce
 from typing import Any, NamedTuple, TypeAlias, TypeVar
@@ -29,6 +30,7 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
     MetricConfig,
     MetricStepConfig,
     ReduceConfig,
+    ReduceMode,
     ReduceStageConfig,
     StatOpConfig,
     StatOpName,
@@ -90,6 +92,24 @@ class _CaptureKind(StrEnum):
 
     activation = "activation"
     gradient = "gradient"
+
+
+# One slot per local statistic returned by the CUDA kernels.
+_HEAD_STATS = (
+    ("min", (StatOpConfig(op="min"),)),
+    ("max", (StatOpConfig(op="max"),)),
+    ("amax", (StatOpConfig(op="abs_max"),)),
+    ("mean", (StatOpConfig(op="mean"),)),
+    ("amean", (StatOpConfig(op="abs"), StatOpConfig(op="mean"))),
+    ("rms", (StatOpConfig(op="rms"),)),
+    ("l2norm", (StatOpConfig(op="norm", dim=-1), StatOpConfig(op="mean"))),
+    ("std", (StatOpConfig(op="std"),)),
+    ("kurtosis", (StatOpConfig(op="kurtosis"),)),
+    ("zero_ratio", (StatOpConfig(op="zero_ratio"),)),
+    ("finite_ratio", (StatOpConfig(op="finite_ratio"),)),
+    ("actabs_gt_1000", (StatOpConfig(op="actabs", threshold=1000.0),)),
+    ("actrel_gt_100", (StatOpConfig(op="actrel", threshold=100.0),)),
+)
 
 
 # Batch statistics are pooled over the loss mesh (data + context ranks).
@@ -455,6 +475,7 @@ class ModellingSource(MonitorSource):
         self._clip_targets: list[tuple[str, nn.Module]] = []
         self._clip_accum: dict[str, torch.Tensor] = {}
         self._partial_units_warned: set[str] = set()
+        self._allow_head_observation = False
 
     def fit_start(self, state: ObserverState) -> None:
         units = iter_moe_monitor_units(state.model_parts)
@@ -471,6 +492,9 @@ class ModellingSource(MonitorSource):
                 candidates.append((fqn, module))
         kept = self._filter_fqns([fqn for fqn, _ in candidates], "modules")
         self._targets = [(fqn, module) for fqn, module in candidates if fqn in kept]
+        self._allow_head_observation = type(self) is ModellingSource and all(
+            getattr(state.parallel_dims, axis, None) == 1 for axis in ("pp", "cp", "tp")
+        )
         self._clip_targets = []
         if self.config.capture_swiglu_clips:
             self._clip_targets = self._resolve_clip_targets()
@@ -482,14 +506,31 @@ class ModellingSource(MonitorSource):
     def _attach_hooks(self) -> None:
         """Register the module hooks."""
         for fqn, module in self._targets:
-            if self.config.capture_forward or self.config.capture_inputs:
-                self._handles.append(
-                    module.register_forward_hook(self._forward_hook(fqn))
-                )
-            if self.config.capture_backward or self.config.capture_grad_inputs:
-                self._handles.append(
-                    module.register_full_backward_hook(self._backward_hook(fqn))
-                )
+            capture_forward = self.config.capture_forward or self.config.capture_inputs
+            capture_backward = (
+                self.config.capture_backward or self.config.capture_grad_inputs
+            )
+            plan = (
+                self._head_stats_plan()
+                if self._allow_head_observation and fqn.rsplit(".", 1)[-1] == "lm_head"
+                else ()
+            )
+            if plan and (capture_forward or capture_backward):
+                hook = HeadModellingHook(self, fqn, plan)
+                self._handles.append(module.register_forward_hook(hook))
+                if capture_backward:
+                    self._handles.append(
+                        module.register_full_backward_hook(hook.backward)
+                    )
+            else:
+                if capture_forward:
+                    self._handles.append(
+                        module.register_forward_hook(self._forward_hook(fqn))
+                    )
+                if capture_backward:
+                    self._handles.append(
+                        module.register_full_backward_hook(self._backward_hook(fqn))
+                    )
         if self.config.moe.needs_router:
             for unit in self._units:
                 pre_hook, router_hook = self._router_hooks(unit)
@@ -611,6 +652,29 @@ class ModellingSource(MonitorSource):
                         )
                     )
 
+    def _head_stats_plan(self) -> tuple:
+        if self._axes.names != ("batch", "sequence", "hidden"):
+            return ()
+        by_name = {
+            name: (index, stats) for index, (name, stats) in enumerate(_HEAD_STATS)
+        }
+        plan = []
+        for metric in self.config.metrics:
+            entry = by_name.get(metric.name)
+            if entry is None or metric.reduce.mode != ReduceMode.online:
+                return ()
+            index, stats = entry
+            steps = metric.effective_steps()
+            if tuple(step.stat for step in steps[: len(stats)]) != stats or any(
+                step.kind != MetricStepKind.reduce for step in steps[len(stats) :]
+            ):
+                return ()
+            pending = tuple(
+                step.reduce for step in steps[len(stats) :] if step.reduce is not None
+            )
+            plan.append((index, metric, pending))
+        return tuple(plan)
+
     def _forward_hook(self, fqn: str):
         def hook(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
             if in_metadata_probe():
@@ -656,11 +720,7 @@ class ModellingSource(MonitorSource):
         Captures accumulate (a module may run several times per batch) and are
         combined into one record per tag when the batch ends.
         """
-        tag_prefix = (
-            "activations"
-            if kind == _CaptureKind.activation
-            else "activations_gradients"
-        )
+        tag_prefix = self._capture_prefix(kind)
         for suffix, tensor in self._iter_capture_tensors(tensors, role):
             self._record(
                 Sample(
@@ -673,6 +733,14 @@ class ModellingSource(MonitorSource):
             )
             if self.config.output == CaptureOutput.first_tensor:
                 return
+
+    @staticmethod
+    def _capture_prefix(kind: _CaptureKind) -> str:
+        return (
+            "activations"
+            if kind == _CaptureKind.activation
+            else "activations_gradients"
+        )
 
     @staticmethod
     def _iter_capture_tensors(
@@ -1156,3 +1224,123 @@ class ModellingSource(MonitorSource):
                     for name in packed_names
                 )
             spreads.append((prefixes, norms))
+
+
+class HeadModellingHook:
+    """Stock modelling callable on the head, also used with native module hooks."""
+
+    def __init__(self, source: ModellingSource, fqn: str, plan: tuple) -> None:
+        self.source = source
+        self.fqn = fqn
+        self.plan = plan
+        self._forward_hook = source._forward_hook(fqn)
+        self._backward_hook = source._backward_hook(fqn)
+        self.deferred = False
+        self.projection: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def should_capture(self) -> bool:
+        return (
+            not self.deferred
+            and self.source.active
+            and not in_metadata_probe()
+            and not torch.compiler.is_compiling()
+            and not self.source._is_recompute()
+        )
+
+    @contextmanager
+    def defer(self):
+        previous = self.deferred, self.projection
+        self.deferred = True
+        self.projection = None
+        try:
+            yield
+        finally:
+            self.deferred, self.projection = previous
+
+    def __call__(self, module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+        if self.deferred:
+            self.projection = (inputs[0], output)
+        else:
+            self._forward_hook(module, inputs, output)
+
+    def backward(
+        self, module: nn.Module, grad_input: tuple, grad_output: tuple
+    ) -> None:
+        if not self.deferred:
+            self._backward_hook(module, grad_input, grad_output)
+
+    def _capture_ready(
+        self, role: str, kind: _CaptureKind, values: torch.Tensor, numel: int
+    ) -> None:
+        prefix = self.source._capture_prefix(kind)
+        for index, metric, pending in self.plan:
+            self.source._accumulate(
+                f"{prefix}_{metric.name}/{self.fqn}_{role}.0",
+                metric,
+                values[index],
+                float(numel),
+                pending,
+            )
+
+    def _capture_hidden(
+        self, role: str, kind: _CaptureKind, tensor: torch.Tensor
+    ) -> None:
+        from torchtitan.ops.cuda_ce import (
+            bf16_modelling_stats,
+            bf16_modelling_stats_supported,
+        )
+
+        if bf16_modelling_stats_supported(tensor):
+            values = bf16_modelling_stats(tensor.detach())
+            self._capture_ready(role, kind, values, tensor.numel())
+        else:
+            self.source._capture(self.fqn, tensor, role=role, kind=kind)
+
+    def capture_forward(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        output_stats: torch.Tensor | None,
+    ) -> None:
+        kind = _CaptureKind.activation
+        if self.source.config.capture_inputs:
+            self._capture_hidden("input", kind, hidden)
+        if self.source.config.capture_forward:
+            if output_stats is None:
+                self.source._capture(self.fqn, logits, role="output", kind=kind)
+            else:
+                self._capture_ready("output", kind, output_stats, logits.numel())
+
+    def capture_backward(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        grad_output_stats: torch.Tensor | None,
+    ) -> None:
+        config = self.source.config
+        if not (config.capture_grad_inputs or config.capture_backward):
+            return
+        kind = _CaptureKind.gradient
+        numel = logits.numel()
+        grad_output = None
+
+        def capture_output(grad):
+            nonlocal grad_output
+            grad_output = grad
+
+        def capture_input(grad):
+            if config.capture_grad_inputs:
+                self._capture_hidden("grad_input", kind, grad)
+            if config.capture_backward:
+                if grad_output_stats is not None:
+                    self._capture_ready("grad_output", kind, grad_output_stats, numel)
+                elif grad_output is not None:
+                    self.source._capture(
+                        self.fqn, grad_output, role="grad_output", kind=kind
+                    )
+
+        if config.capture_backward and grad_output_stats is None:
+            logits.register_hook(capture_output)
+        # The positional input from the module hook sits after native sharding
+        # pre-hooks. Its gradient is the full module hook's grad_input.
+        hidden.register_hook(capture_input)
