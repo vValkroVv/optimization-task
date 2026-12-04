@@ -239,30 +239,12 @@ def main() -> None:
         if any(item != fixture_fingerprints for item in all_fingerprints):
             raise RuntimeError("Fixture fingerprints differ across ranks")
 
-        original_mtp_loss = loss_module.MTPLoss
-        captured_losses = []
-
-        def capture_mtp_loss(*call_args, **call_kwargs):
-            loss = original_mtp_loss(*call_args, **call_kwargs)
-            captured_losses.append(loss)
-            return loss
-
-        # Preserve the helper's public construction path while retaining its
-        # real MTPLoss instance for callback state and untimed route counting.
-        capture_mtp_loss.Config = original_mtp_loss.Config
-        capture_mtp_loss._shift_labels = original_mtp_loss._shift_labels
-        loss_module.MTPLoss = capture_mtp_loss
-        try:
-            head, base_call, _output = bench.create_head_call(
-                args, record, device, world, "cuda"
-            )
-        finally:
-            loss_module.MTPLoss = original_mtp_loss
-        if len(captured_losses) != 1:
-            raise RuntimeError(f"Expected one MTPLoss instance, got {len(captured_losses)}")
-        loss = captured_losses[0]
+        head, base_call, _output = bench.create_head_call(
+            args, record, device, world, "cuda"
+        )
         call_closure = inspect.getclosurevars(base_call).nonlocals
         hidden = call_closure["h"]
+        loss = call_closure["loss"]
         active_step = 10
         call_step = 11 if args.arm == "idle" else active_step
         if args.arm in MONITORED_ARMS:
@@ -484,8 +466,8 @@ def main() -> None:
         dw = head.weight.grad
         if dw is None:
             raise RuntimeError("The GIFT head did not produce an accumulated dW")
-        if isinstance(dw, DTensor):
-            dw = dw.to_local()
+        # GFSDP may expose its RaggedShardDTensor rather than torch DTensor.
+        dw = dw.to_local()
         if hidden.grad is None:
             raise RuntimeError("The GIFT head did not produce dHidden")
         values = {
@@ -508,13 +490,11 @@ def main() -> None:
             if isinstance(value, torch.Tensor) and value.ndim == 0
         }
 
-        source_paths = {
-            "loss": Path(loss_module.__file__).resolve(),
-            "trainer_source": Path(trainer_source.__file__).resolve(),
-        }
+        source_paths = {"loss": Path(loss_module.__file__).resolve()}
         if monitor is not None:
             from torchtitan.callbacks.sources import modelling_source
 
+            source_paths["trainer_source"] = Path(trainer_source.__file__).resolve()
             source_paths["modelling_source"] = Path(modelling_source.__file__).resolve()
         source_hashes = {name: sha256_file(path) for name, path in source_paths.items()}
 
