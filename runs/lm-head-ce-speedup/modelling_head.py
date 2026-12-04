@@ -467,7 +467,8 @@ def main() -> None:
         if dw is None:
             raise RuntimeError("The GIFT head did not produce an accumulated dW")
         # GFSDP may expose its RaggedShardDTensor rather than torch DTensor.
-        dw = dw.to_local()
+        with torch.no_grad():
+            dw = dw.to_local()
         if hidden.grad is None:
             raise RuntimeError("The GIFT head did not produce dHidden")
         values = {
