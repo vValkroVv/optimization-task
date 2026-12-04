@@ -2,6 +2,52 @@
 
 Last updated on 3 December 2026. This log covers GIFT [!254 at `eef663e43`](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/eef663e43) and [!217 at `6d310ff2d`](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/6d310ff2d). Both descend from `a1cf6bf8d`. The three-way comparison found 11 conflict regions in `torchtitan/components/loss.py`. The H100 image uses PyTorch `2.15.0.dev20260822+cu130` at `8b353065`. Local CPU/Gloo checks used PyTorch 2.14.1 at `5c488690`. [Image pin](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/blob/eef663e43/gift_docker/pyproject.toml#L70) · [Earlier isolated controls](lm-head-mtp.md#full-isolated-head-on-eight-h100s)
 
+## LM-head monitoring experiment
+
+The experiment is on the independent task branch `lm-head-ce-monitoring`. Task commit `1a2ff9f13` contains the GIFT files from `vkropotin/lm-head-ce-speedup` at `eef663e43` as ordinary tracked files.
+
+In the original integration a stock accuracy hook makes the loss keep logits for an external reader. Adding a modelling backward hook also requires access to the gradient at the public head output. Both can now consume values from CUDA CE before it overwrites the logits. Other layers keep their usual hooks.
+
+```mermaid
+flowchart TD
+    head{"Who needs the LM-head output on this step?"}
+    head -->|"No active monitor"| plain["Regular CUDA CE"]
+    head -->|"Stock accuracy or modelling"| fast["CUDA CE with observations"]
+    head -->|"Custom hook needs the tensor"| native["Run native CE and hooks in order"]
+    fast -->|"Main rows"| accuracy["TrainerSource counts top-1, top-5 and top-20"]
+    fast -->|"All rows, including MTP"| modelling["ModellingSource records the statistics"]
+```
+
+This route covers BF16, vocabulary 128,256, cap 0 or 30, and the pinned SM90 implementation with PP/CP/TP all at one. Unsupported layouts and metric definitions use the existing observation path. The ordinary [GIFT 3.5 700B](../../gift/configs/experiments/gift_3_5_700b.yaml) and [GIFT 4 700B](../../gift/configs/experiments/gift_4_700b.yaml) presets enable neither head observer. The [monitored preset](../../gift/configs/presets/callbacks/monitored.yaml) requests both every tenth step.
+
+For modelling, each head invocation observes four tensors: input, output after softcap, gradient of the input and gradient of the output before the softcap derivative. Ignored positions remain in those tensors. Each contributes `min`, `max`, `amax`, `mean`, `amean`, `rms`, `l2norm`, `std`, `kurtosis`, `zero_ratio`, `finite_ratio`, `actabs_gt_1000` and `actrel_gt_100`. The two output vectors come from CE. A separate GPU reduction reads the input and its actual gradient. The relative threshold uses counts of BF16 values. Mean row L2 also needs the sum of squares per row. The plain CE specialization allocates no statistics buffers.
+
+### Whole LM-head replay on eight H100s
+
+Each cell gives the median milliseconds for two independent runs, then the maximum GIFT total GiB on any rank. Each run has five warmups and ten timed forward/backward calls. Time includes the real monitoring callback when enabled. The ordinary and idle controls use the same CUDA CE. The stock-hook column uses the public hook path, with an additional no-op hook to select native CE. All arms ran in separate processes on the same eight H100s with identical inputs. [Replay](../../runs/lm-head-ce-speedup/modelling_head.py) · [Run order and command](../../runs/lm-head-ce-speedup/run_modelling.sh)
+
+| Head | Monitoring off | Between captures | Stock hooks, capturing | CUDA CE, capturing |
+| --- | ---: | ---: | ---: | ---: |
+| 100B, B2/S4096/D4096 | 92.6, 93.2 / 7.167 | 93.0, 93.9 / 7.167 | 760.1, 759.8 / 13.042 | 124.3, 124.6 / 7.171 |
+| 700B, B3/S4096/D7168 | 228.3, 230.6 / 11.347 | 229.3, 228.4 / 11.347 | 1242.1, 1242.8 / 19.427 | 277.9, 278.9 / 11.350 |
+
+With modelling and accuracy active, each of the eight chunks ran the observed CE. Each head call still performed one all-gather and one reduce-scatter. The four-MiB increase over the plain arm is the difference in measured total peak. These figures apply to the isolated head with GFSDP2, cap 30, MTP1 and compilation of the loss. Modelling other layers can also open an eager execution window. Whole-training-step time and peak remain unmeasured.
+
+Across all eight ranks and both repetitions, the complete loss, BF16 hidden gradient and accumulated FP32 weight-gradient shard matched the unmodified GIFT snapshot byte for byte. The original snapshot ran the same head and inputs with monitoring switched off. The candidate’s plain, idle and capturing arms all matched it. Sorted top-20 IDs for every main token, including ties, and all three accuracy metrics matched stock hooks. All 52 modelling tags were present. Against stock native CE, 49/52 values matched exactly for 100B and 48/52 for 700B. Both differed in mean input gradient and in mean and mean absolute output gradient. The additional 700B difference was input-gradient kurtosis (absolute difference `1.49e-8`). All remaining differences were below `1e-15`. [Machine-readable measurements](../../runs/lm-head-ce-speedup/modelling-results.json)
+
+A separate gradient check applied both reducers to the same BF16 tensors. All 13 values matched on both native and CUDA gradients for both shapes at cap 0 and cap 30. The two CE paths already produced different gradients before statistics were taken. At cap 30, the raw projection gradient differed in 17,376 of 262,668,288 elements for 100B and 31,779 of 394,002,432 for 700B, with maximum absolute error `1.46e-11` in either case. Observed and unobserved CUDA CE returned identical token losses and raw projection gradients for all four cases. For cap 30, the per-element public-gradient comparison replays cap-zero CE on the public capped logits. The emitted public-gradient statistics and the actual raw projection gradient are measured directly. [Gradient comparison](../../runs/lm-head-ce-speedup/modelling_probe.py)
+
+### Ready-logits measurements
+
+One H100, BF16, vocabulary 128,256, cap 30, last of eight chunks, main + MTP1. Targets use real `data-002` rows from the production tokenizer. Hidden states and weights use seed 2048. Each median covers ten timed calls after four warmups with rotating arm order. Both controls run the same ordinary CUDA CE. The observed arm returns the 26 output/gradient scalars and the ordered main-row top-20. Input/grad-input statistics and projections are outside this timing.
+
+| Logical head | Chunk (batch × sequence × vocabulary) | Plain A / B, ms | Observed, ms | GIFT total peak, plain / observed |
+| --- | --- | ---: | ---: | ---: |
+| 100B | 4 × 512 × 128,256 | 0.754 / 0.751 | 4.884 | 2.177 / 2.177 GiB |
+| 700B | 6 × 512 × 128,256 | 1.115 / 1.109 | 7.267 | 2.911 / 2.911 GiB |
+
+All token losses and raw-logit gradient elements matched plain CUDA CE bitwise. All main-row IDs matched native sorted top-20. Each of the 13 forward scalars matched GIFT's metric pipeline on eager BF16 capped logits. The 13 backward scalars matched the pipeline on a reference BF16 CE gradient at those public logits. The histogram implementation uses 16 shards, or 8 MiB per tensor, plus row and finalization scratch. The allocator reused available memory in the measured ready-logits arm. [Probe](../../runs/lm-head-ce-speedup/modelling_probe.py)
+
 ## Decision and work log
 
 | Date | State | Record |
