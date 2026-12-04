@@ -509,28 +509,23 @@ class ModellingSource(MonitorSource):
         capture_backward = (
             self.config.capture_backward or self.config.capture_grad_inputs
         )
-        plan = self._head_stats_plan() if self._allow_head_observation else ()
+        plan = (
+            self._head_stats_plan()
+            if self._allow_head_observation and (capture_forward or capture_backward)
+            else ()
+        )
         for fqn, module in self._targets:
-            if (
-                plan
-                and fqn.rsplit(".", 1)[-1] == "lm_head"
-                and (capture_forward or capture_backward)
-            ):
-                hook = HeadModellingHook(self, fqn, plan)
+            head = (
+                HeadModellingHook(self, fqn, plan)
+                if plan and fqn.rsplit(".", 1)[-1] == "lm_head"
+                else None
+            )
+            if capture_forward or (head is not None and capture_backward):
+                hook = self._forward_hook(fqn) if head is None else head
                 self._handles.append(module.register_forward_hook(hook))
-                if capture_backward:
-                    self._handles.append(
-                        module.register_full_backward_hook(hook.backward)
-                    )
-                continue
-            if capture_forward:
-                self._handles.append(
-                    module.register_forward_hook(self._forward_hook(fqn))
-                )
             if capture_backward:
-                self._handles.append(
-                    module.register_full_backward_hook(self._backward_hook(fqn))
-                )
+                hook = self._backward_hook(fqn) if head is None else head.backward
+                self._handles.append(module.register_full_backward_hook(hook))
         if self.config.moe.needs_router:
             for unit in self._units:
                 pre_hook, router_hook = self._router_hooks(unit)
