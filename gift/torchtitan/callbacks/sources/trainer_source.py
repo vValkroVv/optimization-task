@@ -111,9 +111,15 @@ class TrainerSource(MonitorSource):
         if (
             type(self) is TrainerSource
             and len(targets) == 1
-            and all(
-                getattr(state.parallel_dims, axis, None) == 1
-                for axis in ("pp", "cp", "tp")
+            and (
+                all(
+                    getattr(state.parallel_dims, axis, None) == 1
+                    for axis in ("pp", "cp", "tp")
+                )
+                or (
+                    getattr(state.parallel_dims, "tp_enabled", False)
+                    and state.parallel_dims.cp == 1
+                )
             )
         ):
             hook = HeadTopKHook(self)
@@ -209,14 +215,8 @@ class TrainerSource(MonitorSource):
                     # positions ride beside the labels as [B, 2, S]
                     # (MTPLoss.pack_targets); row 0 is the data labels.
                     labels = labels[:, 0]
-            topk_ids = self._stitch_topk_chunks(labels)
-            if is_mtp:
-                # The shared lm_head also ran over every MTP head's hidden
-                # states, in head order with the main head first; only the
-                # main head's logits answer for next-token accuracy.
-                num_heads = len(state.mtp_loss_weights or ()) + 1
-                if topk_ids.shape[0] == labels.shape[0] * num_heads:
-                    topk_ids = topk_ids[: labels.shape[0]]
+            num_heads = len(state.mtp_loss_weights or ()) + 1 if is_mtp else 1
+            topk_ids = self._stitch_topk_chunks(labels, num_heads)
             if labels.shape != topk_ids.shape[:-1]:
                 raise ValueError(
                     f"TrainerSource token_accuracy: labels shape "
@@ -232,12 +232,10 @@ class TrainerSource(MonitorSource):
             )
             self._counts = counts if self._counts is None else self._counts + counts
 
-    def _stitch_topk_chunks(self, labels: torch.Tensor) -> torch.Tensor:
+    def _stitch_topk_chunks(self, labels: torch.Tensor, num_heads: int) -> torch.Tensor:
         """Reassemble per-call top-k ids into (batch, seq, k) label order."""
         chunks = self._topk_chunks
         self._topk_chunks = []
-        if len(chunks) == 1:
-            return chunks[0]
         seq_len = labels.shape[1]
         rows: list[torch.Tensor] = []
         pending: list[torch.Tensor] = []
@@ -259,6 +257,13 @@ class TrainerSource(MonitorSource):
                 f"labels {tuple(labels.shape)} — chunk sequence lengths do "
                 "not tile the label sequence; update the accuracy capture."
             )
+        # Native hooks capture folded head rows in each pipeline microbatch.
+        # Select its main rows before concatenating consecutive microbatches.
+        if (
+            num_heads > 1
+            and sum(row.shape[0] for row in rows) == labels.shape[0] * num_heads
+        ):
+            rows = [row[: row.shape[0] // num_heads] for row in rows]
         return torch.cat(rows, dim=0) if len(rows) > 1 else rows[0]
 
     def _cp_local_labels(

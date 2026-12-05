@@ -4,6 +4,8 @@ from pathlib import Path
 from threading import Lock
 
 import torch
+from torch.distributed import _functional_collectives as funcol
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
 _load_lock = Lock()
@@ -50,6 +52,10 @@ def _fake_bf16_modelling_stats(tensor):
     return tensor.new_empty((13,), dtype=torch.float32)
 
 
+def _fake_cuda_ce_tp_payload(logits, *args, **kwargs):
+    return logits.new_empty((logits.shape[0] * logits.shape[1], 1), dtype=torch.float32)
+
+
 def prepare_cuda_ce() -> None:
     """Build and register the operation before borrowing head state."""
     global _loaded
@@ -78,6 +84,12 @@ def prepare_cuda_ce() -> None:
             "torchtitan::cuda_ce_consume_observed", _fake_cuda_ce_observed
         )
         torch.library.register_fake(
+            "torchtitan::cuda_ce_tp_row_stat", _fake_cuda_ce_tp_payload
+        )
+        torch.library.register_fake(
+            "torchtitan::cuda_ce_tp_consume", _fake_cuda_ce_tp_payload
+        )
+        torch.library.register_fake(
             "torchtitan::bf16_modelling_stats", _fake_bf16_modelling_stats
         )
         _loaded = True
@@ -97,6 +109,46 @@ def cuda_ce(
     """
     prepare_cuda_ce()
     return torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
+
+
+def _reduce_tp_rows(
+    payload: torch.Tensor, op: str, group: tuple[DeviceMesh, int]
+) -> torch.Tensor:
+    reduced = funcol.all_reduce(payload, reduceOp=op, group=group)
+    # Eager collectives wait on the current CUDA stream before a kernel reads
+    # their result. Under tracing, the functional API already inserts the wait.
+    if isinstance(reduced, funcol.AsyncCollectiveTensor):
+        return reduced.wait()
+    return reduced
+
+
+def cuda_ce_tp(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    gradient_scales: torch.Tensor,
+    cap: float,
+    *,
+    vocab_start: int,
+    global_vocab: int,
+    group: tuple[DeviceMesh, int],
+) -> torch.Tensor:
+    """Consume one head's detached local BF16 logits and return replicated FP32 losses.
+
+    The labels and scales are replicated over the vocabulary-sharding mesh axis.
+    The input allocation holds local BF16 dLogits on return. Each collective
+    carries one FP32 value per token in the order used by DTensor loss parallel.
+    """
+    prepare_cuda_ce()
+    ops = torch.ops.torchtitan
+    maxima = ops.cuda_ce_tp_row_stat(logits, None, cap)
+    if logits.numel() > 0:
+        maxima = _reduce_tp_rows(maxima, "MAX", group)
+    sumexp = ops.cuda_ce_tp_row_stat(logits, maxima, cap)
+    sumexp = _reduce_tp_rows(sumexp, "SUM", group)
+    partial_loss = ops.cuda_ce_tp_consume(
+        logits, labels, gradient_scales, maxima, sumexp, cap, vocab_start, global_vocab
+    )
+    return _reduce_tp_rows(partial_loss, "SUM", group).view(labels.shape)
 
 
 def _stats_grid_fits(tensor: torch.Tensor) -> bool:

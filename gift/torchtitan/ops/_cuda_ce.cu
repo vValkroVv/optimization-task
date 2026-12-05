@@ -48,19 +48,24 @@ __device__ __forceinline__ unsigned int pack(float low, float high) {
 #include "_cuda_ce_modelling_stats.cuh"
 #include "_cuda_ce_ordered.cuh"
 
-template <bool maximum>
+template <bool maximum, bool propagate_nan = false>
 __device__ __forceinline__ float reduce_pair(float left, float right) {
+    if constexpr (maximum && propagate_nan) {
+        float result;
+        asm("max.NaN.f32 %0, %1, %2;" : "=f"(result) : "f"(left), "f"(right));
+        return result;
+    }
     if constexpr (maximum) return fmaxf(left, right);
     return left + right;
 }
 
-template <bool maximum>
+template <bool maximum, bool propagate_nan = false>
 __device__ __forceinline__ float block_reduce(float value, float* warp_values) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     #pragma unroll
     for (int step = 16; step > 0; step /= 2) {
-        value = reduce_pair<maximum>(value, __shfl_xor_sync(0xffffffff, value, step));
+        value = reduce_pair<maximum, propagate_nan>(value, __shfl_xor_sync(0xffffffff, value, step));
     }
     if (lane == 0) warp_values[warp] = value;
     __syncthreads();
@@ -68,7 +73,7 @@ __device__ __forceinline__ float block_reduce(float value, float* warp_values) {
         value = lane < threads / 32 ? warp_values[lane] : (maximum ? -CUDART_INF_F : 0.0f);
         #pragma unroll
         for (int step = threads / 64; step > 0; step /= 2) {
-            value = reduce_pair<maximum>(value, __shfl_xor_sync(0xffffffff, value, step));
+            value = reduce_pair<maximum, propagate_nan>(value, __shfl_xor_sync(0xffffffff, value, step));
         }
         if (lane == 0) warp_values[0] = value;
     }
@@ -157,6 +162,8 @@ auto dispatch_softcap(double softcap, Launch launch) {
     }
     return launch(std::true_type{}, std::false_type{}, 0.0f);
 }
+
+#include "_cuda_ce_sharded.cuh"
 
 struct CEChunk {
     __nv_bfloat16* logits;
@@ -386,11 +393,16 @@ TORCH_LIBRARY_FRAGMENT(torchtitan, m) {
           "float cap) -> Tensor");
     m.def("cuda_ce_consume_observed(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
           "float cap, int main_rows, bool stats, Tensor? softcap_lut) -> (Tensor?, Tensor?, Tensor?)");
+    m.def("cuda_ce_tp_row_stat(Tensor logits, Tensor? maxima, float cap) -> Tensor");
+    m.def("cuda_ce_tp_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
+          "Tensor maxima, Tensor sumexp, float cap, int vocab_start, int global_vocab) -> Tensor");
     m.def("bf16_modelling_stats(Tensor tensor) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(torchtitan, CUDA, m) {
     m.impl("cuda_ce_consume", &cuda_ce_consume);
     m.impl("cuda_ce_consume_observed", &cuda_ce_consume_observed);
+    m.impl("cuda_ce_tp_row_stat", &cuda_ce_tp_row_stat);
+    m.impl("cuda_ce_tp_consume", &cuda_ce_tp_consume);
     m.impl("bf16_modelling_stats", &bf16_modelling_stats);
 }

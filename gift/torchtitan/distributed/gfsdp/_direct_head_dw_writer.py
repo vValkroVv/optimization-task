@@ -75,6 +75,7 @@ class _LtPlan:
     cd: _Ptr
     algorithm: _Algo
     workspace_bytes: int
+    hidden_alignment: int
 
 
 class _Lt:
@@ -190,6 +191,7 @@ class _Lt:
                     cd,
                     _Algo.from_buffer_copy(candidate.algo),
                     checked.workspace_bytes,
+                    hidden_alignment,
                 )
                 weakref.finalize(plan, descriptors.pop_all().close)
                 return plan
@@ -221,6 +223,7 @@ class HeadDwWriter:
         slot: torch.Tensor,
         *,
         has_prior_grad: bool = False,
+        hidden_alignment: int | None = None,
     ) -> list[_LtPlan | None] | None:
         vocab, width = slot.shape
         output_alignment = _alignment(slot)
@@ -229,7 +232,10 @@ class HeadDwWriter:
             for i, hidden in enumerate(chunks):
                 rows = hidden.numel() // width
                 add = has_prior_grad or i > 0
-                key = (rows, vocab, width, _alignment(hidden), output_alignment, add)
+                alignment = (
+                    _alignment(hidden) if hidden_alignment is None else hidden_alignment
+                )
+                key = (rows, vocab, width, alignment, output_alignment, add)
                 if key not in self._plans:
                     self._plans[key] = (
                         self._lt.plan(key) if self._lt is not None else None
@@ -327,6 +333,11 @@ class HeadDwWriter:
             )
             return
 
+        # A TP placement change can replace the planned hidden allocation.
+        if _alignment(hidden) < plan.hidden_alignment:
+            hidden = hidden.clone(memory_format=torch.contiguous_format)
+            if _alignment(hidden) < plan.hidden_alignment:
+                raise RuntimeError("The direct LM-head input is not CUDA aligned")
         # Put the exceptional unaligned gradient in a standard CUDA allocation.
         if _alignment(grad) < GRAD_ALIGNMENT:
             grad = grad.clone(memory_format=torch.contiguous_format)

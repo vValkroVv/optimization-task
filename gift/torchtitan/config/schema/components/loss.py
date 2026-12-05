@@ -31,8 +31,8 @@ class ChunkedCELossConfig(CrossEntropyLossConfig):
     use_cuda_ce: bool = False
     """Use in-place CUDA CE and the eligible LM-head gradient optimizations.
 
-    The fused CE supports the main head and up to one MTP head. Other loss
-    modes use the reference CE.
+    The fused CE uses the loss weight and target count of each folded MTP row.
+    Incompatible loss modes use the reference CE.
     """
 
     def __post_init__(self) -> None:

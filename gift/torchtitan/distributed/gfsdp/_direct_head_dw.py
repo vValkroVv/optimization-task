@@ -5,6 +5,9 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch._dynamo import compiled_autograd
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 
 from torchtitan.distributed._lm_head_hooks import (
     HeadHooks,
@@ -13,9 +16,11 @@ from torchtitan.distributed._lm_head_hooks import (
 )
 
 from ._common import TrainingState
-from ._direct_head_dw_writer import _LtPlan, HeadDwWriter
+from ._direct_head_dw_writer import _LtPlan, GRAD_ALIGNMENT, HeadDwWriter
 
 if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
+
     from ._param import GFSDPParam
     from ._param_group import GFSDPBufferContext, GFSDPParamGroup
 
@@ -25,8 +30,9 @@ def has_native_head_forward(
     head_type: type[torch.nn.Module],
     *,
     allow_pp: bool = False,
+    allow_tp: bool = False,
 ) -> bool:
-    """Recognize the native head forward with plain local tensor inputs and outputs."""
+    """Recognize the original projection and its native sharding wrapper."""
     forward = head.forward
     if "forward" not in head.__dict__:
         return getattr(forward, "__func__", None) is head_type.forward
@@ -38,7 +44,7 @@ def has_native_head_forward(
         forward is wrapper
         and getattr(original, "__func__", None) is head_type.forward
         and not parallel_dims.full_dtensor
-        and not parallel_dims.tp_enabled
+        and (allow_tp or not parallel_dims.tp_enabled)
         and not parallel_dims.cp_enabled
         and (allow_pp or not parallel_dims.pp_enabled)
     )
@@ -67,7 +73,10 @@ class DirectHeadDw:
         self.reduction_input = reduction_input
         self.writer = writer
         self.plans = plans
-        self.chunk_layouts = [(chunk.shape, chunk.data_ptr()) for chunk in chunks]
+        self.chunk_layouts = [
+            (chunk.shape, None if isinstance(chunk, DTensor) else chunk.data_ptr())
+            for chunk in chunks
+        ]
         self.defer_reduction = defer_reduction
         self.prior_grad = param.unsharded_accumulated_grad
         self.writes = 0
@@ -126,9 +135,11 @@ class DirectHeadDw:
             raise RuntimeError("GFSDP did not reduce the complete direct LM-head dW")
 
     def linear(self, input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        if (
-            self.writes >= len(self.plans)
-            or (input.shape, input.data_ptr()) != self.chunk_layouts[self.writes]
+        if self.writes >= len(self.plans):
+            raise RuntimeError("The direct LM head received an unexpected input chunk")
+        shape, pointer = self.chunk_layouts[self.writes]
+        if input.shape != shape or (
+            pointer is not None and input.data_ptr() != pointer
         ):
             raise RuntimeError("The direct LM-head input changed after GEMM planning")
         return _DirectHeadLinear.apply(input, weight, self)
@@ -213,6 +224,12 @@ class _DirectHeadLinear(torch.autograd.Function):
             or not input.is_contiguous()
         ):
             raise RuntimeError("The direct LM head did not receive its BF16 operands")
+        if isinstance(weight, DTensor) and (
+            not isinstance(input, DTensor)
+            or input.device_mesh != weight.device_mesh
+            or input.placements != (Replicate(),)
+        ):
+            raise RuntimeError("The direct LM head requires replicated TP activations")
         ctx.save_for_backward(input, weight)
         ctx.lease = lease
         return F.linear(input, weight)
@@ -221,12 +238,63 @@ class _DirectHeadLinear(torch.autograd.Function):
     # pyrefly: ignore [bad-override]
     def backward(ctx, grad):
         input, weight = ctx.saved_tensors
+        tp = isinstance(weight, DTensor)
+        if tp and (
+            not isinstance(grad, DTensor)
+            or grad.device_mesh != weight.device_mesh
+            or grad.placements not in ((Shard(grad.ndim - 1),), (Shard(-1),))
+        ):
+            raise RuntimeError("The direct LM head requires vocab-sharded dLogits")
         grad = grad.reshape(-1, weight.shape[0]).contiguous()
         if grad.dtype != torch.bfloat16:
             raise RuntimeError("Direct LM-head dW requires a BF16 logit gradient")
         dx = torch.mm(grad, weight).view_as(input)
-        ctx.lease.write(grad, input.view(-1, weight.shape[1]))
+        if tp:
+            # Keep dH in the native DTensor graph so its existing consumer
+            # decides when and how to reduce the TP sum.
+            if not isinstance(dx, DTensor) or dx.placements != (Partial(),):
+                raise RuntimeError("The direct LM head expected partial TP dH")
+            grad = grad._local_tensor
+            hidden = input._local_tensor
+            if isinstance(grad, AsyncCollectiveTensor):
+                grad = grad.trigger_wait()
+            if isinstance(hidden, AsyncCollectiveTensor):
+                hidden = hidden.trigger_wait()
+            if (
+                hidden.shape != input.shape
+                or not hidden.is_contiguous()
+                or grad.shape
+                != (hidden.numel() // weight.shape[1], ctx.lease.slot.shape[0])
+            ):
+                raise RuntimeError("The direct LM-head TP operands changed shape")
+            grad = grad.contiguous()
+        else:
+            hidden = input
+        ctx.lease.write(grad, hidden.view(-1, weight.shape[1]))
         return dx, None, None
+
+
+def _has_chunk_layout(chunk: torch.Tensor, tp_mesh: "DeviceMesh | None") -> bool:
+    if tp_mesh is None:
+        return type(chunk) is torch.Tensor and chunk.is_contiguous()
+    if not isinstance(chunk, DTensor) or chunk.device_mesh != tp_mesh:
+        return False
+    if any(type(size) is not int for size in chunk.shape):
+        return False
+    local = chunk._local_tensor
+    if not local.is_contiguous() or local.is_neg():
+        return False
+    if chunk.placements == (Replicate(),):
+        return local.shape == chunk.shape
+    if chunk.placements == (Shard(1),):
+        batch, sequence, width = chunk.shape
+        world_size = tp_mesh.size()
+        return sequence % world_size == 0 and local.shape == (
+            batch,
+            sequence // world_size,
+            width,
+        )
+    return False
 
 
 def select_direct_head_dw(
@@ -234,9 +302,9 @@ def select_direct_head_dw(
     chunks: list[torch.Tensor],
     *,
     observed: HeadHooks = ((), ()),
-    defer_reduction: bool = False,
+    allow_tp: bool = False,
 ) -> DirectHeadDw | None:
-    """Prepare a GFSDP head write, optionally deferring reduction to the PP schedule."""
+    """Write into the existing GFSDP buffer under the current sync policy."""
     from torchtitan.models.common.embeddings.token_debeddings import Unembedding
     from torchtitan.models.common.nn_modules import Linear
 
@@ -246,7 +314,6 @@ def select_direct_head_dw(
     if (
         not isinstance(head, GFSDPModule)
         or head_type not in (Linear, Unembedding)
-        or not has_native_head_forward(head, head_type, allow_pp=defer_reduction)
         or getattr(head, "bias", None) is not None
         or head._compiled_call_impl is not None
         or not head.training
@@ -264,18 +331,23 @@ def select_direct_head_dw(
 
     state = head._get_fsdp_state()
     groups = state._fsdp_param_groups
-    if (
-        state._is_root is None
-        or state._modules != (head,)
-        or (not defer_reduction and not state._own_grad_buffer)
-        or len(groups) != 1
-    ):
+    if state._is_root is None or state._modules != (head,) or len(groups) != 1:
         return None
+    # Lazy initialization puts the root first in the shared state list.
+    # Its no-sync policy gives every PP group a private gradient buffer.
+    private_stage_buffers = state._state_ctx.all_states[0]._allow_no_grad_reduce
     (group,) = groups
     context = group.grad_buffer_ctx
+    defer_reduction = not group.reduce_grads
     if (
-        len(group.fsdp_params) != 1
-        or (not defer_reduction and not group.reduce_grads)
+        not has_native_head_forward(
+            head, head_type, allow_pp=private_stage_buffers, allow_tp=allow_tp
+        )
+        or (
+            not private_stage_buffers
+            and (not state._own_grad_buffer or defer_reduction)
+        )
+        or len(group.fsdp_params) != 1
         or group.orig_dtype != torch.float32
         or group.param_dtype != torch.bfloat16
         or group.reduce_dtype != torch.float32
@@ -307,16 +379,34 @@ def select_direct_head_dw(
     prior_grad = param.unsharded_accumulated_grad
     reduction_input = group._reduce_scatter_input.get(None)
     weight = param.unsharded_param
+    tp_mesh = None
+    local_weight = weight
+    if param.is_dtensor:
+        if (
+            not allow_tp
+            or not isinstance(weight, DTensor)
+            or weight.device_mesh.mesh_dim_names != ("tp",)
+            or weight.placements != (Shard(0),)
+            or torch.compiler.is_compiling()
+            or compiled_autograd.compiled_autograd_enabled
+            or compiled_autograd.in_compiled_autograd_region
+        ):
+            return None
+        tp_mesh = weight.device_mesh
+        local_weight = weight._local_tensor
+        if type(local_weight) is not torch.Tensor or local_weight.is_neg():
+            return None
     if (
         info.module is not head
         or info.param_name != "weight"
         or info.shared_modules
-        or param.is_dtensor
         or slot is None
         or not slot.is_cuda
         or slot.dtype != torch.float32
         or slot.ndim != 2
-        or slot.shape != weight.shape
+        or slot.shape != local_weight.shape
+        or local_weight.dtype != torch.bfloat16
+        or not local_weight.is_contiguous()
         or not slot.is_contiguous()
         or reduction_input is None
         or reduction_input.dtype != slot.dtype
@@ -345,24 +435,35 @@ def select_direct_head_dw(
     max_gemm_dim = 2**31 - 1
     vocab, width = slot.shape
     if not (0 < vocab <= max_gemm_dim and 0 < width <= max_gemm_dim) or any(
-        type(chunk) is not torch.Tensor
-        or chunk.dtype != torch.bfloat16
+        chunk.dtype != torch.bfloat16
         or chunk.device != slot.device
         or chunk.ndim != 3
         or chunk.size(-1) != width
         or not 0 < chunk.numel() // width <= max_gemm_dim
         or not chunk.requires_grad
-        or not chunk.is_contiguous()
+        or not _has_chunk_layout(chunk, tp_mesh)
         for chunk in chunks
     ):
         return None
 
+    if tp_mesh is not None and (
+        slot.device.index != torch.cuda.current_device()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
     stream = torch.cuda.current_stream(slot.device)
     writer = group._direct_head_dw_writer
     if writer is None or writer.stream != stream:
         writer = HeadDwWriter(stream)
         group._direct_head_dw_writer = writer
-    plans = writer.prepare(chunks, slot, has_prior_grad=prior_grad is not None)
+    # A sequence gather can replace the hidden pointer. Plan for the alignment
+    # of a CUDA allocation and let the writer handle unaligned views.
+    plans = writer.prepare(
+        chunks,
+        slot,
+        has_prior_grad=prior_grad is not None,
+        hidden_alignment=GRAD_ALIGNMENT if tp_mesh is not None else None,
+    )
     if plans is None:
         return None
     return DirectHeadDw(

@@ -11,6 +11,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import _ReduceOp, ReduceScatt
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import DefaultReduceScatter
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.tensor import DTensor, Shard
 from torch.utils._python_dispatch import TorchDispatchMode
 
 
@@ -114,13 +115,37 @@ def _select_head_input(
     if type(native_comm) is not DefaultReduceScatter:
         return None
     (param,) = group.fsdp_params
+    weight = param.unsharded_param
     gradient = param.unsharded_accumulated_grad
     if (
-        param.unsharded_param is not head.weight
-        or param.is_dtensor
+        weight is not head.weight
         or param.is_spmd_types
         or param.fsdp_placement.dim != 0
-        or type(gradient) is not torch.Tensor
+    ):
+        return None
+    if param.is_dtensor:
+        spec = param._unsharded_dtensor_spec
+        if (
+            spec is None
+            or spec.mesh.mesh_dim_names != ("tp",)
+            or spec.placements != (Shard(0),)
+            or not isinstance(weight, DTensor)
+            or not isinstance(gradient, DTensor)
+            or weight.device_mesh != spec.mesh
+            or gradient.device_mesh != spec.mesh
+            or weight.placements != spec.placements
+            or gradient.placements != spec.placements
+            or gradient.shape != weight.shape
+            or weight._backward_hooks
+            or weight._post_accumulate_grad_hooks
+        ):
+            return None
+        # Native FSDP consumes this exact local tensor when its placement
+        # already matches the unsharded parameter.
+        gradient = gradient._local_tensor
+        weight = weight._local_tensor
+    if (
+        type(gradient) is not torch.Tensor
         or gradient.dtype != torch.float32
         or group._reduce_dtype not in (None, torch.float32)
         or gradient.device != group.device
@@ -128,7 +153,7 @@ def _select_head_input(
         or not gradient.is_contiguous()
         or gradient.is_neg()
         or gradient.ndim != 2
-        or gradient.shape != param.unsharded_param.shape
+        or gradient.shape != weight.shape
         or gradient.numel() == 0
     ):
         return None

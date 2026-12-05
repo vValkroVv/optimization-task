@@ -40,12 +40,21 @@ def _run(
     metric=None,
     device="cpu",
     vocab=32,
+    loss_weights=(0.3,),
+    num_chunks=2,
+    label_rows=None,
 ):
+    if label_rows is None:
+        label_rows = [[2, 20, IGNORE_INDEX, 30, 3], [3, 5, 6, 9, IGNORE_INDEX]]
+    labels = torch.tensor(label_rows, device=device)
     config = Unembedding.Config(in_features=4, out_features=vocab, logit_softcap=cap)
     head = config.build().to(device=device, dtype=torch.bfloat16)
     rng = torch.Generator(device=device).manual_seed(7)
     hidden = torch.randn(
-        (2, 2, 5, 4), dtype=torch.bfloat16, device=device, generator=rng
+        (len(loss_weights) + 1, *labels.shape, config.in_features),
+        dtype=torch.bfloat16,
+        device=device,
+        generator=rng,
     )
     weights = torch.linspace(-32, 32, vocab * 4, device=device).view(vocab, 4)
     with torch.no_grad():
@@ -58,12 +67,13 @@ def _run(
         attach_hidden_z_loss(HiddenZLoss(coef=0.1, on="input"), head)
 
     loss = MTPLoss(
-        MTPLoss.Config(loss_weights=[0.3], num_chunks=2, use_cuda_ce=use_cuda_ce)
+        MTPLoss.Config(
+            loss_weights=list(loss_weights),
+            num_chunks=num_chunks,
+            use_cuda_ce=use_cuda_ce,
+        )
     )
     loss.set_lm_head(head)
-    labels = torch.tensor(
-        [[2, 20, IGNORE_INDEX, 30, 3], [3, 5, 6, 9, IGNORE_INDEX]], device=device
-    )
     valid = labels.ne(IGNORE_INDEX)
     batch = BatchMetadata(
         token_labels_mask=valid, pre_shift_target_counts=valid.sum(-1)
@@ -129,6 +139,30 @@ def _run(
     finally:
         for source in sources:
             source.close()
+
+
+@pytest.mark.parametrize("folded", [False, True])
+def test_pipeline_mtp_accuracy_stitches_main_rows(folded):
+    labels = torch.tensor([[1, 2, IGNORE_INDEX], [4, 5, 6]])
+    state = SimpleNamespace(
+        labels=labels,
+        parallel_dims=SimpleNamespace(get_optional_mesh=lambda _: None),
+        loss_fn_type=MTPLoss,
+        mtp_loss_weights=[0.3],
+    )
+    source = TrainerSource(TrainerSource.Config(topk_accuracy=[1]))
+    source.active = True
+    for targets in labels:
+        ids = (
+            torch.stack((targets, torch.zeros_like(targets)))
+            if folded
+            else targets[None]
+        )
+        source._topk_chunks.extend(ids.unsqueeze(-1).split((1, 2), dim=1))
+
+    source.after_forward(state)
+
+    torch.testing.assert_close(source._counts, torch.tensor([5.0, 5.0]))
 
 
 def _reference_stats(tensor):
@@ -234,26 +268,46 @@ def test_head_metric_runs_reduce_even_if_step_has_stat(cuda_calls):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="requires CUDA compute capability 9.0 or higher",
 )
-def test_cuda_fallback_preserves_unobserved_training_bits(caplog):
-    # This vocabulary selects generic CUDA CE, even on a full Hopper GPU.
-    kwargs = dict(cap=30.0, device="cuda", vocab=513)
+@pytest.mark.parametrize(
+    "num_mtp,vocab",
+    [(1, 513), (10, 513), (10, 128256)],
+    ids=["mtp1-generic", "mtp10-generic", "mtp10-ordered-vocab"],
+)
+def test_cuda_observation_preserves_unobserved_training_bits(caplog, num_mtp, vocab):
+    kwargs = dict(cap=30.0, device="cuda", vocab=vocab)
+    if num_mtp == 10:
+        ignore = IGNORE_INDEX
+        kwargs.update(
+            loss_weights=(0.11, 0.42, 0.03, 0.0, 0.17, 0.25, 0.07, 0.31, 0.02, 0.13),
+            num_chunks=3,
+            label_rows=[
+                [2, 20, ignore, 30, 3, 5, 6, 9, ignore, 12, 4, vocab - 1, 1],
+                [3, ignore, 6, 9, ignore, 10, 11] + [ignore] * 6,
+            ],
+        )
     with caplog.at_level("INFO"):
         expected_training, *_ = _run(**kwargs, use_cuda_ce=True, mode="off")
         assert "CUDA CE active (softcap=30)" in caplog.messages
+        assert not any("using reference CE" in message for message in caplog.messages)
         caplog.clear()
         training, (ids, counts), records, _ = _run(**kwargs, use_cuda_ce=True)
         assert "CUDA CE active (softcap=30)" in caplog.messages
+        assert not any("using reference CE" in message for message in caplog.messages)
     for actual, expected in zip(training, expected_training):
         assert torch.equal(
             actual.flatten().view(torch.uint8), expected.flatten().view(torch.uint8)
         )
 
-    # Use the public BF16 softcap and native sorted top-k as monitor oracles.
+    # Compare sorted IDs for the main head and public BF16 stats for all heads.
     _, (native_ids, native_counts), native_records, _ = _run(**kwargs)
-    torch.testing.assert_close(ids, tuple(chunk[:2] for chunk in native_ids))
-    torch.testing.assert_close(counts, native_counts)
+    assert len(ids) == kwargs.get("num_chunks", 2)
+    torch.testing.assert_close(
+        ids, tuple(chunk[:2] for chunk in native_ids), rtol=0, atol=0
+    )
+    torch.testing.assert_close(counts, native_counts, rtol=0, atol=0)
     assert list(records) == list(native_records)
     for name, record in records.items():
+        assert record.pending_stages == native_records[name].pending_stages
         if name.endswith("_grad_output.0"):
             # CE implementations can differ by a BF16 rounding step.
             torch.testing.assert_close(

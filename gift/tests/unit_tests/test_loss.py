@@ -248,6 +248,7 @@ class TestChunkedCELoss(unittest.TestCase):
             Unembedding.Config(in_features=2, out_features=32, logit_softcap=3.0)
         )
         head.__class__ = ShardedHead
+        state._modules = (head,)
         head.register_forward_pre_hook(state._pre_forward, with_kwargs=True)
         head.register_forward_hook(state._post_forward)
         with torch.no_grad():
@@ -304,18 +305,29 @@ class TestChunkedCELoss(unittest.TestCase):
                 for got, want in zip(actual, reference, strict=True):
                     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
-    def test_cuda_ce_scales_use_mtp_weight_and_full_row_counts(self) -> None:
-        token_losses = torch.ones((4, 3), requires_grad=True)
-        counts = torch.tensor([7, 0, 5, 11])
-        scale, mtp_weight = 0.125, 0.3
-        row_losses = token_losses.sum(dim=-1) / counts.clamp_min(1)
-        main, mtp = row_losses.chunk(2)
-        loss = main.sum() * scale + (mtp.sum() * scale) * mtp_weight
-        (expected,) = torch.autograd.grad(loss, token_losses)
-        scales = _ce_gradient_scales(counts, scale, mtp_weight)
-        torch.testing.assert_close(
-            scales[:, None].expand_as(expected), expected, atol=0, rtol=0
+    def test_cuda_ce_scales_use_mtp_weights_and_full_row_counts(self) -> None:
+        weights = (0.3, 0.1, 0.9, 0.0, 0.5, 0.13, 0.26, 0.01, 0.77, 0.08)
+        all_counts = torch.tensor(
+            [25, 7, 11, 6, 8, 3, 8, 1, 4, 0, 3, 0, 2, 0, 2, 0, 1, 0, 1, 0, 0, 0]
         )
+        scale = 0.137
+        for num_mtp in range(len(weights) + 1):
+            with self.subTest(num_mtp=num_mtp):
+                mtp_weights = weights[:num_mtp]
+                counts = all_counts[: 2 * (num_mtp + 1)]
+                token_losses = torch.ones((counts.numel(), 3), requires_grad=True)
+                row_losses = token_losses.sum(dim=-1) / counts.clamp_min(1)
+                loss = sum(
+                    (head_rows.sum() * scale) * weight
+                    for head_rows, weight in zip(
+                        row_losses.split(2), (1.0, *mtp_weights), strict=True
+                    )
+                )
+                (expected,) = torch.autograd.grad(loss, token_losses)
+                scales = _ce_gradient_scales(counts, scale, mtp_weights)
+                torch.testing.assert_close(
+                    scales[:, None].expand_as(expected), expected, atol=0, rtol=0
+                )
 
     def test_opt_in_assembles_bfloat16_gradients_for_short_last_chunk(self) -> None:
         torch.manual_seed(42)
