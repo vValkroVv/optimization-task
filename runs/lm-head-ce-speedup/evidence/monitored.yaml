@@ -1,0 +1,63 @@
+config_version: 1
+imports:
+  - ../../gift/configs/experiments/perf_setups/100b_crop/100b_crop_common.yaml
+  - ../../gift/configs/presets/callbacks/monitored.yaml
+
+model:
+  config:
+    layers:
+      - {block: gdn_dense}
+      - {block: gdn_moe, repeat: 2}
+      - {block: mla_moe}
+      - {block: gdn_moe, repeat: 3}
+      - {block: mla_moe}
+    lm_head: {type: unembedding, logit_softcap: 30.0}
+
+hf_assets_path: /home/jovyan/shares/SR008.nfs1/models_templates/dclm-7b-128k_digit_tokenizer_FIM
+dataloader: !replace
+  type: streaming_text
+  dataset:
+    streams:
+      - name: data-002
+        local: /workspace-SR008.nfs2/vkropotin/optimization-task/runs/production-data-abcd/artifacts/raw/data-002
+        split: train
+    epoch_size: 102400
+    fim_rates: {vanilla_fim: 0.0, inline_fim: 0.0, multiline_fim: 0.0, syntax_aware_fim: 0.0}
+    shuffle: false
+    enable_syntax_aware_fim: false
+    num_canonical_nodes: 1
+    partition_algo: orig
+    legacy: true
+  num_workers: 2
+  prefetch_factor: null
+  persistent_workers: true
+  pin_memory: false
+  drop_last: true
+  infinite: true
+
+training:
+  local_batch_size: 2
+  steps: 1
+
+parallelism:
+  data_parallel_shard_degree: 8
+
+loss:
+  num_chunks: 8
+
+callbacks:
+  monitoring:
+    log_interval: 1
+
+lr_scheduler:
+  total_steps: 65000
+
+debug:
+  moe_force_load_balance: false
+
+checkpoint:
+  enable: false
+
+profiler:
+  enable_profiling: false
+  enable_memory_snapshot: false

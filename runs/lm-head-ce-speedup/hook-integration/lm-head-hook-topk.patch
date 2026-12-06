@@ -1,0 +1,1397 @@
+diff --git a/tests/unit_tests/callbacks/test_trainer_topk.py b/tests/unit_tests/callbacks/test_trainer_topk.py
+new file mode 100644
+index 000000000..0df4f242d
+--- /dev/null
++++ b/tests/unit_tests/callbacks/test_trainer_topk.py
+@@ -0,0 +1,171 @@
++from types import SimpleNamespace
++
++import pytest
++import torch
++from torch import nn
++
++from torchtitan.callbacks.base import Event, MutableState, ObserverState
++from torchtitan.callbacks.sources.trainer_source import TrainerSource
++from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
++from torchtitan.distributed.pipeline_parallel import metadata_probe
++
++
++def _setup(*, pattern="lm_head$", use_cuda_ce=True, pp=1, cp=1, tp=1):
++    source = TrainerSource(
++        TrainerSource.Config(topk_accuracy=[1, 2], logits_module_pattern=pattern)
++    )
++    model = nn.ModuleDict({"lm_head": nn.Identity(), "other_head": nn.Identity()})
++    loss = MTPLoss(MTPLoss.Config(loss_weights=[0.1], use_cuda_ce=use_cuda_ce))
++    loss.set_lm_head(model["lm_head"])
++    trainer = SimpleNamespace(
++        loss_fn=loss,
++        step=9,
++        model_parts=[model],
++        parallel_dims=SimpleNamespace(
++            pp=pp, cp=cp, tp=tp, pp_enabled=pp > 1, get_optional_mesh=lambda _: None
++        ),
++        device=torch.device("cpu"),
++        config=None,
++        checkpointer=SimpleNamespace(last_saved_path=None),
++        ntokens_seen=0,
++        gradient_accumulation_steps=1,
++        optimizers=SimpleNamespace(optimizers=()),
++        metrics_processor=SimpleNamespace(log_extra_metrics=lambda *_: None),
++    )
++    return source, model, trainer
++
++
++def _state(trainer, event, **fields):
++    return ObserverState.from_mutable(
++        MutableState(trainer=trainer, event=event, **fields)
++    )
++
++
++def test_managed_accuracy_capture_preserves_native_hook_order_and_counts():
++    source, model, trainer = _setup()
++    head = model["lm_head"]
++    calls = []
++
++    def before(module, inputs, output):
++        calls.append(("before", len(source._topk_chunks)))
++        return output.flip(-1)
++
++    def after(module, inputs, output):
++        calls.append(("after", len(source._topk_chunks)))
++
++    before_handle = head.register_forward_hook(before)
++    after_handle = None
++    labels = torch.tensor([[2, IGNORE_INDEX, 0]])
++    packed_labels = torch.stack((labels, torch.arange(3)[None, :]), dim=1)
++    logits = torch.tensor(
++        [
++            [[9.0, 0.0, 1.0], [1.0, 0.0, 2.0], [8.0, 2.0, 3.0]],
++            [[0.0, 9.0, 1.0], [1.0, 0.0, 2.0], [0.0, 8.0, 3.0]],
++        ]
++    )
++    try:
++        source.fit_start(_state(trainer, Event.fit_start))
++        capture = trainer.loss_fn._head_topk
++        assert capture is not None
++        assert capture.k == 2
++        after_handle = head.register_forward_hook(after)
++        assert list(head._forward_hooks) == [
++            before_handle.id,
++            capture.hook_id,
++            after_handle.id,
++        ]
++
++        source.batch_start(_state(trainer, Event.batch_start))
++        head(logits)
++        assert not capture.should_capture()
++        assert calls == [("before", 0), ("after", 0)]
++
++        trainer.step = 10
++        source.active = True
++        source.batch_start(_state(trainer, Event.batch_start))
++        assert capture.should_capture()
++        source.validation_start(_state(trainer, Event.validation_start))
++        head(logits)
++        assert not capture.should_capture()
++        assert not source._topk_chunks
++        source.validation_end(_state(trainer, Event.validation_end))
++        assert capture.should_capture()
++        with metadata_probe(model):
++            head(logits)
++        assert not source._topk_chunks
++
++        calls.clear()
++        for chunk in (logits[:, :1], logits[:, 1:]):
++            head(chunk)
++        assert calls == [("before", 0), ("after", 1), ("before", 1), ("after", 2)]
++        state = _state(trainer, Event.after_forward, labels=packed_labels)
++        source.after_forward(state)
++        expected = torch.tensor([1.0, 2.0, 2.0])
++        torch.testing.assert_close(source._counts, expected)
++
++        # Exercise the loss-to-monitor handoff with compact main-head IDs.
++        # Simulate the per-call suppression scope on CPU.
++        for chunk in (logits[:, :1], logits[:, 1:]):
++            capture.suppress_hook = True
++            try:
++                output = head(chunk)
++            finally:
++                capture.suppress_hook = False
++            capture.emit(output[:1].topk(capture.k, dim=-1).indices)
++        assert len(source._topk_chunks) == 2
++        source.after_forward(state)
++        torch.testing.assert_close(source._counts, 2 * expected)
++
++        trainer.step = 11
++        source.active = False
++        source.batch_start(_state(trainer, Event.batch_start))
++        assert not capture.should_capture()
++        head(logits)
++        assert not source._topk_chunks
++
++        source.fit_start(_state(trainer, Event.fit_start))
++        replacement = trainer.loss_fn._head_topk
++        assert replacement is not None and replacement is not capture
++        assert list(head._forward_hooks) == [
++            before_handle.id,
++            after_handle.id,
++            replacement.hook_id,
++        ]
++    finally:
++        source.close()
++        before_handle.remove()
++        if after_handle is not None:
++            after_handle.remove()
++    assert trainer.loss_fn._head_topk is None
++    assert not head._forward_hooks
++
++
++@pytest.mark.parametrize(
++    "options",
++    [
++        {"pattern": "^other_head$"},
++        {"pattern": "head$"},
++        {"use_cuda_ce": False},
++        {"pp": 2},
++        {"cp": 2},
++        {"tp": 2},
++    ],
++)
++def test_unsupported_accuracy_binding_keeps_legacy_hooks(options):
++    source, model, trainer = _setup(**options)
++    try:
++        source.fit_start(_state(trainer, Event.fit_start))
++        assert trainer.loss_fn._head_topk is None
++        source.active = True
++        source.batch_start(_state(trainer, Event.batch_start))
++        scores = torch.tensor([[[1.0, 2.0, 0.0]]])
++        for head in model.values():
++            head(scores)
++        assert len(source._topk_chunks) == (
++            2 if options.get("pattern") == "head$" else 1
++        )
++        for chunk in source._topk_chunks:
++            torch.testing.assert_close(chunk, torch.tensor([[[1, 0]]]))
++    finally:
++        source.close()
++    assert all(not head._forward_hooks for head in model.values())
+diff --git a/torchtitan/callbacks/base.py b/torchtitan/callbacks/base.py
+index 65e17db4b..07cb8235a 100644
+--- a/torchtitan/callbacks/base.py
++++ b/torchtitan/callbacks/base.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ from collections.abc import Callable, Iterator, Mapping, Sequence
+ from dataclasses import dataclass, field
+ from types import MappingProxyType
+-from typing import Any, ClassVar, TypeAlias
++from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
+ 
+ import torch
+ from torch.distributed.checkpoint.stateful import Stateful
+@@ -12,6 +12,9 @@ from torchtitan.config.schema.callbacks.base import CallbackConfig
+ from torchtitan.callbacks.metrics.emitters import MetricEmitter
+ from torchtitan.config.schema.protocols.types import StrEnum
+ 
++if TYPE_CHECKING:
++    from torchtitan.components.loss import ChunkedCELoss, HeadTopK
++
+ 
+ class Event(StrEnum):
+     """Every lifecycle point the trainer emits. Nothing else is dispatched."""
+@@ -157,8 +160,8 @@ class ObserverState:
+ 
+     Built by the handler once per event, after every mutator of that event
+     ran. There is no ``trainer`` field, no optimizer or scheduler object, no
+-    metrics processor: hyperparameters come back as copies, and the only way
+-    out is :meth:`record`. Modules are exposed as such -- hooks and
++    metrics processor: hyperparameters come back as copies, and metrics leave
++    through :meth:`record`. Modules are exposed as such -- hooks and
+     weight reads need them -- so an observer determined to write through one
+     still can; what the type says is that it must not.
+     """
+@@ -192,6 +195,7 @@ class ObserverState:
+     _acceptance_source: Any = field(default=None, repr=False)
+     # Filled by the callbacks of one event, emitted once when the event ends.
+     _records: list = field(default_factory=list, repr=False)
++    _head_topk_source: ChunkedCELoss | None = field(default=None, repr=False)
+ 
+     # -- reads ------------------------------------------------------------- #
+ 
+@@ -291,6 +295,31 @@ class ObserverState:
+                 s for s in self._acceptance_source.acceptance_sinks if s is not sink
+             ]
+ 
++    def bind_head_topk(
++        self, module: torch.nn.Module, capture: HeadTopK
++    ) -> Callable[[], None] | None:
++        """Bind the trainer accuracy hook to the CUDA CE head at fit start."""
++        loss_fn = self._head_topk_source
++        if (
++            self.event is not Event.fit_start
++            or loss_fn is None
++            or not loss_fn._use_cuda_ce
++            or loss_fn.lm_head is not module
++            or loss_fn._head_topk is not None
++            or capture.hook_id not in module._forward_hooks
++            or (self.parallel_dims.pp, self.parallel_dims.cp, self.parallel_dims.tp)
++            != (1, 1, 1)
++        ):
++            return None
++
++        loss_fn._head_topk = capture
++
++        def unbind() -> None:
++            if loss_fn._head_topk is capture:
++                loss_fn._head_topk = None
++
++        return unbind
++
+     # -- construction ------------------------------------------------------ #
+ 
+     @classmethod
+@@ -299,6 +328,12 @@ class ObserverState:
+         trainer = mutable.trainer
+         loss_fn = trainer.loss_fn
+         loss_weights = getattr(loss_fn, "loss_weights", None)
++        head_topk_source = None
++        if mutable.event is Event.fit_start:
++            from torchtitan.components.loss import ChunkedCELoss
++
++            if isinstance(loss_fn, ChunkedCELoss):
++                head_topk_source = loss_fn
+         return cls(
+             event=mutable.event,
+             step=int(trainer.step),
+@@ -331,6 +366,7 @@ class ObserverState:
+             ),
+             # The same buffer the mutators wrote into: one event, one emission.
+             _records=mutable._records,
++            _head_topk_source=head_topk_source,
+         )
+ 
+ 
+diff --git a/torchtitan/callbacks/sources/trainer_source.py b/torchtitan/callbacks/sources/trainer_source.py
+index 29a06934b..cfdcf3ff9 100644
+--- a/torchtitan/callbacks/sources/trainer_source.py
++++ b/torchtitan/callbacks/sources/trainer_source.py
+@@ -1,4 +1,5 @@
+ from collections import deque
++from collections.abc import Callable
+ import re
+ import time
+ 
+@@ -26,7 +27,7 @@ from torchtitan.callbacks.sources.base import (
+     canonical_fqn,
+     iter_logical_weights,
+ )
+-from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
++from torchtitan.components.loss import IGNORE_INDEX, HeadTopK, MTPLoss
+ from torchtitan.distributed.pipeline_parallel import in_metadata_probe
+ from torchtitan.tools.logging import logger
+ 
+@@ -77,6 +78,8 @@ class TrainerSource(MonitorSource):
+         self._param_names_by_id: dict[int, list[str]] | None = None
+         self._warned_lr_conflicts = False
+         self._topk_chunks: list[torch.Tensor] = []
++        self._head_topk: HeadTopK | None = None
++        self._unbind_head_topk: Callable[[], None] | None = None
+         # Device-side [hits_k1..hits_kn, valid_tokens] accumulator: .item()
+         # per microbatch would host-sync inside the training step.
+         self._counts: torch.Tensor | None = None
+@@ -100,6 +103,7 @@ class TrainerSource(MonitorSource):
+         self.close()
+         pattern = re.compile(self.config.logits_module_pattern)
+         self._logits_hooked = False
++        matched_module = None
+         for model_part in state.model_parts:
+             for module_name, module in model_part.named_modules():
+                 if module_name and pattern.search(canonical_fqn(module_name)):
+@@ -107,6 +111,22 @@ class TrainerSource(MonitorSource):
+                         module.register_forward_hook(self._logits_hook)
+                     )
+                     self._logits_hooked = True
++                    matched_module = module
++        if (
++            type(self) is TrainerSource
++            and len(self._handles) == 1
++            and matched_module is not None
++        ):
++            capture = HeadTopK(
++                hook_id=self._handles[0].id,
++                k=self._ks[-1],
++                # Stitching replaces the list after each microbatch.
++                emit=lambda ids: self._topk_chunks.append(ids),
++                should_capture=self._should_capture_topk,
++            )
++            self._unbind_head_topk = state.bind_head_topk(matched_module, capture)
++            if self._unbind_head_topk is not None:
++                self._head_topk = capture
+         if not self._logits_hooked and not state.parallel_dims.pp_enabled:
+             raise ValueError(
+                 f"TrainerSource: topk_accuracy is configured but no module "
+@@ -127,16 +147,29 @@ class TrainerSource(MonitorSource):
+         self._topk_chunks.clear()
+         self._counts = None
+ 
++    def close(self) -> None:
++        if self._unbind_head_topk is not None:
++            self._unbind_head_topk()
++            self._unbind_head_topk = None
++            self._head_topk = None
++        super().close()
++
+     def _logits_hook(self, module: nn.Module, inputs: tuple, output: object) -> None:
+-        if in_metadata_probe():
++        if self._head_topk is not None and self._head_topk.suppress_hook:
+             return
+         del module, inputs
+-        if not self.active or torch.compiler.is_compiling() or self._is_recompute():
+-            return
+-        if isinstance(output, (torch.Tensor, DTensor)):
++        if self._should_capture_topk() and isinstance(output, (torch.Tensor, DTensor)):
+             with torch.no_grad():
+                 self._topk_chunks.append(self._global_topk_ids(output))
+ 
++    def _should_capture_topk(self) -> bool:
++        return (
++            self.active
++            and not in_metadata_probe()
++            and not torch.compiler.is_compiling()
++            and not self._is_recompute()
++        )
++
+     def _global_topk_ids(self, logits: torch.Tensor) -> torch.Tensor:
+         """Top-k vocab ids per position; merges vocab shards under loss parallel."""
+         kmax = self._ks[-1]
+diff --git a/torchtitan/components/loss.py b/torchtitan/components/loss.py
+index 9a594bf30..77be4a0e1 100644
+--- a/torchtitan/components/loss.py
++++ b/torchtitan/components/loss.py
+@@ -8,6 +8,7 @@ import weakref
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable, Iterator
+ from contextlib import contextmanager, nullcontext
++from dataclasses import dataclass
+ from functools import partial
+ from typing import TypeAlias
+ 
+@@ -15,7 +16,6 @@ import torch
+ import torch.nn as nn
+ from torch.distributed.fsdp import FSDPModule
+ from torch.distributed.tensor import DTensor
+-from torch.nn.modules import module as nn_module
+ 
+ from torchtitan.config import CompileConfig, Configurable
+ from torchtitan.config.schema.components.loss import (
+@@ -25,14 +25,25 @@ from torchtitan.config.schema.components.loss import (
+     MSELossConfig,
+     MTPLossConfig,
+ )
++from torchtitan.distributed._lm_head_hooks import (
++    head_exposes_logits as _head_exposes_logits,
++    head_has_non_native_forward_pre_hooks,
++)
+ from torchtitan.distributed.fsdp import (
+     deferred_head_groups,
+     get_fsdp_param_groups,
+     shares_fsdp_group_outside_head,
+ )
+-from torchtitan.ops.cuda_ce import cuda_ce, cuda_ce_supported, prepare_cuda_ce
++from torchtitan.ops.cuda_ce import (
++    cuda_ce,
++    cuda_ce_supported,
++    cuda_ce_with_topk,
++    prepare_cuda_ce,
++    prepare_cuda_ce_topk_lut,
++)
+ from torchtitan.tools.logging import logger
+ from torchtitan.models.common.aux_loss_math import vocabulary_z_loss_per_token
++from torchtitan.models.common.regularization import apply_softcap
+ from torchtitan.protocols.batch import BatchMetadata
+ 
+ # PyTorch's default ignore index for cross-entropy loss
+@@ -495,26 +506,15 @@ def _is_plain_fsdp(module: nn.Module) -> bool:
+     return isinstance(module, FSDPModule) and not isinstance(module, GFSDPModule)
+ 
+ 
+-def _head_exposes_logits(head: nn.Module) -> bool:
+-    if (
+-        nn_module._global_forward_hooks
+-        or nn_module._global_backward_hooks
+-        or nn_module._global_backward_pre_hooks
+-        or head._backward_hooks
+-        or head._backward_pre_hooks
+-    ):
+-        return True
+-    native_hook = None
+-    if isinstance(head, FSDPModule):
+-        state = head._get_fsdp_state()
+-        policy = getattr(state, "_mp_policy", None)
+-        if getattr(policy, "output_dtype", None) not in (None, torch.bfloat16):
+-            return True
+-        native_hook = getattr(state, "_post_forward_hook_handle", None)
+-    return any(
+-        native_hook is None or hook_id != native_hook.id
+-        for hook_id in head._forward_hooks
+-    )
++@dataclass
++class HeadTopK:
++    """One registered accuracy observer on the loss-owned head."""
++
++    hook_id: int
++    k: int
++    emit: Callable[[torch.Tensor], None]
++    should_capture: Callable[[], bool]
++    suppress_hook: bool = False
+ 
+ 
+ class ChunkedCELoss(CrossEntropyLoss):
+@@ -561,6 +561,7 @@ class ChunkedCELoss(CrossEntropyLoss):
+         self._cuda_ce_fallback_logged = False
+         self._ce_gradient_scales = _ce_gradient_scales
+         self._reduce_cuda_ce = _sum_row_normalized_losses
++        self._head_topk: HeadTopK | None = None
+         if (
+             self._use_cuda_ce
+             and compile_config is not None
+@@ -702,8 +703,17 @@ class ChunkedCELoss(CrossEntropyLoss):
+ 
+         total_loss = hidden_states.new_zeros((), dtype=torch.float32)
+ 
++        topk = self._head_topk
++        if topk is not None and (
++            topk.hook_id not in lm_head._forward_hooks
++            or lm_head._compiled_call_impl is not None
++            or torch.compiler.is_compiling()
++        ):
++            topk = None
++        topk_hook_id = topk.hook_id if topk is not None else None
+         ce_scales = None
+         softcap = 0.0
++        has_external_pre_hooks = False
+         if (
+             optimize_head
+             and hidden_states.is_cuda
+@@ -711,7 +721,9 @@ class ChunkedCELoss(CrossEntropyLoss):
+             and not isinstance(hidden_states, DTensor)
+             and not self._cuda_ce_has_vocab_z_loss
+             and argmax_sink is None
+-            and not _head_exposes_logits(lm_head)
++            and not _head_exposes_logits(
++                lm_head, ignored_forward_hook_id=topk_hook_id
++            )
+             and (num_heads == 1 or (num_heads == 2 and mtp_weight is not None))
+             and labels.dtype == torch.int64
+         ):
+@@ -725,6 +737,7 @@ class ChunkedCELoss(CrossEntropyLoss):
+             if head_type is Unembedding:
+                 assert isinstance(lm_head, Unembedding)
+                 softcap = lm_head.logit_softcap
++            has_external_pre_hooks = head_has_non_native_forward_pre_hooks(lm_head)
+             fp32 = torch.finfo(torch.float32)
+             if (
+                 head_type in (Linear, Unembedding)
+@@ -734,6 +747,7 @@ class ChunkedCELoss(CrossEntropyLoss):
+                     softcap == 0.0
+                     or (
+                         fp32.tiny <= softcap <= 1.0 / fp32.tiny
++                        and not has_external_pre_hooks
+                         and "hidden_z_loss"
+                         not in getattr(lm_head, "_aux_loss_kinds", ())
+                     )
+@@ -745,6 +759,21 @@ class ChunkedCELoss(CrossEntropyLoss):
+                     valid_target_counts, scale, mtp_weight
+                 )
+ 
++        capture_topk = (
++            topk
++            if ce_scales is not None
++            and topk is not None
++            and topk.should_capture()
++            and not has_external_pre_hooks
++            else None
++        )
++        topk_lut = (
++            prepare_cuda_ce_topk_lut(softcap, hidden_states.device)
++            if capture_topk is not None and capture_topk.k == 20
++            else None
++        )
++        main_batch = hidden_states.shape[0] // num_heads
++
+         # Keep the weight unsharded across chunks, coalesce the per-chunk grad
+         # syncs into one reduce-scatter, and give back what the caller set.
+         fsdp_state = None
+@@ -771,7 +800,9 @@ class ChunkedCELoss(CrossEntropyLoss):
+                     select_direct_head_dw,
+                 )
+ 
+-                direct_dw = select_direct_head_dw(lm_head, h_chunks)
++                direct_dw = select_direct_head_dw(
++                    lm_head, h_chunks, ignored_forward_hook_id=topk_hook_id
++                )
+             fsdp_head.set_reshard_after_forward(False)
+             fsdp_head.set_reshard_after_backward(False)
+             # The reduce_grads flag suppresses chunk reduce-scatter without changing
+@@ -797,6 +828,10 @@ class ChunkedCELoss(CrossEntropyLoss):
+         token_offset = 0
+         try:
+             with direct_dw or nullcontext():
++                if capture_topk is not None:
++                    # The stock hook keeps its position when another observer
++                    # needs the public output of the module.
++                    capture_topk.suppress_hook = True
+                 last_idx = len(label_chunks) - 1
+                 for i, label_chunk in enumerate(label_chunks):
+                     h_chunk = h_chunks[i]
+@@ -853,17 +888,55 @@ class ChunkedCELoss(CrossEntropyLoss):
+                         if raw_logits:
+                             projection_kwargs["raw_logits"] = True
+                         logits = lm_head(h_chunk, **projection_kwargs)
+-                        dlogits = None
+-                        if (
++                        consume_logits = (
+                             ce_scales is not None
+                             and logits.requires_grad
+                             and logits._base is None
+                             and cuda_ce_supported(logits, label_chunk)
+-                        ):
+-                            dlogits = logits.detach()
+-                            token_losses = cuda_ce(
+-                                dlogits, label_chunk, ce_scales, softcap
++                            # A non-native pre-hook can install an output hook
++                            # during a cap-zero projection.
++                            and (
++                                not has_external_pre_hooks
++                                or not _head_exposes_logits(
++                                    lm_head, ignored_forward_hook_id=topk_hook_id
++                                )
+                             )
++                        )
++                        if raw_logits and not consume_logits:
++                            logits = apply_softcap(logits, softcap)
++                        dlogits = logits.detach() if consume_logits else None
++                        token_losses = None
++                        if capture_topk is not None:
++                            observed = None
++                            if dlogits is not None:
++                                assert ce_scales is not None
++                                observed = cuda_ce_with_topk(
++                                    dlogits,
++                                    label_chunk,
++                                    ce_scales,
++                                    softcap,
++                                    main_batch,
++                                    capture_topk.k,
++                                    softcap_lut=topk_lut,
++                                )
++                            if observed is None:
++                                scores = logits.detach()
++                                if raw_logits and consume_logits:
++                                    scores = apply_softcap(scores, softcap)
++                                # Keep native launch geometry for arbitrary k.
++                                ids = scores.topk(capture_topk.k, dim=-1).indices[
++                                    :main_batch
++                                ]
++                                del scores
++                            else:
++                                token_losses, ids = observed
++                            capture_topk.emit(ids)
++                        if dlogits is not None:
++                            assert ce_scales is not None
++                            if token_losses is None:
++                                token_losses = cuda_ce(
++                                    dlogits, label_chunk, ce_scales, softcap
++                                )
+                             chunk_loss = self._chunk_loss(
+                                 logits,
+                                 label_chunk,
+@@ -875,12 +948,6 @@ class ChunkedCELoss(CrossEntropyLoss):
+                                 logger.info("CUDA CE active (softcap=%g)", softcap)
+                                 self._cuda_ce_logged = True
+                         else:
+-                            if raw_logits:
+-                                from torchtitan.models.common.regularization import (
+-                                    apply_softcap,
+-                                )
+-
+-                                logits = apply_softcap(logits, softcap)
+                             chunk_loss = self._chunk_loss(
+                                 logits,
+                                 label_chunk,
+@@ -918,11 +985,12 @@ class ChunkedCELoss(CrossEntropyLoss):
+                                 assert h_chunk.grad is not None
+                                 grad_accumulator.add(h_chunk.grad)
+                                 h_chunk.grad = None
+-                        if dlogits is not None:
+-                            del dlogits, logits
++                        del dlogits, logits, chunk_loss
+                     token_offset = token_end
+             completed = True
+         finally:
++            if capture_topk is not None:
++                capture_topk.suppress_hook = False
+             if fsdp_head is not None and fsdp_state is not None:
+                 fsdp_head.set_is_last_backward(was_last_backward)
+                 fsdp_state._auto_reshard_after_forward = was_auto_reshard
+diff --git a/torchtitan/distributed/_lm_head_hooks.py b/torchtitan/distributed/_lm_head_hooks.py
+new file mode 100644
+index 000000000..72a30959a
+--- /dev/null
++++ b/torchtitan/distributed/_lm_head_hooks.py
+@@ -0,0 +1,96 @@
++"""Inspect the live module hooks that affect chunked LM-head optimization."""
++
++from collections.abc import Callable, Mapping
++from types import MethodType
++from typing import TYPE_CHECKING
++
++import torch
++from torch.distributed.fsdp import FSDPModule
++from torch.nn.modules import module as module_hooks
++
++if TYPE_CHECKING:
++    from .gfsdp._state import GFSDPState
++
++
++def _native_hook_id(hooks: Mapping[int, Callable], expected: Callable) -> int | None:
++    # Singleton FSDP and GFSDP register these bound methods directly. Grouped
++    # states install closures, which this check deliberately leaves unrecognized.
++    if not isinstance(expected, MethodType):
++        return None
++    for hook_id, hook in hooks.items():
++        if (
++            isinstance(hook, MethodType)
++            and hook.__self__ is expected.__self__
++            and hook.__func__ is expected.__func__
++        ):
++            return hook_id
++    return None
++
++
++def _has_backward_or_global_output_hooks(head: torch.nn.Module) -> bool:
++    return bool(
++        head._backward_pre_hooks
++        or head._backward_hooks
++        or module_hooks._global_forward_hooks
++        or module_hooks._global_backward_pre_hooks
++        or module_hooks._global_backward_hooks
++    )
++
++
++def head_exposes_logits(
++    head: torch.nn.Module, *, ignored_forward_hook_id: int | None = None
++) -> bool:
++    """Whether output hooks or the FSDP output cast rule out in-place CUDA CE."""
++    if _has_backward_or_global_output_hooks(head):
++        return True
++    native_hook_id = None
++    if isinstance(head, FSDPModule):
++        state = head._get_fsdp_state()
++        if state._mp_policy.output_dtype not in (None, torch.bfloat16):
++            return True
++        native_hook_id = _native_hook_id(head._forward_hooks, state._post_forward)
++    return any(
++        hook_id != native_hook_id and hook_id != ignored_forward_hook_id
++        for hook_id in head._forward_hooks
++    )
++
++
++def head_has_non_native_forward_pre_hooks(head: torch.nn.Module) -> bool:
++    """Whether a pre-hook could change the requested raw projection."""
++    if module_hooks._global_forward_pre_hooks:
++        return True
++    hooks = head._forward_pre_hooks
++    if not hooks:
++        return False
++    return (
++        len(hooks) != 1
++        or not isinstance(head, FSDPModule)
++        or _native_hook_id(hooks, head._get_fsdp_state()._pre_forward) is None
++    )
++
++
++def has_only_native_gfsdp_hooks(
++    head: torch.nn.Module,
++    state: "GFSDPState",
++    *,
++    ignored_forward_hook_id: int | None = None,
++) -> bool:
++    """Require both native hooks and, if supplied, the exact allowed hook."""
++    if (
++        _has_backward_or_global_output_hooks(head)
++        or module_hooks._global_forward_pre_hooks
++        or len(head._forward_pre_hooks) != 1
++        or _native_hook_id(head._forward_pre_hooks, state._pre_forward) is None
++    ):
++        return False
++    hooks = head._forward_hooks
++    native_hook_id = _native_hook_id(hooks, state._post_forward)
++    if native_hook_id is None:
++        return False
++    if ignored_forward_hook_id is None:
++        return len(hooks) == 1
++    return (
++        len(hooks) == 2
++        and ignored_forward_hook_id != native_hook_id
++        and ignored_forward_hook_id in hooks
++    )
+diff --git a/torchtitan/distributed/gfsdp/_direct_head_dw.py b/torchtitan/distributed/gfsdp/_direct_head_dw.py
+index f720d06ce..370e1fa92 100644
+--- a/torchtitan/distributed/gfsdp/_direct_head_dw.py
++++ b/torchtitan/distributed/gfsdp/_direct_head_dw.py
+@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING
+ import torch
+ import torch.distributed as dist
+ import torch.nn.functional as F
+-from torch.nn.modules import module as module_hooks
++
++from torchtitan.distributed._lm_head_hooks import (
++    has_only_native_gfsdp_hooks as _has_native_hooks,
++)
+ 
+ from ._common import TrainingState
+ from ._direct_head_dw_writer import _LtPlan, HeadDwWriter
+@@ -13,21 +16,6 @@ from ._direct_head_dw_writer import _LtPlan, HeadDwWriter
+ if TYPE_CHECKING:
+     from ._param import GFSDPParam
+     from ._param_group import GFSDPBufferContext, GFSDPParamGroup
+-    from ._state import GFSDPState
+-
+-
+-def _has_native_hooks(head: torch.nn.Module, state: "GFSDPState") -> bool:
+-    # Hooks can change the planned input or add a gradient through the weight.
+-    return (
+-        tuple(head._forward_pre_hooks.values()) == (state._pre_forward,)
+-        and tuple(head._forward_hooks.values()) == (state._post_forward,)
+-        and not head._backward_pre_hooks
+-        and not head._backward_hooks
+-        and not module_hooks._global_forward_pre_hooks
+-        and not module_hooks._global_forward_hooks
+-        and not module_hooks._global_backward_pre_hooks
+-        and not module_hooks._global_backward_hooks
+-    )
+ 
+ 
+ def has_native_head_forward(
+@@ -202,7 +190,10 @@ class _DirectHeadLinear(torch.autograd.Function):
+ 
+ 
+ def select_direct_head_dw(
+-    head: torch.nn.Module, chunks: list[torch.Tensor]
++    head: torch.nn.Module,
++    chunks: list[torch.Tensor],
++    *,
++    ignored_forward_hook_id: int | None = None,
+ ) -> DirectHeadDw | None:
+     """Prepare direct FP32 accumulation for an eligible, synchronized GFSDP head."""
+     from torchtitan.models.common.embeddings.token_debeddings import Unembedding
+@@ -237,7 +228,9 @@ def select_direct_head_dw(
+         or state._modules != (head,)
+         or not state._own_grad_buffer
+         or len(groups) != 1
+-        or not _has_native_hooks(head, state)
++        or not _has_native_hooks(
++            head, state, ignored_forward_hook_id=ignored_forward_hook_id
++        )
+     ):
+         return None
+     (group,) = groups
+diff --git a/torchtitan/ops/_cuda_ce.cu b/torchtitan/ops/_cuda_ce.cu
+index b76d6d8ab..7a1f2d9ba 100644
+--- a/torchtitan/ops/_cuda_ce.cu
++++ b/torchtitan/ops/_cuda_ce.cu
+@@ -9,10 +9,13 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cooperative_groups.h>
++#include <cub/block/block_scan.cuh>
+ #include <cuda_bf16.h>
+ #include <cuda_runtime.h>
+ #include <limits>
+ #include <math_constants.h>
++#include <optional>
++#include <tuple>
+ 
+ namespace {
+ 
+@@ -137,11 +140,11 @@ __global__ __launch_bounds__(threads) void generic_cross_entropy(
+     }
+ }
+ 
+-template <bool softcap, bool reciprocal>
+-void launch(
++template <bool softcap, bool reciprocal, bool monitored>
++bool launch(
+     __nv_bfloat16* logits, const int64_t* labels, float* loss, const float* scales,
+     int64_t rows, int64_t chunk_tokens, int64_t vocab, float cap, float inv_cap,
+-    cudaStream_t stream
++    cudaStream_t stream, const uint16_t* softcap_lut, uint64_t* candidates, int64_t capture_tokens
+ ) {
+     // CUDA gridDim.x is limited to INT_MAX; each tuned row uses eight CTAs.
+     if (vocab == fast_vocab && rows <= INT_MAX / cluster_ctas &&
+@@ -158,24 +161,30 @@ void launch(
+         config.stream = stream;
+         config.attrs = &attribute;
+         config.numAttrs = 1;
++        const auto kernel = ordered_cross_entropy<cluster_ctas, threads, softcap, reciprocal, monitored>;
+         const auto status = cudaLaunchKernelEx(
+-            &config, ordered_cross_entropy<cluster_ctas, threads, softcap, reciprocal>,
+-            logits, labels, loss, scales, chunk_tokens, cap, inv_cap
++            &config, kernel, logits, labels, loss, scales, chunk_tokens, cap, inv_cap,
++            softcap_lut, candidates, capture_tokens
+         );
+-        if (status == cudaSuccess) return;
++        if (status == cudaSuccess) return true;
+         // A smaller GPU partition can have fewer SMs in its largest cluster.
+         if (status != cudaErrorInvalidClusterSize) C10_CUDA_CHECK(status);
+         cudaGetLastError();
+     }
+-    generic_cross_entropy<softcap, reciprocal><<<rows, threads, 0, stream>>>(
+-        logits, labels, loss, scales, chunk_tokens, vocab, cap, inv_cap
+-    );
+-    C10_CUDA_KERNEL_LAUNCH_CHECK();
++    if constexpr (!monitored) {
++        generic_cross_entropy<softcap, reciprocal><<<rows, threads, 0, stream>>>(
++            logits, labels, loss, scales, chunk_tokens, vocab, cap, inv_cap
++        );
++        C10_CUDA_KERNEL_LAUNCH_CHECK();
++        return true;
++    }
++    return false;
+ }
+ 
+-at::Tensor cuda_ce_consume(
++template <bool monitored>
++std::tuple<at::Tensor, at::Tensor> cuda_ce_consume_impl(
+     const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
+-    double softcap
++    double softcap, int64_t main_rows, const std::optional<at::Tensor>& softcap_lut
+ ) {
+     TORCH_CHECK(logits.is_cuda() && labels.device() == logits.device() &&
+         gradient_scales.device() == logits.device(), "CUDA CE requires the same CUDA device");
+@@ -200,34 +209,93 @@ at::Tensor cuda_ce_consume(
+     TORCH_CHECK(at::cuda::getDeviceProperties(logits.get_device())->major >= 9,
+         "CUDA CE requires compute capability 9.0 or higher");
+     const auto stream = c10::cuda::getCurrentCUDAStream(logits.get_device()).stream();
+-    auto losses = at::empty(labels.sizes(), logits.options().dtype(at::kFloat));
+     const int64_t rows = labels.numel();
+-    if (rows == 0) return losses;
++    const auto chunk_tokens = labels.size(1);
++    const auto vocab = logits.size(2);
++    int64_t capture_tokens = 0;
++    const uint16_t* lut = nullptr;
++    if constexpr (monitored) {
++        if (main_rows <= 0 || main_rows > labels.size(0) || vocab != fast_vocab) return {};
++        capture_tokens = main_rows * chunk_tokens;
++        if (capture_tokens == 0 || (softcap != 0.0 && softcap != 30.0)) return {};
++        if (softcap > 0) {
++            TORCH_CHECK(softcap_lut && softcap_lut->device() == logits.device() &&
++                softcap_lut->scalar_type() == at::kBFloat16 && softcap_lut->is_contiguous() &&
++                softcap_lut->numel() == 65536, "CUDA CE requires the eager BF16 softcap lookup table");
++            lut = reinterpret_cast<const uint16_t*>(softcap_lut->data_ptr<c10::BFloat16>());
++        }
++    }
++    auto losses = at::empty(labels.sizes(), logits.options().dtype(at::kFloat));
++    if (rows == 0) return {losses, {}};
+ 
+     auto* x = reinterpret_cast<__nv_bfloat16*>(logits.data_ptr<c10::BFloat16>());
+     const auto* y = labels.data_ptr<int64_t>();
+     auto* out = losses.data_ptr<float>();
+     const auto* scales = gradient_scales.data_ptr<float>();
+-    const auto chunk_tokens = labels.size(1);
+-    const auto vocab = logits.size(2);
++    at::Tensor workspace;
++    uint64_t* candidates = nullptr;
++    if constexpr (monitored) {
++        workspace = at::empty(
++            {capture_tokens, topk_candidate_slots}, logits.options().dtype(at::kLong)
++        );
++        candidates = reinterpret_cast<uint64_t*>(workspace.data_ptr<int64_t>());
++    }
++    bool launched;
+     if (cap == 0.0f) {
+-        launch<false, false>(x, y, out, scales, rows, chunk_tokens, vocab, cap, 0.0f, stream);
++        launched = launch<false, false, monitored>(
++            x, y, out, scales, rows, chunk_tokens, vocab, cap, 0.0f, stream, lut, candidates, capture_tokens
++        );
+     } else {
+         // CUDA eager division by a scalar uses a float32 reciprocal. Extreme
+         // caps need strict division so the reciprocal itself cannot overflow.
+         const double inv_cap = 1.0 / softcap;
+         if (inv_cap >= std::numeric_limits<float>::min() &&
+             inv_cap <= std::numeric_limits<float>::max()) {
+-            launch<true, true>(x, y, out, scales, rows, chunk_tokens, vocab, cap,
+-                static_cast<float>(inv_cap), stream);
++            launched = launch<true, true, monitored>(
++                x, y, out, scales, rows, chunk_tokens, vocab, cap, static_cast<float>(inv_cap),
++                stream, lut, candidates, capture_tokens
++            );
++        } else if constexpr (!monitored) {
++            launched = launch<true, false, false>(
++                x, y, out, scales, rows, chunk_tokens, vocab, cap, 0.0f, stream, nullptr, nullptr, 0
++            );
+         } else {
+-            launch<true, false>(x, y, out, scales, rows, chunk_tokens, vocab, cap, 0.0f, stream);
++            return {};
+         }
+     }
++    if (!launched) return {};
+     // The CUDA kernel writes through data_ptr. Bump the shared version counter
+     // so autograd can detect any saved aliases of the consumed storage.
+     if (!logits.is_inference()) logits.unsafeGetTensorImpl()->bump_version();
+-    return losses;
++    if constexpr (monitored) {
++        auto scores = at::empty({capture_tokens, accuracy_topk}, logits.options());
++        auto indices = at::empty({capture_tokens, accuracy_topk}, logits.options().dtype(at::kLong));
++        assemble_topk_scores<<<capture_tokens, merge_topk_threads, 0, stream>>>(
++            candidates, reinterpret_cast<uint16_t*>(scores.data_ptr<c10::BFloat16>()),
++            indices.data_ptr<int64_t>()
++        );
++        C10_CUDA_KERNEL_LAUNCH_CHECK();
++        // The width-20 unstable CUDA sort is also the finish of ATen topk.
++        const auto sorted = at::sort(scores, /* stable= */ std::optional<bool>(false), -1, true);
++        return {losses, indices.gather(-1, std::get<1>(sorted)).view({main_rows, chunk_tokens, accuracy_topk})};
++    }
++    return {losses, {}};
++}
++
++at::Tensor cuda_ce_consume(
++    const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
++    double softcap
++) {
++    return std::get<0>(cuda_ce_consume_impl<false>(logits, labels, gradient_scales, softcap, 0, std::nullopt));
++}
++
++std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> cuda_ce_consume_with_topk(
++    const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
++    double softcap, int64_t main_rows, const std::optional<at::Tensor>& softcap_lut
++) {
++    auto [losses, ids] = cuda_ce_consume_impl<true>(logits, labels, gradient_scales, softcap, main_rows, softcap_lut);
++    if (!losses.defined()) return {std::nullopt, std::nullopt};
++    return {losses, ids};
+ }
+ 
+ } // namespace
+@@ -235,8 +303,11 @@ at::Tensor cuda_ce_consume(
+ TORCH_LIBRARY_FRAGMENT(torchtitan, m) {
+     m.def("cuda_ce_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
+           "float cap) -> Tensor");
++    m.def("cuda_ce_consume_with_topk(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
++          "float cap, int main_rows, Tensor? softcap_lut) -> (Tensor?, Tensor?)");
+ }
+ 
+ TORCH_LIBRARY_IMPL(torchtitan, CUDA, m) {
+     m.impl("cuda_ce_consume", &cuda_ce_consume);
++    m.impl("cuda_ce_consume_with_topk", &cuda_ce_consume_with_topk);
+ }
+diff --git a/torchtitan/ops/_cuda_ce_ordered.cuh b/torchtitan/ops/_cuda_ce_ordered.cuh
+index 88aebe527..75fdb010b 100644
+--- a/torchtitan/ops/_cuda_ce_ordered.cuh
++++ b/torchtitan/ops/_cuda_ce_ordered.cuh
+@@ -33,10 +33,21 @@ __device__ __forceinline__ float softcap_backward(float grad, float tangent, flo
+     return divide_by_cap<reciprocal>((grad * cap) * (1.0f - tangent * tangent), cap, inv_cap);
+ }
+ 
+-template <int ctas, int threads, bool softcap, bool reciprocal>
++#include "_cuda_ce_topk.cuh"
++
++template <int part, int threads>
++__device__ void clear_ignored_row(uint4* vectors, float* row_loss, int base) {
++    for (int i = threadIdx.x; i < part / vector_width; i += threads) {
++        if (base + i * vector_width < fast_vocab) vectors[i] = {};
++    }
++    if (base == 0 && threadIdx.x == 0) *row_loss = 0.0f;
++}
++
++template <int ctas, int threads, bool softcap, bool reciprocal, bool monitored>
+ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
+     __nv_bfloat16* logits, const int64_t* target, float* loss,
+-    const float* scales, int64_t chunk_tokens, float cap, float inv_cap
++    const float* scales, int64_t chunk_tokens, float cap, float inv_cap,
++    const uint16_t* softcap_lut, uint64_t* candidates, int64_t capture_tokens
+ ) {
+     constexpr int tiles = tiles_per_row / ctas;
+     constexpr int part = tiles * tile_width;
+@@ -44,6 +55,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
+     constexpr int warps_per_tile = (threads / 32) / tiles;
+     static_assert(4 % warps_per_tile == 0);
+     static_assert(!reciprocal || softcap);
++    static_assert(!monitored || !softcap || reciprocal);
+     const auto cluster = cg::this_cluster();
+     const int rank = cluster.block_rank();
+     const int64_t row = static_cast<int64_t>(blockIdx.x) / ctas;
+@@ -54,18 +66,18 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
+     const int base = rank * part;
+     auto* vectors = reinterpret_cast<uint4*>(logits + row * fast_vocab) + base / vector_width;
+     const int64_t source_label = target[row];
+-    if (source_label == ignore_index) {
+-        for (int i = threadIdx.x; i < part / vector_width; i += threads) {
+-            if (base + i * vector_width < fast_vocab) vectors[i] = {};
+-        }
+-        if (rank == 0 && threadIdx.x == 0) loss[row] = 0.0f;
++    const bool ignored = source_label == ignore_index;
++    const bool capture = monitored && row < capture_tokens;
++    if (ignored && !capture) {
++        clear_ignored_row<part, threads>(vectors, loss + row, base);
+         return;
+     }
+-    CUDA_KERNEL_ASSERT(source_label >= 0 && source_label < fast_vocab);
++    CUDA_KERNEL_ASSERT(ignored || (source_label >= 0 && source_label < fast_vocab));
+     const int label = static_cast<int>(source_label);
+ 
+     extern __shared__ uint4 staged[];
+     __shared__ float tile_max[tiles], tile_sum[tiles];
++    __shared__ uint32_t metric_raw_tile_max[monitored ? tiles : 1];
+     __shared__ float warp_data[tiles][4];
+     __shared__ float prefix[tiles_per_row];
+     __shared__ float log_denominator;
+@@ -112,6 +124,9 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
+         for (int i = 1; i < warps_per_tile; ++i) {
+             local_max = fmaxf(local_max, warp_data[tile][i]);
+         }
++        if constexpr (monitored) {
++            if (capture) metric_raw_tile_max[tile] = topk_score(__float_as_uint(local_max) >> 16);
++        }
+         if constexpr (reciprocal) {
+             // Softcap and the BF16 conversion are monotone. Each physical
+             // tile has valid values, so raw -inf padding cannot raise its max.
+@@ -120,6 +135,20 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
+         tile_max[tile] = local_max;
+     }
+     cluster.sync();
++    if constexpr (monitored) {
++        if (capture) {
++            emit_topk_candidates<part, threads, softcap>(
++                staged, metric_raw_tile_max, base, tiles, softcap_lut,
++                candidates + row * topk_candidate_slots, cluster
++            );
++        }
++        if (ignored) {
++            // All blocks must finish reading the cluster's cutoff state.
++            cluster.sync();
++            clear_ignored_row<part, threads>(vectors, loss + row, base);
++            return;
++        }
++    }
+ 
+     if (thread_warp == 0) {
+         float value = cluster.map_shared_rank(tile_max, lane / tiles)[lane % tiles];
+diff --git a/torchtitan/ops/_cuda_ce_topk.cuh b/torchtitan/ops/_cuda_ce_topk.cuh
+new file mode 100644
+index 000000000..ed22c316e
+--- /dev/null
++++ b/torchtitan/ops/_cuda_ce_topk.cuh
+@@ -0,0 +1,217 @@
++#pragma once
++
++constexpr int accuracy_topk = 20;
++constexpr int topk_candidate_slots = 2 * cluster_ctas * accuracy_topk;
++constexpr int radix_digits = 256;
++constexpr uint32_t first_numeric_key = 0x007fU;
++constexpr uint32_t numeric_keys_end = 0xff81U;
++constexpr uint32_t nan_key = 0xffffU;
++
++__device__ __forceinline__ uint32_t topk_score(uint16_t bits) {
++    // ATen CUDA radix selection ranks all NaNs first and +0 above -0.
++    if ((bits & 0x7fffU) > 0x7f80U) return nan_key;
++    return bits ^ ((bits & 0x8000U) ? 0xffffU : 0x8000U);
++}
++
++__device__ __forceinline__ uint16_t score_bits(const uint4& value, int i) {
++    const uint32_t pairs[] = {value.x, value.y, value.z, value.w};
++    return static_cast<uint16_t>(pairs[i / 2] >> ((i % 2) * 16));
++}
++
++__device__ __forceinline__ uint32_t capped_key(const uint16_t* lut, uint32_t raw_key) {
++    const uint16_t bits = raw_key ^ ((raw_key & 0x8000U) ? 0x8000U : 0xffffU);
++    return topk_score(lut[bits]);
++}
++
++// The ordered BF16 numeric keys are contiguous. NaNs share a separate key.
++template <bool upper>
++__device__ uint32_t equal_range_bound(const uint16_t* lut, uint32_t cutoff, uint32_t raw_cutoff) {
++    uint32_t begin = upper ? raw_cutoff : first_numeric_key;
++    uint32_t end = upper ? numeric_keys_end : raw_cutoff;
++    while (begin < end) {
++        const uint32_t mid = (begin + end) / 2;
++        const uint32_t key = capped_key(lut, mid);
++        if (key < cutoff || (upper && key == cutoff)) begin = mid + 1;
++        else end = mid;
++    }
++    return begin;
++}
++
++template <bool high_digit, int part, int threads>
++__device__ void count_score_digits(
++    const uint4* staged, int base, uint32_t min_key, uint32_t high, uint32_t* bins
++) {
++    bins[threadIdx.x] = 0;
++    __syncthreads();
++    #pragma unroll 1
++    for (int i = 0; i < part / (threads * vector_width); ++i) {
++        const int vector = threadIdx.x + i * threads;
++        const bool valid = base + vector * vector_width < fast_vocab;
++        const uint4 scores = staged[vector];
++        #pragma unroll
++        for (int j = 0; j < vector_width; ++j) {
++            const uint32_t key = topk_score(score_bits(scores, j));
++            const bool qualifies = valid && key >= min_key && (high_digit || (key >> 8) == high);
++            if (qualifies) {
++                const uint32_t digit = high_digit ? key >> 8 : key & 0xffU;
++                // Combine each active subgroup to avoid one atomic per lane
++                // for a row with many equal scores.
++                const uint32_t peers = __match_any_sync(__activemask(), digit);
++                if (int(threadIdx.x % 32) == __ffs(peers) - 1) {
++                    atomicAdd(bins + digit, __popc(peers));
++                }
++            }
++        }
++    }
++}
++
++template <int part, int threads, bool softcap>
++__device__ void emit_topk_candidates(
++    const uint4* staged, const uint32_t* tile_maxima, int base, int tiles,
++    const uint16_t* lut, uint64_t* candidates, cg::cluster_group cluster
++) {
++    static_assert(threads == radix_digits);
++    using Scan = cub::BlockScan<uint32_t, threads>;
++    __shared__ typename Scan::TempStorage scan;
++    __shared__ uint32_t bins[radix_digits];
++    __shared__ uint32_t min_key, high, remaining;
++    __shared__ uint32_t first_tie, above_tie;
++
++    const int rank = cluster.block_rank();
++    if (threadIdx.x < tiles_per_row) {
++        const int lane = threadIdx.x;
++        const uint32_t tile_max = cluster.map_shared_rank(tile_maxima, lane / tiles)[lane % tiles];
++        // At least one real score in each disjoint tile is at least this
++        // bound, even when the CE maximum ignored a NaN.
++        const uint32_t bound = __reduce_min_sync(0xffffffff, tile_max);
++        if (lane == 0) min_key = bound;
++    }
++    __syncthreads();
++
++    count_score_digits<true, part, threads>(staged, base, min_key, 0, bins);
++    cluster.sync();
++    if (rank == 0) {
++        const int digit = radix_digits - 1 - threadIdx.x;
++        uint32_t count = 0;
++        #pragma unroll
++        for (int other = 0; other < cluster_ctas; ++other) {
++            count += cluster.map_shared_rank(bins, other)[digit];
++        }
++        uint32_t preceding;
++        Scan(scan).ExclusiveSum(count, preceding);
++        if (preceding < accuracy_topk && preceding + count >= accuracy_topk) {
++            high = digit;
++            remaining = accuracy_topk - preceding;
++        }
++    }
++    cluster.sync();
++    const uint32_t high_digit = *cluster.map_shared_rank(&high, 0);
++    const uint32_t remaining_k = *cluster.map_shared_rank(&remaining, 0);
++
++    count_score_digits<false, part, threads>(staged, base, min_key, high_digit, bins);
++    cluster.sync();
++    if (rank == 0) {
++        const int digit = radix_digits - 1 - threadIdx.x;
++        uint32_t count = 0;
++        #pragma unroll
++        for (int other = 0; other < cluster_ctas; ++other) {
++            count += cluster.map_shared_rank(bins, other)[digit];
++        }
++        uint32_t preceding;
++        Scan(scan).ExclusiveSum(count, preceding);
++        if (preceding < remaining_k && preceding + count >= remaining_k) {
++            const uint32_t raw_cutoff = (high_digit << 8) | digit;
++            first_tie = raw_cutoff;
++            above_tie = raw_cutoff + 1;
++            if constexpr (softcap) {
++                // In the pinned eager-cap LUT, the numeric mapping is
++                // monotone. Include the whole raw interval for a capped tie.
++                if (raw_cutoff != nan_key) {
++                    const uint32_t cutoff = capped_key(lut, raw_cutoff);
++                    first_tie = equal_range_bound<false>(lut, cutoff, raw_cutoff);
++                    above_tie = equal_range_bound<true>(lut, cutoff, raw_cutoff);
++                }
++            }
++        }
++    }
++    cluster.sync();
++    const uint32_t tie_begin = *cluster.map_shared_rank(&first_tie, 0);
++    const uint32_t tie_end = *cluster.map_shared_rank(&above_tie, 0);
++
++    uint64_t* above = candidates + rank * accuracy_topk;
++    uint64_t* equal = above + cluster_ctas * accuracy_topk;
++    if (threadIdx.x < accuracy_topk) {
++        above[threadIdx.x] = 0;
++        equal[threadIdx.x] = 0;
++    }
++    __syncthreads();
++
++    static_assert(part < (1 << 16));
++    uint32_t accumulated = 0;
++    #pragma unroll 1
++    for (int i = 0; i < part / (threads * vector_width); ++i) {
++        const int vector = threadIdx.x + i * threads;
++        const int first = base + vector * vector_width;
++        const bool valid = first < fast_vocab;
++        const uint4 scores = staged[vector];
++        uint32_t count = 0;
++        uint8_t group[vector_width];
++        #pragma unroll
++        for (int j = 0; j < vector_width; ++j) {
++            const uint32_t key = topk_score(score_bits(scores, j));
++            const bool better = valid && key >= tie_end;
++            const bool tied = valid && !better && key >= tie_begin;
++            group[j] = better + 2 * tied;
++            // Each CTA covers 16,384 entries, so neither half can carry.
++            count += better + (static_cast<uint32_t>(tied) << 16);
++        }
++
++        uint32_t position, total;
++        Scan(scan).ExclusiveSum(count, position, total);
++        __syncthreads();
++        position += accumulated;
++        accumulated += total;
++        #pragma unroll
++        for (int j = 0; j < vector_width; ++j) {
++            if (group[j] != 0) {
++                const bool better = group[j] == 1;
++                const auto offset = better ? position & 0xffffU : position >> 16;
++                if (offset < accuracy_topk) {
++                    uint16_t bits = score_bits(scores, j);
++                    if constexpr (softcap) bits = lut[bits];
++                    auto* destination = better ? above : equal;
++                    destination[offset] = (static_cast<uint64_t>(first + j + 1) << 16) | bits;
++                }
++                position += better ? 1 : 0x10000U;
++            }
++        }
++    }
++}
++
++constexpr int merge_topk_threads = 128;
++
++__global__ void assemble_topk_scores(
++    const uint64_t* input, uint16_t* scores, int64_t* indices
++) {
++    using Scan = cub::BlockScan<uint32_t, merge_topk_threads>;
++    __shared__ typename Scan::TempStorage scan;
++    const auto row = static_cast<int64_t>(blockIdx.x);
++    input += row * topk_candidate_slots;
++    scores += row * accuracy_topk;
++    indices += row * accuracy_topk;
++    uint32_t written = 0;
++    for (int begin = 0; begin < topk_candidate_slots; begin += merge_topk_threads) {
++        const int i = begin + threadIdx.x;
++        const uint64_t candidate = i < topk_candidate_slots ? input[i] : 0;
++        uint32_t position, total;
++        Scan(scan).ExclusiveSum(candidate != 0, position, total);
++        __syncthreads();
++        const uint32_t output = written + position;
++        if (candidate != 0 && output < accuracy_topk) {
++            scores[output] = static_cast<uint16_t>(candidate);
++            indices[output] = (candidate >> 16) - 1;
++        }
++        written += total;
++        if (written >= accuracy_topk) break;
++    }
++}
+diff --git a/torchtitan/ops/cuda_ce.py b/torchtitan/ops/cuda_ce.py
+index ffc5ce835..1304bf6b0 100644
+--- a/torchtitan/ops/cuda_ce.py
++++ b/torchtitan/ops/cuda_ce.py
+@@ -8,6 +8,7 @@ from torch.distributed.tensor import DTensor
+ 
+ _load_lock = Lock()
+ _loaded = False
++_TOPK_TORCH_REVISION = "8b353065ce260336c5fdfa74d754e8bd9b91b062"
+ 
+ 
+ def cuda_ce_supported(logits: torch.Tensor, labels: torch.Tensor) -> bool:
+@@ -33,6 +34,13 @@ def _fake_cuda_ce(logits, labels, gradient_scales, cap):
+     return logits.new_empty(labels.shape, dtype=torch.float32)
+ 
+ 
++def _fake_cuda_ce_with_topk(logits, labels, gradient_scales, cap, main_rows, softcap_lut):
++    return (
++        _fake_cuda_ce(logits, labels, gradient_scales, cap),
++        logits.new_empty((main_rows, labels.shape[1], 20), dtype=torch.int64),
++    )
++
++
+ def prepare_cuda_ce() -> None:
+     """Build and register the operation before borrowing head state."""
+     global _loaded
+@@ -57,6 +65,9 @@ def prepare_cuda_ce() -> None:
+             is_python_module=False,
+         )
+         torch.library.register_fake("torchtitan::cuda_ce_consume", _fake_cuda_ce)
++        torch.library.register_fake(
++            "torchtitan::cuda_ce_consume_with_topk", _fake_cuda_ce_with_topk
++        )
+         _loaded = True
+ 
+ 
+@@ -74,3 +85,59 @@ def cuda_ce(
+     """
+     prepare_cuda_ce()
+     return torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
++
++
++@torch.compiler.disable
++def prepare_cuda_ce_topk_lut(cap: float, device: torch.device) -> torch.Tensor | None:
++    """Build the eager BF16 map once for a monitored chunked loss invocation."""
++    if (
++        cap != 30.0
++        or device.type != "cuda"
++        or torch.version.git_version != _TOPK_TORCH_REVISION
++        or torch.cuda.get_device_capability(device) != (9, 0)
++    ):
++        return None
++
++    from torchtitan.models.common.regularization import apply_softcap
++
++    patterns = torch.arange(65536, device=device, dtype=torch.int32)
++    logits = patterns.to(torch.int16).view(torch.bfloat16)
++    return apply_softcap(logits, cap)
++
++
++def cuda_ce_with_topk(
++    logits: torch.Tensor,
++    labels: torch.Tensor,
++    gradient_scales: torch.Tensor,
++    cap: float,
++    main_rows: int,
++    k: int,
++    *,
++    softcap_lut: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor] | None:
++    """Consume logits and return native-ordered top-20 for leading main rows.
++
++    An unsupported configuration returns None with the logits still available
++    for ordinary native capture.
++    """
++    # This vocabulary always uses the pinned ATen CUDA multi-block gather.
++    # CUDA topk does not promise stable tie positions across PyTorch revisions.
++    if (
++        k != 20
++        or cap not in (0.0, 30.0)
++        or torch.version.git_version != _TOPK_TORCH_REVISION
++        or not cuda_ce_supported(logits, labels)
++        or not 0 < main_rows <= labels.shape[0]
++        or labels.shape[1] == 0
++        or logits.shape[2] != 128256
++        or torch.cuda.get_device_capability(logits.device) != (9, 0)
++    ):
++        return None
++
++    prepare_cuda_ce()
++    if cap > 0 and softcap_lut is None:
++        softcap_lut = prepare_cuda_ce_topk_lut(cap, logits.device)
++    losses, ids = torch.ops.torchtitan.cuda_ce_consume_with_topk(
++        logits, labels, gradient_scales, cap, main_rows, softcap_lut
++    )
++    return (losses, ids) if losses is not None else None
