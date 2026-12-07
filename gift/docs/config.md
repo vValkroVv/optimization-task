@@ -108,6 +108,19 @@ dataloader: {type: hf_text, dataset: c4}     # or streaming_text, ...
 loss:       {type: mtp, loss_weights: [0.1]}
 ```
 
+`chunked_cross_entropy` and `mtp` default to `use_cuda_ce: false`. When CUDA CE
+is enabled, `cuda_ce_direct_dw` defaults to `true` and allows eligible GFSDP
+LM heads to write weight gradients directly to their reduction buffer. Use the
+following configuration to keep consuming CUDA CE with native GFSDP weight
+backward. `mtp` supports the same options alongside its `loss_weights`.
+
+```yaml
+loss:
+  type: chunked_cross_entropy
+  use_cuda_ce: true
+  cuda_ce_direct_dw: false
+```
+
 A mapping without `type` keeps the class of the field's default (falling back
 to the family's default type), and its keys are layered on that default
 instance; see "Partial override" under [CLI overrides](#cli-overrides).

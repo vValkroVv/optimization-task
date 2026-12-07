@@ -368,7 +368,7 @@ def ce_route(arm, targets, weights, counts, cap):
     if arm == "cuda":
         from torchtitan.ops.cuda_ce import cuda_ce
 
-        scales = _ce_gradient_scales(counts, scale, weights[1])
+        scales = _ce_gradient_scales(counts, scale, tuple(weights[1:]))
 
         def consume(logits):
             consumed = logits.detach()
@@ -547,7 +547,9 @@ def make_head(weight, world, cap, device):
     return head
 
 
-def create_head_call(args, record, device, world, arm, *, wrap_call=None):
+def create_head_call(
+    args, record, device, world, arm, *, wrap_call=None, batch_metadata=None
+):
     from torchtitan.components import loss as loss_module
     from torchtitan.config import CompileConfig
     from torchtitan.models.common.embeddings import token_debeddings
@@ -586,10 +588,11 @@ def create_head_call(args, record, device, world, arm, *, wrap_call=None):
 
         loss.fn = donor_ce
 
-    metadata = BatchMetadata(
-        positions=record["positions"],
-        pre_shift_target_counts=record["pre_shift_target_counts"],
-    )
+    if batch_metadata is None:
+        batch_metadata = BatchMetadata(
+            positions=record["positions"],
+            pre_shift_target_counts=record["pre_shift_target_counts"],
+        )
 
     def call(reset=False):
         h.grad = None
@@ -600,7 +603,7 @@ def create_head_call(args, record, device, world, arm, *, wrap_call=None):
             z.grad = None
             z_value = hidden_z_loss(z, coef=1.0e-7)
         value = loss(
-            h, record["labels"], batch_metadata=metadata, document_aware_loss=True
+            h, record["labels"], batch_metadata=batch_metadata, document_aware_loss=True
         )
         if z is not None:
             torch.autograd.backward((value, z_value))

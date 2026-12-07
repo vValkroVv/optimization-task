@@ -5,7 +5,7 @@ A command-line value means what the same text means in a YAML file.
 
 import pytest
 
-from tests.unit_tests.config_helpers import decode_document
+from tests.unit_tests.config_helpers import decode_document, load_experiment_config
 from tests.unit_tests.torch_free import REPO_ROOT
 from torchtitan.config import load_document
 from torchtitan.config.errors import ConfigSchemaError
@@ -27,6 +27,18 @@ def _get(data: dict, path: str):
     for part in path.split("."):
         data = data[part]
     return data
+
+
+@pytest.mark.parametrize("experiment", ["llama3_debug.yaml", "gift_3_5_debug.yaml"])
+def test_cuda_ce_can_keep_native_gfsdp_weight_backward(experiment):
+    default = load_experiment_config(experiment).loss
+    native = load_experiment_config(
+        experiment, "--loss.use_cuda_ce", "--loss.cuda_ce_direct_dw", "false"
+    ).loss
+    assert default.use_cuda_ce is False
+    assert default.cuda_ce_direct_dw is True
+    assert native.use_cuda_ce is True
+    assert native.cuda_ce_direct_dw is False
 
 
 @pytest.mark.parametrize(
@@ -84,6 +96,7 @@ def test_the_decode_takes_the_yaml_value(path, raw, expected):
         ("dump_folder", "2024", r"expected a string, got 2024; quote it \('...'\)"),
         ("training.steps", "1_000", "expected an int, got '1_000'"),  # YAML 1.2
         ("compile.enable", "yes", "expected a bool"),
+        ("loss.cuda_ce_direct_dw", "yes", "expected a bool"),
         ("dump_folder", "a,b", r"expected a string, got \['a', 'b'\]"),
         ("dump_folder", "true", "expected a string, got True"),
         ("training.steps", "5e-5", "expected an int"),

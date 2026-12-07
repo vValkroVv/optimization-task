@@ -1,0 +1,2567 @@
+{
+  "source_snapshot": "fd0bc3163",
+  "allocation": "348aeee9-9f89-4259-90f7-d29556197642",
+  "physical_h100": [
+    4,
+    5,
+    6,
+    7
+  ],
+  "pytorch_revision": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+  "binary_sha256": {
+    "pre_f7": "53bcce2f50b37e79ebd7e28e8b1c2196ce9a9ab5bdcedcb2f50a17330dfc880c",
+    "post_f7": "e9e3fbffa28856ed099ae3b628f4e4502a8a12320db0c6819c6ef2d2b40abe1d"
+  },
+  "kernel_sha256": {
+    "before": {
+      "_cuda_ce.cu": "0c697dd77cce416db57f8a50bdf1c060e78c07e0d7c8e96ca60b6dca01d4dfe9",
+      "_cuda_ce_modelling_stats.cuh": "37e01f7e424f6c50c76213cc68b8839aa824aabe2c5f30c72228fd7c218fb60c",
+      "_cuda_ce_ordered.cuh": "354c8bd23a7a0020427faebd563a3d685e63b0359f99bfef2ab394c70751a25a",
+      "_cuda_ce_sharded.cuh": "c8e62ba872f3e53f8a309bff8dee221923aa92e91ab5a983e8e8add4d5173a7e",
+      "_cuda_ce_topk.cuh": "f2f94168977da0c84fd27f6980ed1481b1320b58ef3c0439f845a42849843bac"
+    },
+    "after": {
+      "_cuda_ce.cu": "efe88d6b8c48c2058493b472b18dc59e21e551e9786d2840f0746fdeec7d1538",
+      "_cuda_ce_modelling_stats.cuh": "f9adb19f090400f3f3b12c120342d45e4009317b72a0a8a226600dbcf9ca5d48",
+      "_cuda_ce_ordered.cuh": "5c2b9745413883f2f98896f6f59884ac2cae9d4b3833b65ed42fe26c5f4e183e",
+      "_cuda_ce_sharded.cuh": "729216562d124dab0627a420e19efd69c58aaf676348ced4742dd24d7d9e59e7",
+      "_cuda_ce_topk.cuh": "f2f94168977da0c84fd27f6980ed1481b1320b58ef3c0439f845a42849843bac"
+    }
+  },
+  "memory_metric": "Maximum GIFT total GPU memory in GiB across all participating ranks and measured calls",
+  "time_metric": "Median across calls of slowest rank wall time, then median of run medians",
+  "data": "Production-tokenizer data-002 labels and positions, seeded 100B hidden states and head weights",
+  "raw_runs_directory": ".tmp/head-ce-f7/local-perf",
+  "head_replays": {
+    "fsdp2": {
+      "summary": {
+        "off": {
+          "wall_ms": 113.44316392205656,
+          "gift_total_peak_gib": 13.2879638671875,
+          "repeats": 2
+        },
+        "post-optimized": {
+          "wall_ms": 103.28386083710939,
+          "gift_total_peak_gib": 11.3250732421875,
+          "repeats": 2
+        },
+        "pre-optimized": {
+          "wall_ms": 102.79375221580267,
+          "gift_total_peak_gib": 11.3250732421875,
+          "repeats": 2
+        }
+      },
+      "settings": {
+        "backend": "fsdp2",
+        "model": "100b",
+        "seq": 4096,
+        "chunks": 8,
+        "mtp_depth": 1,
+        "cap": 30.0,
+        "warmup": 10,
+        "samples": 10,
+        "batch": 2
+      },
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "94c0c8979a339e5c806ef4ad678e2e169bb2535c4928199676ad697e3dff0ae1",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "e58fef27c40f1aea1b467a0309a8e4731f5baf31995fc5e08b64dd6dd7591fc0",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 1,
+        "extra_hidden_seed": null,
+        "hidden_shape": [
+          2,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "projection_input_shapes": [
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          8174
+        ]
+      },
+      "runs": {
+        "off-r1": {
+          "wall_ms": 113.42149856500328,
+          "gift_total_peak_gib": 13.2879638671875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              3,
+              2,
+              2,
+              1,
+              3,
+              1,
+              3,
+              3,
+              2
+            ],
+            "wall_ms": [
+              112.41895519196987,
+              112.48436383903027,
+              111.48569080978632,
+              110.45682430267334,
+              114.25176681950688,
+              112.59123031049967,
+              119.25033992156386,
+              119.58342511206865,
+              116.13246193155646,
+              114.73919590935111
+            ],
+            "submit_ms": [
+              13.090621214359999,
+              14.375547878444195,
+              12.904217932373285,
+              12.710487004369497,
+              14.502094127237797,
+              18.007745034992695,
+              14.960709027945995,
+              16.102815978229046,
+              15.161220915615559,
+              12.968539725989103
+            ],
+            "final_wait_ms": [
+              99.32833397760987,
+              98.10881596058607,
+              98.58147287741303,
+              97.74633729830384,
+              99.74967269226909,
+              94.58348527550697,
+              104.28963089361787,
+              103.48060913383961,
+              100.9712410159409,
+              101.77065618336201
+            ],
+            "gift_total_peak_gib": [
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/fsdp2-off-r1"
+        },
+        "off-r2": {
+          "wall_ms": 113.46482927910984,
+          "gift_total_peak_gib": 13.2879638671875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              3,
+              1
+            ],
+            "wall_ms": [
+              115.36621721461415,
+              112.54872800782323,
+              111.63708101958036,
+              113.21490909904242,
+              113.3277527987957,
+              113.99851506575942,
+              114.02940982952714,
+              113.21588326245546,
+              113.60190575942397,
+              120.66480098292232
+            ],
+            "submit_ms": [
+              13.330431189388037,
+              12.898141983896494,
+              12.749415822327137,
+              13.121698051691055,
+              12.819248717278242,
+              14.141612220555544,
+              14.21175291761756,
+              14.181607402861118,
+              14.621396083384752,
+              13.209449592977762
+            ],
+            "final_wait_ms": [
+              102.03578602522612,
+              99.65058602392673,
+              98.88766519725323,
+              100.09321104735136,
+              100.50850408151746,
+              99.85690284520388,
+              99.81765691190958,
+              99.03427585959435,
+              98.98050967603922,
+              107.45535138994455
+            ],
+            "gift_total_peak_gib": [
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875,
+              13.2879638671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 1,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/fsdp2-off-r2"
+        },
+        "post-optimized-r1": {
+          "wall_ms": 103.64072886295617,
+          "gift_total_peak_gib": 11.3250732421875,
+          "per_call": {
+            "slowest_rank": [
+              0,
+              0,
+              1,
+              1,
+              2,
+              2,
+              1,
+              1,
+              0,
+              0
+            ],
+            "wall_ms": [
+              105.71321984753013,
+              104.52724108472466,
+              102.30315383523703,
+              103.25895342975855,
+              102.6666909456253,
+              104.02250429615378,
+              105.46719888225198,
+              102.24783094599843,
+              102.02342318370938,
+              104.68225507065654
+            ],
+            "submit_ms": [
+              10.531926061958075,
+              10.568395256996155,
+              10.268623009324074,
+              9.588304441422224,
+              9.585442021489143,
+              9.386193007230759,
+              9.34704765677452,
+              9.352961089462042,
+              9.97007917612791,
+              9.76845296099782
+            ],
+            "final_wait_ms": [
+              95.18129378557205,
+              93.95884582772851,
+              92.03453082591295,
+              93.67064898833632,
+              93.08124892413616,
+              94.63631128892303,
+              96.12015122547746,
+              92.89486985653639,
+              92.05334400758147,
+              94.91380210965872
+            ],
+            "gift_total_peak_gib": [
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/fsdp2-post-optimized-r1"
+        },
+        "post-optimized-r2": {
+          "wall_ms": 102.92699281126261,
+          "gift_total_peak_gib": 11.3250732421875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              2,
+              2,
+              2,
+              1,
+              0,
+              1,
+              1,
+              1,
+              1
+            ],
+            "wall_ms": [
+              103.02916774526238,
+              105.30107887461782,
+              102.65751602128148,
+              103.4778649918735,
+              102.82481787726283,
+              102.39513404667377,
+              107.87444096058607,
+              102.31493785977364,
+              102.54178196191788,
+              103.31918206065893
+            ],
+            "submit_ms": [
+              10.94385702162981,
+              10.426747146993876,
+              10.274074971675873,
+              10.255787055939436,
+              10.68799290806055,
+              9.365612175315619,
+              10.669568087905645,
+              10.743672959506512,
+              10.562764946371317,
+              11.0997399315238
+            ],
+            "final_wait_ms": [
+              92.08531072363257,
+              94.87433172762394,
+              92.38344104960561,
+              93.22207793593407,
+              92.13682496920228,
+              93.02952187135816,
+              97.20487287268043,
+              91.57126490026712,
+              91.97901701554656,
+              92.21944212913513
+            ],
+            "gift_total_peak_gib": [
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/fsdp2-post-optimized-r2"
+        },
+        "pre-optimized-r1": {
+          "wall_ms": 102.915229042992,
+          "gift_total_peak_gib": 11.3250732421875,
+          "per_call": {
+            "slowest_rank": [
+              0,
+              2,
+              2,
+              2,
+              0,
+              0,
+              1,
+              1,
+              1,
+              2
+            ],
+            "wall_ms": [
+              101.96780459955335,
+              102.64706704765558,
+              102.25200792774558,
+              103.18339103832841,
+              102.6152865961194,
+              100.63266707584262,
+              104.22259476035833,
+              104.28986605256796,
+              104.1244501248002,
+              104.04023388400674
+            ],
+            "submit_ms": [
+              9.685111697763205,
+              10.068736039102077,
+              9.660508949309587,
+              9.711662773042917,
+              10.754736606031656,
+              10.75867423787713,
+              10.417238809168339,
+              10.136849712580442,
+              10.798354167491198,
+              10.642193723469973
+            ],
+            "final_wait_ms": [
+              92.28269290179014,
+              92.5783310085535,
+              92.591498978436,
+              93.47172826528549,
+              91.86054999008775,
+              89.87399283796549,
+              93.80535595119,
+              94.15301633998752,
+              93.32609595730901,
+              93.39804016053677
+            ],
+            "gift_total_peak_gib": [
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/fsdp2-pre-optimized-r1"
+        },
+        "pre-optimized-r2": {
+          "wall_ms": 102.67227538861334,
+          "gift_total_peak_gib": 11.3250732421875,
+          "per_call": {
+            "slowest_rank": [
+              0,
+              1,
+              1,
+              3,
+              1,
+              2,
+              1,
+              2,
+              0,
+              2
+            ],
+            "wall_ms": [
+              103.34368422627449,
+              102.17129811644554,
+              102.6701107621193,
+              102.73255920037627,
+              102.43726382032037,
+              103.48218213766813,
+              101.74688091501594,
+              103.49541995674372,
+              101.63083020597696,
+              102.6744400151074
+            ],
+            "submit_ms": [
+              10.193404275923967,
+              9.195264894515276,
+              9.080866817384958,
+              9.023176971822977,
+              9.033821988850832,
+              9.395390283316374,
+              8.971727918833494,
+              9.441203903406858,
+              9.254101198166609,
+              9.410364087671041
+            ],
+            "final_wait_ms": [
+              93.15027995035052,
+              92.97603322193027,
+              93.58924394473433,
+              93.7093822285533,
+              93.40344183146954,
+              94.08679185435176,
+              92.77515299618244,
+              94.05421605333686,
+              92.37672900781035,
+              93.26407592743635
+            ],
+            "gift_total_peak_gib": [
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875,
+              11.3250732421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 1,
+              "nccl_all_gather_kernels": 1,
+              "nccl_p2p_kernels": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/fsdp2-pre-optimized-r2"
+        }
+      }
+    },
+    "gfsdp2-pp": {
+      "summary": {
+        "off": {
+          "wall_ms": 621.9904761528596,
+          "gift_total_peak_gib": 14.9422607421875,
+          "repeats": 2
+        },
+        "post-optimized": {
+          "wall_ms": 356.3260507071391,
+          "gift_total_peak_gib": 10.7781982421875,
+          "repeats": 2
+        },
+        "pre-optimized": {
+          "wall_ms": 359.20628486201167,
+          "gift_total_peak_gib": 10.7781982421875,
+          "repeats": 2
+        }
+      },
+      "settings": {
+        "backend": "gfsdp2-pp",
+        "model": "100b",
+        "seq": 4096,
+        "chunks": 8,
+        "mtp_depth": 1,
+        "cap": 30.0,
+        "warmup": 10,
+        "samples": 10,
+        "batch": 2
+      },
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "94c0c8979a339e5c806ef4ad678e2e169bb2535c4928199676ad697e3dff0ae1",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "e58fef27c40f1aea1b467a0309a8e4731f5baf31995fc5e08b64dd6dd7591fc0",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 1,
+        "extra_hidden_seed": null,
+        "hidden_shape": [
+          2,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "projection_input_shapes": [
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          8174
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 2,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            2,
+            4096,
+            4096
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 67108864,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "runs": {
+        "off-r1": {
+          "wall_ms": 620.4936711583287,
+          "gift_total_peak_gib": 14.9422607421875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              0,
+              2,
+              2,
+              0,
+              2,
+              0,
+              0,
+              0,
+              0
+            ],
+            "wall_ms": [
+              626.807851716876,
+              613.7049538083375,
+              623.791535384953,
+              615.7014993950725,
+              622.7086680009961,
+              618.1321190670133,
+              619.9665130116045,
+              622.3126980476081,
+              619.8020759038627,
+              621.0208293050528
+            ],
+            "submit_ms": [
+              6.419648882001638,
+              6.397556979209185,
+              8.718458004295826,
+              6.569653283804655,
+              6.1533101834356785,
+              6.395408883690834,
+              5.91779500246048,
+              6.007967982441187,
+              5.991779733449221,
+              7.038923446089029
+            ],
+            "final_wait_ms": [
+              620.3882028348744,
+              607.3073968291283,
+              615.0730773806572,
+              609.1318461112678,
+              616.5553578175604,
+              611.7367101833224,
+              614.0487180091441,
+              616.304730065167,
+              613.8102961704135,
+              613.9819058589637
+            ],
+            "gift_total_peak_gib": [
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/gfsdp2-pp-off-r1"
+        },
+        "off-r2": {
+          "wall_ms": 623.4872811473906,
+          "gift_total_peak_gib": 14.9422607421875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              0,
+              0,
+              0,
+              0,
+              2,
+              0,
+              0,
+              0,
+              0
+            ],
+            "wall_ms": [
+              626.9879750907421,
+              614.4266328774393,
+              626.1617350392044,
+              618.8188716769218,
+              622.6268662139773,
+              622.24110821262,
+              624.3476960808039,
+              621.8082592822611,
+              630.5675581097603,
+              625.6337738595903
+            ],
+            "submit_ms": [
+              6.398912984877825,
+              5.749792791903019,
+              5.60061214491725,
+              6.566792726516724,
+              5.4987650364637375,
+              7.462488021701574,
+              6.052607204765081,
+              6.468642968684435,
+              5.6345839984714985,
+              6.623574998229742
+            ],
+            "final_wait_ms": [
+              620.5890621058643,
+              608.6768400855362,
+              620.5611228942871,
+              612.2520789504051,
+              617.1281011775136,
+              614.7786201909184,
+              618.2950888760388,
+              615.3396163135767,
+              624.9329741112888,
+              619.0101988613605
+            ],
+            "gift_total_peak_gib": [
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875,
+              14.9422607421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/gfsdp2-pp-off-r2"
+        },
+        "post-optimized-r1": {
+          "wall_ms": 357.9857728909701,
+          "gift_total_peak_gib": 10.7781982421875,
+          "per_call": {
+            "slowest_rank": [
+              0,
+              2,
+              2,
+              2,
+              2,
+              2,
+              0,
+              2,
+              2,
+              0
+            ],
+            "wall_ms": [
+              350.2569389529526,
+              356.015233322978,
+              379.6362797729671,
+              357.30024660006166,
+              358.67129918187857,
+              376.0756184346974,
+              350.47556506469846,
+              360.64961506053805,
+              365.5114769935608,
+              353.72165497392416
+            ],
+            "submit_ms": [
+              6.523890886455774,
+              5.832123104482889,
+              5.748589988797903,
+              6.320950575172901,
+              6.49604108184576,
+              6.231398321688175,
+              6.157191004604101,
+              5.535460077226162,
+              5.424527917057276,
+              5.837768781930208
+            ],
+            "final_wait_ms": [
+              343.73304806649685,
+              350.18311021849513,
+              373.8876897841692,
+              350.97929602488875,
+              352.1752581000328,
+              369.8442201130092,
+              344.31837406009436,
+              355.1141549833119,
+              360.0869490765035,
+              347.88388619199395
+            ],
+            "gift_total_peak_gib": [
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/gfsdp2-pp-post-optimized-r1"
+        },
+        "post-optimized-r2": {
+          "wall_ms": 354.66632852330804,
+          "gift_total_peak_gib": 10.7781982421875,
+          "per_call": {
+            "slowest_rank": [
+              1,
+              2,
+              2,
+              2,
+              0,
+              0,
+              2,
+              0,
+              2,
+              0
+            ],
+            "wall_ms": [
+              349.63786508888006,
+              348.95368572324514,
+              387.5485281459987,
+              354.2892802506685,
+              353.07931900024414,
+              372.23977968096733,
+              355.04337679594755,
+              366.5774567052722,
+              365.4732280410826,
+              351.1362876743078
+            ],
+            "submit_ms": [
+              36.00107692182064,
+              6.014618091285229,
+              5.759775172919035,
+              5.4684532806277275,
+              5.882657133042812,
+              5.801024846732616,
+              6.292161997407675,
+              6.445768754929304,
+              6.108843721449375,
+              5.753856617957354
+            ],
+            "final_wait_ms": [
+              313.6367881670594,
+              342.9390676319599,
+              381.7887529730797,
+              348.8208269700408,
+              347.1966618672013,
+              366.4387548342347,
+              348.7512147985399,
+              360.1316879503429,
+              359.36438431963325,
+              345.38243105635047
+            ],
+            "gift_total_peak_gib": [
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/gfsdp2-pp-post-optimized-r2"
+        },
+        "pre-optimized-r1": {
+          "wall_ms": 358.24579163454473,
+          "gift_total_peak_gib": 10.7781982421875,
+          "per_call": {
+            "slowest_rank": [
+              0,
+              2,
+              2,
+              0,
+              2,
+              2,
+              0,
+              0,
+              2,
+              2
+            ],
+            "wall_ms": [
+              345.5819897353649,
+              358.1287222914398,
+              382.9192090779543,
+              352.26280987262726,
+              354.7435151413083,
+              377.91419588029385,
+              352.2640368901193,
+              358.3628609776497,
+              360.4616983793676,
+              369.66645205393434
+            ],
+            "submit_ms": [
+              6.683037616312504,
+              5.857387091964483,
+              6.686628796160221,
+              6.19796197861433,
+              6.24755909666419,
+              6.237506866455078,
+              6.083817686885595,
+              5.8277687057852745,
+              6.266336422413588,
+              6.3906400464475155
+            ],
+            "final_wait_ms": [
+              338.8989521190524,
+              352.2713351994753,
+              376.23258028179407,
+              346.0648478940129,
+              348.4959560446441,
+              371.67668901383877,
+              346.1802192032337,
+              352.5350922718644,
+              354.195361956954,
+              363.2758120074868
+            ],
+            "gift_total_peak_gib": [
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/gfsdp2-pp-pre-optimized-r1"
+        },
+        "pre-optimized-r2": {
+          "wall_ms": 360.1667780894786,
+          "gift_total_peak_gib": 10.7781982421875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              2,
+              0,
+              2,
+              2,
+              0,
+              0,
+              2,
+              2,
+              2
+            ],
+            "wall_ms": [
+              360.7867890968919,
+              356.0062567703426,
+              366.0189360380173,
+              357.22474521026015,
+              357.83200385048985,
+              363.4288413450122,
+              356.6436069086194,
+              362.7167991362512,
+              361.65187833830714,
+              359.54676708206534
+            ],
+            "submit_ms": [
+              6.477531976997852,
+              6.127894856035709,
+              6.66562095284462,
+              6.200128234922886,
+              6.5871006809175014,
+              6.127065047621727,
+              6.124714855104685,
+              6.436092779040337,
+              6.191942375153303,
+              6.627664901316166
+            ],
+            "final_wait_ms": [
+              354.309257119894,
+              349.8783619143069,
+              359.35331508517265,
+              351.02461697533727,
+              351.24490316957235,
+              357.30177629739046,
+              350.5188920535147,
+              356.2807063572109,
+              355.45993596315384,
+              352.9191021807492
+            ],
+            "gift_total_peak_gib": [
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875,
+              10.7781982421875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_head_dw_calls": 0,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 2,
+              "nccl_all_gather_kernels": 2,
+              "nccl_p2p_kernels": 24
+            },
+            {
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_head_dw_calls": 32,
+              "head_pack_calls": 0,
+              "nccl_reduce_scatter_kernels": 4,
+              "nccl_all_gather_kernels": 5,
+              "nccl_p2p_kernels": 24
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/head/gfsdp2-pp-pre-optimized-r2"
+        }
+      }
+    },
+    "tp": {
+      "summary": {
+        "off": {
+          "wall_ms": 187.13142932392657,
+          "gift_total_peak_gib": 8.1942138671875,
+          "repeats": 2
+        },
+        "post-optimized": {
+          "wall_ms": 122.34302330762148,
+          "gift_total_peak_gib": 7.7020263671875,
+          "repeats": 2
+        },
+        "pre-optimized": {
+          "wall_ms": 122.33772757463157,
+          "gift_total_peak_gib": 7.7020263671875,
+          "repeats": 2
+        }
+      },
+      "settings": {
+        "mode": "time",
+        "backend": "tp",
+        "tp": 4,
+        "pp": 1,
+        "model": "100b",
+        "mtp_depth": 1,
+        "cap": 30.0,
+        "warmup": 5,
+        "samples": 7,
+        "batch": 2,
+        "chunks": 8
+      },
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "94c0c8979a339e5c806ef4ad678e2e169bb2535c4928199676ad697e3dff0ae1",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "e58fef27c40f1aea1b467a0309a8e4731f5baf31995fc5e08b64dd6dd7591fc0",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "production_input": {
+          "data": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/production-data-abcd/artifacts/raw/data-002",
+          "tokenizer": "/home/jovyan/shares/SR008.nfs1/models_templates/dclm-7b-128k_digit_tokenizer_FIM",
+          "files": {
+            "special_tokens_map.json": "6fa06efa2785e450051989a6f8fb4416b10149ded485ddd3f127a40734f5cfd0",
+            "tokenizer.json": "cc4f2dc6801b6dbe8042c09b1f0fb7cf0e156098c7769e217e29ffe7b6dbb587",
+            "tokenizer_config.json": "0a4fbbaec824591570d2687cea729d536e1a8df2a3769481c092eb31c28bc926"
+          },
+          "path": "/home/jovyan/shares/SR008.nfs1/models_templates/dclm-7b-128k_digit_tokenizer_FIM",
+          "special_token_ids": {
+            "bos": 1,
+            "eos": 2,
+            "fim_middle": 128254,
+            "fim_prefix": 128253,
+            "fim_suffix": 128255,
+            "unk": 0
+          },
+          "vocab_size": 128256,
+          "wrapper": {
+            "empty_text_underlying_ids": [
+              1,
+              2
+            ],
+            "empty_text_with_requested_bos_eos": [
+              1,
+              2
+            ],
+            "hf_adds_bos": true,
+            "hf_adds_eos": true,
+            "source_path": "/workspace-SR008.nfs2/vkropotin/optimization-task/gift/torchtitan/components/tokenizer.py",
+            "source_sha256": "e8130c5970fde346a4444d93f07e36628434c007653e1e728a50b897e67a3863"
+          }
+        },
+        "hidden_shape": [
+          2,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "main_target_count": 8190,
+        "target_digest": "45c76a3295a6d66164e2036e4c949f763c576cfc93659f7d4638af35b121cd8b",
+        "mtp_weights": [
+          0.3
+        ]
+      },
+      "runs": {
+        "off-r1": {
+          "wall_ms": 187.20159586519003,
+          "gift_total_peak_gib": 8.1942138671875,
+          "per_call": {
+            "slowest_rank": [
+              3,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "wall_ms": [
+              187.15265300124884,
+              187.22334364429116,
+              187.2135610319674,
+              187.05425085499883,
+              187.11826717481017,
+              187.20159586519003,
+              187.22127005457878
+            ],
+            "submit_ms": [
+              102.44447225704789,
+              102.15765098109841,
+              102.88181994110346,
+              102.24430216476321,
+              106.17496026679873,
+              103.29832602292299,
+              103.11584826558828
+            ],
+            "final_wait_ms": [
+              84.70818074420094,
+              85.06569266319275,
+              84.33174109086394,
+              84.80994869023561,
+              80.94330690801144,
+              83.90326984226704,
+              84.1054217889905
+            ],
+            "gift_total_peak_gib": [
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            }
+          ],
+          "outside_timing_pids": [
+            267438,
+            267439,
+            267440,
+            267441
+          ],
+          "path": ".tmp/head-ce-f7/local-perf/tp/off-r1"
+        },
+        "off-r2": {
+          "wall_ms": 187.0612627826631,
+          "gift_total_peak_gib": 8.1942138671875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              3,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "wall_ms": [
+              187.30546534061432,
+              187.29449901729822,
+              186.9577676989138,
+              186.8742830120027,
+              187.0612627826631,
+              186.76574202254415,
+              187.31844518333673
+            ],
+            "submit_ms": [
+              99.51402340084314,
+              102.98042418435216,
+              101.39940911903977,
+              100.96301697194576,
+              99.24187185242772,
+              99.11748580634594,
+              106.99994815513492
+            ],
+            "final_wait_ms": [
+              87.79144193977118,
+              84.31407483294606,
+              85.55835857987404,
+              85.91126604005694,
+              87.81939093023539,
+              87.6482562161982,
+              80.31849702820182
+            ],
+            "gift_total_peak_gib": [
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875,
+              8.1942138671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 0,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/tp/off-r2"
+        },
+        "post-optimized-r1": {
+          "wall_ms": 122.78505321592093,
+          "gift_total_peak_gib": 7.7020263671875,
+          "per_call": {
+            "slowest_rank": [
+              0,
+              1,
+              3,
+              0,
+              0,
+              1,
+              2
+            ],
+            "wall_ms": [
+              121.85128731653094,
+              126.99821591377258,
+              125.14301110059023,
+              121.47583393380046,
+              122.97212285920978,
+              121.18482729420066,
+              122.78505321592093
+            ],
+            "submit_ms": [
+              88.4345662780106,
+              87.59717317298055,
+              86.49400528520346,
+              88.78992078825831,
+              86.4926939830184,
+              87.5826464034617,
+              86.99642727151513
+            ],
+            "final_wait_ms": [
+              33.416721038520336,
+              39.401042740792036,
+              38.64900581538677,
+              32.685913145542145,
+              36.47942887619138,
+              33.602180890738964,
+              35.788625944405794
+            ],
+            "gift_total_peak_gib": [
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/tp/post-optimized-r1"
+        },
+        "post-optimized-r2": {
+          "wall_ms": 121.90099339932203,
+          "gift_total_peak_gib": 7.7020263671875,
+          "per_call": {
+            "slowest_rank": [
+              1,
+              1,
+              2,
+              1,
+              1,
+              1,
+              3
+            ],
+            "wall_ms": [
+              121.90099339932203,
+              123.57279099524021,
+              121.03362986817956,
+              121.59769563004375,
+              121.23311590403318,
+              123.00450634211302,
+              126.3739108107984
+            ],
+            "submit_ms": [
+              88.03165704011917,
+              88.9473999850452,
+              86.75753977149725,
+              89.15902487933636,
+              89.42394005134702,
+              89.83792224898934,
+              87.10661856457591
+            ],
+            "final_wait_ms": [
+              33.86933635920286,
+              34.62539101019502,
+              34.27609009668231,
+              32.43867075070739,
+              31.809175852686167,
+              33.166584093123674,
+              39.267292246222496
+            ],
+            "gift_total_peak_gib": [
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/tp/post-optimized-r2"
+        },
+        "pre-optimized-r1": {
+          "wall_ms": 122.91403813287616,
+          "gift_total_peak_gib": 7.7020263671875,
+          "per_call": {
+            "slowest_rank": [
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "wall_ms": [
+              122.91403813287616,
+              132.05196289345622,
+              125.15748990699649,
+              123.0851449072361,
+              122.10571905598044,
+              119.90775028243661,
+              122.57162015885115
+            ],
+            "submit_ms": [
+              87.10398804396391,
+              90.04811709746718,
+              88.22091622278094,
+              86.96066914126277,
+              86.66395116597414,
+              87.49663131311536,
+              94.86317913979292
+            ],
+            "final_wait_ms": [
+              35.81005008891225,
+              42.00384579598904,
+              36.936573684215546,
+              36.12447576597333,
+              35.441767890006304,
+              32.41111896932125,
+              27.708441019058228
+            ],
+            "gift_total_peak_gib": [
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/tp/pre-optimized-r1"
+        },
+        "pre-optimized-r2": {
+          "wall_ms": 121.76141701638699,
+          "gift_total_peak_gib": 7.7020263671875,
+          "per_call": {
+            "slowest_rank": [
+              2,
+              0,
+              1,
+              0,
+              1,
+              0,
+              0
+            ],
+            "wall_ms": [
+              121.42527988180518,
+              125.94927800819278,
+              124.16742695495486,
+              122.51399317756295,
+              121.76141701638699,
+              120.50229916349053,
+              119.77937025949359
+            ],
+            "submit_ms": [
+              85.7606315985322,
+              99.38758192583919,
+              88.75279175117612,
+              97.14758209884167,
+              88.2761343382299,
+              94.48784310370684,
+              87.0759580284357
+            ],
+            "final_wait_ms": [
+              35.66464828327298,
+              26.561696082353592,
+              35.414635203778744,
+              25.366411078721285,
+              33.48528267815709,
+              26.014456059783697,
+              32.70341223105788
+            ],
+            "gift_total_peak_gib": [
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875,
+              7.7020263671875
+            ]
+          },
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            },
+            {
+              "cuda_ce_tp": 64,
+              "gfsdp_direct_writes": 0,
+              "native_head_rs": 0,
+              "native_head_packs": 0,
+              "native_head_reused": 0
+            }
+          ],
+          "outside_timing_pids": [],
+          "path": ".tmp/head-ce-f7/local-perf/tp/pre-optimized-r2"
+        }
+      }
+    }
+  },
+  "observed_ce_chunk": {
+    "observer-new-1": {
+      "path": ".tmp/head-ce-f7/observer-new-1.json",
+      "ignored": 8,
+      "rows": 2048,
+      "shape": [
+        4,
+        512,
+        128256
+      ],
+      "observations": {
+        "plain": {
+          "median_ms": 0.7659459952265024,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            0.7696975953876972,
+            0.767888966947794,
+            0.7675387896597385,
+            0.7674158550798893,
+            0.7653380744159222,
+            0.765334814786911,
+            0.7649920880794525,
+            0.7632127963006496,
+            0.7644291035830975,
+            0.7672891952097416,
+            0.7691038772463799,
+            0.7641087286174297,
+            0.7633701898157597,
+            0.7658768445253372,
+            0.7656081579625607,
+            0.7645860314369202,
+            0.767264049500227,
+            0.7701292634010315,
+            0.7663746364414692,
+            0.7660151459276676
+          ]
+        },
+        "observed_top20_and_both": {
+          "median_ms": 4.94003901258111,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            4.94378013536334,
+            4.940612707287073,
+            4.942780826240778,
+            4.942596890032291,
+            4.930110182613134,
+            4.93435887619853,
+            4.946486093103886,
+            4.937134683132172,
+            4.941381048411131,
+            4.947952926158905,
+            4.930403083562851,
+            4.9367183819413185,
+            4.931522998958826,
+            4.930062219500542,
+            4.945563152432442,
+            4.939465317875147,
+            4.946000874042511,
+            4.938927944749594,
+            4.939074162393808,
+            4.947545938193798
+          ]
+        }
+      }
+    },
+    "observer-new-2": {
+      "path": ".tmp/head-ce-f7/observer-new-2.json",
+      "ignored": 8,
+      "rows": 2048,
+      "shape": [
+        4,
+        512,
+        128256
+      ],
+      "observations": {
+        "plain": {
+          "median_ms": 0.7668242324143648,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            0.7745851762592793,
+            0.7686968892812729,
+            0.769598875194788,
+            0.7666060701012611,
+            0.7651802152395248,
+            0.7648896425962448,
+            0.7696459069848061,
+            0.764376949518919,
+            0.7663839496672153,
+            0.7668891921639442,
+            0.7667592726647854,
+            0.767488032579422,
+            0.7671457715332508,
+            0.7661930285394192,
+            0.7695909589529037,
+            0.7626679725944996,
+            0.7678726688027382,
+            0.7646521553397179,
+            0.7663238793611526,
+            0.7678992114961147
+          ]
+        },
+        "observed_top20_and_both": {
+          "median_ms": 4.939333302900195,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            4.935658071190119,
+            4.938746802508831,
+            4.924287088215351,
+            4.9561141058802605,
+            4.932474810630083,
+            4.942446947097778,
+            4.943560808897018,
+            4.946752917021513,
+            4.933182615786791,
+            4.940541926771402,
+            4.9404422752559185,
+            4.931446630507708,
+            4.93876077234745,
+            4.93254978209734,
+            4.939301870763302,
+            4.9408068880438805,
+            4.9482472240924835,
+            4.940991755574942,
+            4.935258068144321,
+            4.939364735037088
+          ]
+        }
+      }
+    },
+    "observer-old-1": {
+      "path": ".tmp/head-ce-f7/observer-old-1.json",
+      "ignored": 8,
+      "rows": 2048,
+      "shape": [
+        4,
+        512,
+        128256
+      ],
+      "observations": {
+        "plain": {
+          "median_ms": 0.7621869444847107,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            0.7651490159332752,
+            0.7634749636054039,
+            0.7601291872560978,
+            0.7614200003445148,
+            0.7630628533661366,
+            0.7610800676047802,
+            0.7597361691296101,
+            0.7630246691405773,
+            0.7635299116373062,
+            0.7693329825997353,
+            0.7625431753695011,
+            0.7628528401255608,
+            0.7619848474860191,
+            0.7627340964972973,
+            0.7598293013870716,
+            0.7622581906616688,
+            0.7610409520566463,
+            0.7602921687066555,
+            0.7606940343976021,
+            0.7621156983077526
+          ]
+        },
+        "observed_top20_and_both": {
+          "median_ms": 4.919407656416297,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            4.9177599139511585,
+            4.9251071177423,
+            4.904848989099264,
+            4.926402121782303,
+            4.937813151627779,
+            4.914274904876947,
+            4.922572989016771,
+            4.916266072541475,
+            4.930147901177406,
+            4.8979599960148335,
+            4.912023898214102,
+            4.917975049465895,
+            4.90619009360671,
+            4.920840263366699,
+            4.934465046972036,
+            4.921813029795885,
+            4.912588745355606,
+            4.915719851851463,
+            4.921212792396545,
+            4.932597745209932
+          ]
+        }
+      }
+    },
+    "observer-old-2": {
+      "path": ".tmp/head-ce-f7/observer-old-2.json",
+      "ignored": 8,
+      "rows": 2048,
+      "shape": [
+        4,
+        512,
+        128256
+      ],
+      "observations": {
+        "plain": {
+          "median_ms": 0.7560667581856251,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            0.7579457014799118,
+            0.7571643218398094,
+            0.7588379085063934,
+            0.7559950463473797,
+            0.7545049302279949,
+            0.7579303346574306,
+            0.7553431205451488,
+            0.7531340233981609,
+            0.7563368417322636,
+            0.7540350779891014,
+            0.7557589560747147,
+            0.7560933008790016,
+            0.7567121647298336,
+            0.7560402154922485,
+            0.7525603286921978,
+            0.7550208829343319,
+            0.7581380195915699,
+            0.7575456984341145,
+            0.7590032182633877,
+            0.7554548792541027
+          ]
+        },
+        "observed_top20_and_both": {
+          "median_ms": 4.910898860543966,
+          "gift_peak_gib": 2.1727294921875,
+          "series_ms": [
+            4.928873851895332,
+            4.9179913476109505,
+            4.914848133921623,
+            4.915115889161825,
+            4.913359880447388,
+            4.907377064228058,
+            4.92996396496892,
+            4.90958197042346,
+            4.9056969583034515,
+            4.90746321156621,
+            4.912215750664473,
+            4.9048312939703465,
+            4.919731989502907,
+            4.908785689622164,
+            4.905001726001501,
+            4.9071828834712505,
+            4.909359384328127,
+            4.91388188675046,
+            4.912218078970909,
+            4.9063172191381454
+          ]
+        }
+      }
+    }
+  }
+}

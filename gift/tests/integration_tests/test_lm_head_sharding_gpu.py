@@ -27,6 +27,7 @@ from torchtitan.distributed.fsdp import (
 from torchtitan.distributed.gfsdp import _param_group as gfsdp_param_group
 from torchtitan.distributed.gfsdp._api import MixedPrecisionPolicy as GFSDPPrecision
 from torchtitan.distributed.gfsdp._direct_head_dw_writer import HeadDwWriter
+from torchtitan.distributed.gfsdp._param import GFSDPParam
 from torchtitan.distributed.gfsdp._tensor import RaggedShardDTensor
 from torchtitan.distributed.gfsdp.fully_shard import fully_shard as g_fully_shard
 from torchtitan.distributed.pipeline_parallel import (
@@ -47,14 +48,24 @@ _MTP_WEIGHTS = (0.25, 0.125, 0.0, 0.5, 0.25, 0.125, 0.125, 0.375, 0.25, 0.5)
 _MTP_SEQ_LEN = 24
 
 
-def _loss(loss_weights: tuple[float, ...], *, use_cuda_ce: bool) -> ChunkedCELoss:
+def _loss(
+    loss_weights: tuple[float, ...],
+    *,
+    use_cuda_ce: bool,
+    cuda_ce_direct_dw: bool = True,
+) -> ChunkedCELoss:
     if loss_weights:
         return MTPLoss.Config(
             num_chunks=_NUM_CHUNKS,
             use_cuda_ce=use_cuda_ce,
+            cuda_ce_direct_dw=cuda_ce_direct_dw,
             loss_weights=list(loss_weights),
         ).build()
-    return ChunkedCELoss.Config(num_chunks=_NUM_CHUNKS, use_cuda_ce=use_cuda_ce).build()
+    return ChunkedCELoss.Config(
+        num_chunks=_NUM_CHUNKS,
+        use_cuda_ce=use_cuda_ce,
+        cuda_ce_direct_dw=cuda_ce_direct_dw,
+    ).build()
 
 
 def _batch_metadata(labels: torch.Tensor) -> BatchMetadata:
@@ -213,7 +224,7 @@ def test_native_fsdp2_cuda_ce_and_reduce_scatter_input(
         (parameter,) = model.parameters()
         assert parameter is model.head.weight
         initial_shard = _local_shard(parameter).clone()
-        loss_fn = _loss(loss_weights, use_cuda_ce=use_cuda_ce)
+        loss_fn = _loss(loss_weights, use_cuda_ce=use_cuda_ce, cuda_ce_direct_dw=False)
         loss_fn.execution_scale = 1 / (len(inputs) * dp_mesh.size())
         loss_fn.set_lm_head(model.head)
         losses = []
@@ -374,6 +385,7 @@ def _run_gfsdp_pipeline(
     use_cuda_ce: bool,
     loss_weights: tuple[float, ...],
     monkeypatch: pytest.MonkeyPatch,
+    cuda_ce_direct_dw: bool = True,
     fallback_weights: list[torch.Tensor] | None = None,
 ) -> tuple[list[_PipelineStepResult], list[torch.Tensor]]:
     schedule_name = "Interleaved1F1B"
@@ -403,7 +415,9 @@ def _run_gfsdp_pipeline(
             param_owners[param] = stage, name
     parameters = [p for index in indices for p in parts[index].parameters()]
     optimizer = torch.optim.SGD(parameters, lr=_LR)
-    loss_fn = _loss(loss_weights, use_cuda_ce=use_cuda_ce)
+    loss_fn = _loss(
+        loss_weights, use_cuda_ce=use_cuda_ce, cuda_ce_direct_dw=cuda_ce_direct_dw
+    )
     loss_fn.execution_scale = 1 / (num_microbatches * mesh["dp"].size())
     loss_stage = next((stage for stage in stages if stage.is_last), None)
     if loss_stage is not None:
@@ -426,12 +440,15 @@ def _run_gfsdp_pipeline(
         loss_fn=loss_fn,
     )
     write = HeadDwWriter.write
+    get_unsharded_grad_data = GFSDPParam.unsharded_grad_data.fget
+    assert get_unsharded_grad_data is not None
     all_gather = gfsdp_param_group.all_gather
     reduce_scatter = gfsdp_param_group.reduce_scatter
     batch_p2p = pp_schedules._batch_p2p
     compute_loss = schedule._maybe_compute_loss
     cuda_ce = loss_module.cuda_ce
     writes: list[tuple[bool, int]] = []
+    native_grad_dtypes: list[torch.dtype] = []
     reductions: list[tuple[int, int]] = []
     ce_caps: list[float] = []
     communication: list[tuple] = []
@@ -448,6 +465,12 @@ def _run_gfsdp_pipeline(
     def record_write(self, grad, hidden, slot, add, plan):
         writes.append((add, slot.data_ptr()))
         return write(self, grad, hidden, slot, add, plan)
+
+    def record_native_grad(param):
+        grad = get_unsharded_grad_data(param)
+        if param is head_param:
+            native_grad_dtypes.append(grad.dtype)
+        return grad
 
     def record_collective(kind, params, group, input_tensor, output_tensor):
         stage, name = param_owners[params[0]]
@@ -507,6 +530,7 @@ def _run_gfsdp_pipeline(
     generator = torch.Generator().manual_seed(1800 + mesh["dp"].get_local_rank())
     with monkeypatch.context() as observe:
         observe.setattr(HeadDwWriter, "write", record_write)
+        observe.setattr(GFSDPParam, "unsharded_grad_data", property(record_native_grad))
         observe.setattr(gfsdp_param_group, "all_gather", record_gather)
         observe.setattr(gfsdp_param_group, "reduce_scatter", record_reduce)
         observe.setattr(pp_schedules, "_batch_p2p", record_p2p)
@@ -535,6 +559,7 @@ def _run_gfsdp_pipeline(
             labels[1, -3:] = IGNORE_INDEX
             losses: list[torch.Tensor] = []
             writes.clear()
+            native_grad_dtypes.clear()
             reductions.clear()
             ce_caps.clear()
             communication.clear()
@@ -596,9 +621,11 @@ def _run_gfsdp_pipeline(
             if head is not None:
                 assert len(losses) == num_microbatches
                 assert reductions
-                num_writes = num_microbatches * _NUM_CHUNKS
-                if use_cuda_ce and not fallback:
-                    assert ce_caps == [30.0] * num_writes
+                num_chunks = num_microbatches * _NUM_CHUNKS
+                consumed_ce = use_cuda_ce and not fallback
+                assert ce_caps == ([30.0] * num_chunks if consumed_ce else [])
+                if consumed_ce and cuda_ce_direct_dw:
+                    assert not native_grad_dtypes
                     # Each reduce-scatter consumes the current accumulation segment.
                     start = 0
                     for end, slot in reductions:
@@ -606,9 +633,10 @@ def _run_gfsdp_pipeline(
                             end - start - 1
                         )
                         start = end
-                    assert start == len(writes) == num_writes
+                    assert start == len(writes) == num_chunks
                 else:
-                    assert writes == ce_caps == []
+                    assert not writes
+                    assert native_grad_dtypes == [torch.bfloat16] * num_chunks
     return results, weights_before
 
 
@@ -632,26 +660,35 @@ def test_gfsdp2_interleaved_head_accumulates_until_reduce_grad(
         loss_weights=loss_weights,
         monkeypatch=monkeypatch,
     )
-    candidate, _ = _run_gfsdp_pipeline(
-        mesh,
-        device,
-        use_cuda_ce=True,
-        loss_weights=loss_weights,
-        monkeypatch=monkeypatch,
-        fallback_weights=reference_fallback_weights if loss_weights else None,
-    )
     # Native GEMMs round each chunk dW to BF16 before FP32 accumulation.
     # Allow absolute rounding error when chunks cancel and relative error
     # when their contributions add. The SGD delta scales that error by the LR.
-    for step, (actual, expected) in enumerate(zip(candidate, reference, strict=True)):
-        assert actual.communication == expected.communication, (
-            f"GFSDP2 communication on rank {dist.get_rank()}, step {step + 1}"
+    for cuda_ce_direct_dw in (True, False):
+        candidate, _ = _run_gfsdp_pipeline(
+            mesh,
+            device,
+            use_cuda_ce=True,
+            cuda_ce_direct_dw=cuda_ce_direct_dw,
+            loss_weights=loss_weights,
+            monkeypatch=monkeypatch,
+            fallback_weights=reference_fallback_weights if loss_weights else None,
         )
-        torch.testing.assert_close(actual.losses, expected.losses, rtol=1e-3, atol=1e-5)
-        torch.testing.assert_close(
-            actual.hidden_grads, expected.hidden_grads, rtol=2e-2, atol=2e-5
-        )
-        torch.testing.assert_close(actual.grads, expected.grads, rtol=2e-2, atol=2e-4)
-        torch.testing.assert_close(
-            actual.updates, expected.updates, rtol=2e-2, atol=2e-5
-        )
+        for step, (actual, expected) in enumerate(
+            zip(candidate, reference, strict=True)
+        ):
+            assert actual.communication == expected.communication, (
+                f"GFSDP2 communication with {cuda_ce_direct_dw=} "
+                f"on rank {dist.get_rank()}, step {step + 1}"
+            )
+            torch.testing.assert_close(
+                actual.losses, expected.losses, rtol=1e-3, atol=1e-5
+            )
+            torch.testing.assert_close(
+                actual.hidden_grads, expected.hidden_grads, rtol=2e-2, atol=2e-5
+            )
+            torch.testing.assert_close(
+                actual.grads, expected.grads, rtol=2e-2, atol=2e-4
+            )
+            torch.testing.assert_close(
+                actual.updates, expected.updates, rtol=2e-2, atol=2e-5
+            )

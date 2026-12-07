@@ -9,9 +9,14 @@ constexpr int fast_vocab = 128256;
 constexpr int padded_vocab = 131072;
 constexpr int tiles_per_row = padded_vocab / tile_width;
 
+template <bool propagate_nan = false>
 __device__ __forceinline__ unsigned int bf16_pair_max(unsigned int a, unsigned int b) {
     unsigned int output;
-    asm("max.bf16x2 %0, %1, %2;" : "=r"(output) : "r"(a), "r"(b));
+    if constexpr (propagate_nan) {
+        asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(output) : "r"(a), "r"(b));
+    } else {
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(output) : "r"(a), "r"(b));
+    }
     return output;
 }
 
@@ -33,17 +38,74 @@ __device__ __forceinline__ float softcap_backward(float grad, float tangent, flo
     return divide_by_cap<reciprocal>((grad * cap) * (1.0f - tangent * tangent), cap, inv_cap);
 }
 
+template <bool softcap, bool reciprocal>
+__device__ __forceinline__ float ignored_ce_gradient(float maximum, float cap, float inv_cap) {
+    // The softcap preserves the row maximum, including its saturation and BF16 rounding.
+    if constexpr (softcap) {
+        maximum = __bfloat162float(__float2bfloat16_rn(cap * tanhf(divide_by_cap<reciprocal>(maximum, cap, inv_cap))));
+    }
+    // Native log-softmax backward multiplies exp(log_probability) by zero.
+    // Any NaN, +inf, or an all -inf public row makes that product NaN
+    // everywhere. The softcap VJP preserves both uniform gradients.
+    return isfinite(maximum) ? 0.0f : CUDART_NAN_F;
+}
+
 #include "_cuda_ce_topk.cuh"
 
-template <int part, int threads>
-__device__ void clear_ignored_row(uint4* vectors, float* row_loss, int base) {
-    for (int i = threadIdx.x; i < part / vector_width; i += threads) {
-        if (base + i * vector_width < fast_vocab) vectors[i] = {};
+template <int part, int threads, int ctas, bool softcap, bool reciprocal, bool grad_stats, bool save_dy>
+__device__ __noinline__ void write_ignored_ordered_row(
+    const uint4* scores, uint4* vectors, float* row_loss, int base,
+    float cap, float inv_cap, CEStats observation, uint4* public_gradient, cg::cluster_group cluster
+) {
+    __shared__ uint32_t warp_maxima[threads / 32];
+    __shared__ uint32_t output_pair;
+    const int count = min(part, fast_vocab - base) / vector_width;
+    uint32_t packed_max = 0xff80ff80U;
+    for (int i = threadIdx.x; i < count; i += threads) {
+        const uint4 values = scores[i];
+        packed_max = bf16_pair_max<true>(packed_max, values.x);
+        packed_max = bf16_pair_max<true>(packed_max, values.y);
+        packed_max = bf16_pair_max<true>(packed_max, values.z);
+        packed_max = bf16_pair_max<true>(packed_max, values.w);
     }
+    const uint32_t key = max(topk_score(static_cast<uint16_t>(packed_max)), topk_score(packed_max >> 16));
+    const uint32_t warp_max = __reduce_max_sync(0xffffffff, key);
+    const int lane = threadIdx.x % 32;
+    if (lane == 0) warp_maxima[threadIdx.x / 32] = warp_max;
+    cluster.sync();
+    if (threadIdx.x < 32) {
+        static_assert(32 % ctas == 0);
+        const auto* remote_maxima = cluster.map_shared_rank(warp_maxima, lane % ctas);
+        uint32_t partial = 0;
+        #pragma unroll
+        for (int warp = lane / ctas; warp < threads / 32; warp += 32 / ctas) {
+            partial = max(partial, remote_maxima[warp]);
+        }
+        const uint32_t row_key = __reduce_max_sync(0xffffffff, partial);
+        if (lane == 0) {
+            const uint32_t bits = row_key ^ ((row_key & 0x8000U) ? 0x8000U : 0xffffU);
+            const float maximum = __uint_as_float(bits << 16);
+            const float gradient = ignored_ce_gradient<softcap, reciprocal>(maximum, cap, inv_cap);
+            output_pair = pack(gradient, gradient);
+        }
+    }
+    // All CTAs must finish reading the row before any of them can exit.
+    cluster.sync();
+
+    const uint32_t pair = output_pair;
+    const uint4 output = make_uint4(pair, pair, pair, pair);
+    for (int i = threadIdx.x; i < count; i += threads) {
+        vectors[i] = output;
+        if constexpr (save_dy) public_gradient[i] = output;
+    }
+    if constexpr (grad_stats) observe_ignored_gradient(observation, count * vector_width, pair != 0);
     if (base == 0 && threadIdx.x == 0) *row_loss = 0.0f;
 }
 
-template <int ctas, int threads, bool softcap, bool reciprocal, bool topk, bool stats, bool save_dy>
+template <
+    int ctas, int threads, bool softcap, bool reciprocal, bool topk,
+    bool output_stats, bool grad_stats, bool save_dy
+>
 __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     __nv_bfloat16* logits, const int64_t* target, float* loss,
     const float* scales, int64_t chunk_tokens, float cap, float inv_cap,
@@ -54,6 +116,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     constexpr int part = tiles * tile_width;
     constexpr int vector_tile = tile_width / vector_width;
     constexpr int warps_per_tile = (threads / 32) / tiles;
+    constexpr bool stats = output_stats || grad_stats;
     static_assert(4 % warps_per_tile == 0);
     static_assert(!reciprocal || softcap);
     static_assert(!topk || !softcap || reciprocal);
@@ -71,13 +134,11 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     const int64_t source_label = target[row];
     const bool ignored = source_label == ignore_index;
     const bool capture = topk && row < capture_tokens;
-    if (ignored && !capture && !stats) {
-        clear_ignored_row<part, threads>(vectors, loss + row, base);
-        if constexpr (save_dy) {
-            clear_ignored_row<part, threads>(
-                reinterpret_cast<uint4*>(public_gradient) + vector_offset, loss + row, base
-            );
-        }
+    if (ignored && !capture && !output_stats) {
+        write_ignored_ordered_row<part, threads, ctas, softcap, reciprocal, grad_stats, save_dy>(
+            vectors, vectors, loss + row, base, cap, inv_cap, observation,
+            save_dy ? reinterpret_cast<uint4*>(public_gradient) + vector_offset : nullptr, cluster
+        );
         return;
     }
     CUDA_KERNEL_ASSERT(ignored || (source_label >= 0 && source_label < fast_vocab));
@@ -85,7 +146,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
 
     extern __shared__ uint4 staged[];
     auto* output_cache = reinterpret_cast<uint32_t*>(staged + part / vector_width);
-    auto* gradient_cache = output_cache + stats_cache_bins;
+    auto* gradient_cache = output_cache + (output_stats ? stats_cache_bins : 0);
     __shared__ float tile_max[tiles], tile_sum[tiles];
     __shared__ uint32_t metric_raw_tile_max[topk ? tiles : 1];
     __shared__ float warp_data[tiles][4];
@@ -145,12 +206,6 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         tile_max[tile] = local_max;
     }
     cluster.sync();
-    StatsRowSquares squares{};
-    if constexpr (stats) {
-        clear_stats_cache(output_cache);
-        clear_stats_cache(gradient_cache);
-        __syncthreads();
-    }
     if constexpr (topk) {
         if (capture) {
             emit_topk_candidates<part, threads, softcap>(
@@ -162,8 +217,11 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     if constexpr (topk || stats) {
         if (ignored) {
             // All blocks must finish reading the cluster's cutoff state.
-            cluster.sync();
-            if constexpr (stats) {
+            if (capture) cluster.sync();
+            if constexpr (output_stats) {
+                clear_stats_cache(output_cache);
+                __syncthreads();
+                StatsRowSquares squares{};
                 auto* histogram = stats_shard(observation.output_histogram);
                 for (int i = threadIdx.x; i < part / vector_width; i += threads) {
                     if (base + i * vector_width < fast_vocab) {
@@ -177,17 +235,22 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
                         }
                     }
                 }
-                // Ignored rows still contribute the public activation and one
-                // gradient zero for each actual vocabulary entry.
-                if (threadIdx.x == 0) {
-                    const int valid = min(part, fast_vocab - base);
-                    atomicAdd(stats_shard(observation.gradient_histogram), static_cast<StatsCount>(valid));
-                }
-                finish_ce_stats_part(output_cache, gradient_cache, observation, blockIdx.x, squares);
+                finish_ce_stats_part<true, false>(
+                    output_cache, gradient_cache, observation, blockIdx.x, squares
+                );
             }
-            clear_ignored_row<part, threads>(vectors, loss + row, base);
+            write_ignored_ordered_row<part, threads, ctas, softcap, reciprocal, grad_stats, save_dy>(
+                staged, vectors, loss + row, base, cap, inv_cap, observation,
+                save_dy ? reinterpret_cast<uint4*>(public_gradient) + vector_offset : nullptr, cluster
+            );
             return;
         }
+    }
+    StatsRowSquares squares{};
+    if constexpr (stats) {
+        if constexpr (output_stats) clear_stats_cache(output_cache);
+        if constexpr (grad_stats) clear_stats_cache(gradient_cache);
+        __syncthreads();
     }
 
     if (thread_warp == 0) {
@@ -296,11 +359,13 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
                     (high - static_cast<float>(label == index + 1)) * scale
                 );
                 if constexpr (save_dy) dy[pair] = output[pair];
-                if constexpr (stats) {
+                if constexpr (output_stats) {
                     squares.output += observe_stats_pair(
                         public_output_pair<softcap>(pairs[pair], softcap_lut),
                         output_cache, stats_shard(observation.output_histogram)
                     );
+                }
+                if constexpr (grad_stats) {
                     squares.gradient += observe_stats_pair(
                         output[pair], gradient_cache, stats_shard(observation.gradient_histogram)
                     );
@@ -322,7 +387,9 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         }
     }
     if constexpr (stats) {
-        finish_ce_stats_part(output_cache, gradient_cache, observation, blockIdx.x, squares);
+        finish_ce_stats_part<output_stats, grad_stats>(
+            output_cache, gradient_cache, observation, blockIdx.x, squares
+        );
     }
     cluster.sync();
 }

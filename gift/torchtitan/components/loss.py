@@ -674,6 +674,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         super().__init__(config, compile_config=compile_config)
         self.num_chunks = config.num_chunks
         self._use_cuda_ce = config.use_cuda_ce
+        self._cuda_ce_direct_dw = config.cuda_ce_direct_dw
         self._cuda_ce_has_vocab_z_loss = config.z_loss_eps != 0.0
         self._cuda_ce_logged = False
         self._cuda_ce_fallback_logged = False
@@ -925,7 +926,12 @@ class ChunkedCELoss(CrossEntropyLoss):
                 )
                 for group in get_fsdp_param_groups(fsdp_head)
             ]
-            if optimize_head and not plain_fsdp and sync_all_reduce:
+            if (
+                optimize_head
+                and self._cuda_ce_direct_dw
+                and not plain_fsdp
+                and sync_all_reduce
+            ):
                 from torchtitan.distributed.gfsdp._direct_head_dw import (
                     select_direct_head_dw,
                 )

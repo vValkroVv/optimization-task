@@ -1,5 +1,6 @@
 """Hand stock LM-head metrics from chunked CUDA CE to their producers."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
@@ -32,15 +33,29 @@ class HeadObservation:
         self.topk = topk if topk is not None and topk.should_capture() else None
         self.modelling = modelling
         self.k = self.topk.k if self.topk is not None else 0
-        self.stats = modelling is not None and modelling.output_stats
+        self.output_stats = modelling is not None and modelling.output_stats
+        self.grad_stats = modelling is not None and modelling.grad_stats
         self.main_rows = main_rows
-        self.project = head if modelling is None else self._project
-        self.consume = self._consume if self.k or self.stats else cuda_ce
         self.softcap_cache: dict[tuple[float, torch.device], torch.Tensor] = {}
 
     @property
     def active(self) -> bool:
         return self.topk is not None or self.modelling is not None
+
+    # Resolve bound methods without storing a reference cycle on the observer.
+    @property
+    def project(self) -> Callable[..., torch.Tensor]:
+        return self.head if self.modelling is None else self._project
+
+    @property
+    def consume(
+        self,
+    ) -> Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor | None
+    ]:
+        if self.k or self.output_stats or self.grad_stats:
+            return self._consume
+        return cuda_ce
 
     def __enter__(self) -> None:
         for hook in (self.topk, self.modelling):
@@ -54,6 +69,7 @@ class HeadObservation:
         if self.modelling is not None:
             self.modelling.projection = None
             self.modelling.grad_output = None
+        self.softcap_cache.clear()
 
     def _project(self, hidden: torch.Tensor, **kwargs) -> torch.Tensor:
         logits = self.head(hidden, **kwargs)
@@ -86,13 +102,14 @@ class HeadObservation:
             cap,
             main_rows=self.main_rows if self.k else 0,
             topk=self.k,
-            stats=self.stats,
+            stats=self.output_stats,
+            grad_stats=self.grad_stats,
             softcap_cache=self.softcap_cache,
         )
         if result is None:
             return None
         losses, ids, output, grad_output = result
-        if self.stats:
+        if self.output_stats or self.grad_stats:
             assert self.modelling is not None
             self.modelling.emit(logits, output, grad_output)
         if self.topk is not None:

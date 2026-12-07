@@ -103,17 +103,23 @@ __global__ __launch_bounds__(threads) void generic_cross_entropy(
     const int64_t row = blockIdx.x;
     auto* row_logits = logits + row * vocab;
     const int64_t label = target[row];
+    __shared__ float warp_maxima[threads / 32], warp_sums[threads / 32];
     if (label == ignore_index) {
+        float maximum = -CUDART_INF_F;
         for (int64_t col = threadIdx.x; col < vocab; col += threads) {
-            row_logits[col] = __float2bfloat16_rn(0.0f);
-            if constexpr (save_dy) public_gradient[row * vocab + col] = row_logits[col];
+            maximum = reduce_pair<true, true>(maximum, __bfloat162float(row_logits[col]));
+        }
+        maximum = block_reduce<true, true>(maximum, warp_maxima);
+        const auto output = __float2bfloat16_rn(ignored_ce_gradient<softcap, reciprocal>(maximum, cap, inv_cap));
+        for (int64_t col = threadIdx.x; col < vocab; col += threads) {
+            row_logits[col] = output;
+            if constexpr (save_dy) public_gradient[row * vocab + col] = output;
         }
         if (threadIdx.x == 0) loss[row] = 0.0f;
         return;
     }
     CUDA_KERNEL_ASSERT(label >= 0 && label < vocab);
 
-    __shared__ float warp_maxima[threads / 32], warp_sums[threads / 32];
     float maximum = -CUDART_INF_F;
     for (int64_t col = threadIdx.x; col < vocab; col += threads) {
         const float value = transform_logit<softcap, reciprocal>(row_logits[col], cap, inv_cap);
@@ -179,7 +185,7 @@ struct CEChunk {
             reinterpret_cast<std::uintptr_t>(logits) % alignof(uint4) == 0;
     }
 
-    template <bool topk, bool stats, bool save_dy = false>
+    template <bool topk, bool output_stats = false, bool grad_stats = false, bool save_dy = false>
     bool launch_ordered(
         const uint16_t* lut = nullptr, uint64_t* candidates = nullptr,
         int64_t capture_tokens = 0, CEStats observation = {},
@@ -192,7 +198,7 @@ struct CEChunk {
         config.gridDim = dim3(rows * cluster_ctas);
         config.blockDim = dim3(threads);
         config.dynamicSmemBytes = padded_vocab * sizeof(__nv_bfloat16) / cluster_ctas;
-        if constexpr (stats) config.dynamicSmemBytes += 2 * stats_cache_bins * sizeof(uint32_t);
+        config.dynamicSmemBytes += (output_stats + grad_stats) * stats_cache_bins * sizeof(uint32_t);
         config.stream = stream;
         config.attrs = &attribute;
         config.numAttrs = 1;
@@ -204,7 +210,7 @@ struct CEChunk {
                 return cudaErrorInvalidValue;
             } else {
                 const auto kernel = ordered_cross_entropy<
-                    cluster_ctas, threads, cap, reciprocal, topk, stats, save_dy && cap
+                    cluster_ctas, threads, cap, reciprocal, topk, output_stats, grad_stats, save_dy && cap
                 >;
                 return cudaLaunchKernelEx(
                     &config, kernel, logits, labels, losses, scales, tokens,
@@ -218,6 +224,23 @@ struct CEChunk {
         if (status != cudaErrorInvalidClusterSize) C10_CUDA_CHECK(status);
         cudaGetLastError();
         return false;
+    }
+
+    template <bool topk>
+    bool launch_observed_ordered(
+        bool output_stats, bool grad_stats, const uint16_t* lut,
+        uint64_t* candidates, int64_t capture_tokens, CEStats observation
+    ) const {
+        if (output_stats && grad_stats) {
+            return launch_ordered<topk, true, true>(lut, candidates, capture_tokens, observation);
+        }
+        if (output_stats) {
+            return launch_ordered<topk, true, false>(lut, candidates, capture_tokens, observation);
+        }
+        if (grad_stats) {
+            return launch_ordered<topk, false, true>(lut, candidates, capture_tokens, observation);
+        }
+        return launch_ordered<topk>(lut, candidates, capture_tokens);
     }
 
     template <bool save_dy = false>
@@ -239,7 +262,7 @@ using OptionalTensor = std::optional<at::Tensor>;
 template <bool observed>
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
     const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
-    double softcap, int64_t main_rows = 0, bool stats = false,
+    double softcap, int64_t main_rows = 0, bool output_stats = false, bool grad_stats = false,
     const OptionalTensor& softcap_lut = std::nullopt
 ) {
     TORCH_CHECK(logits.is_cuda() && labels.device() == logits.device() &&
@@ -280,17 +303,18 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
     };
     OptionalTensor ids, values;
     if constexpr (!observed) {
-        if (!ordered || !chunk.launch_ordered<false, false>()) chunk.launch_generic();
+        if (!ordered || !chunk.launch_ordered<false>()) chunk.launch_generic();
         bump_version();
     } else {
+        const int num_stats = output_stats + grad_stats;
         const int64_t parts = (chunk.vocab - 1) / stats_values_per_part + 1;
-        TORCH_CHECK(!stats || chunk.rows * parts <= INT_MAX, "Modelling statistics exceed the CUDA grid limit");
+        TORCH_CHECK(num_stats == 0 || chunk.rows * parts <= INT_MAX, "Modelling statistics exceed the CUDA grid limit");
         TORCH_CHECK(main_rows >= 0 && main_rows <= labels.size(0), "Invalid main row count");
-        TORCH_CHECK(stats || main_rows > 0, "CUDA CE observation requires top-k or statistics");
+        TORCH_CHECK(num_stats > 0 || main_rows > 0, "CUDA CE observation requires top-k or statistics");
         TORCH_CHECK(main_rows == 0 || (chunk.vocab == fast_vocab && (softcap == 0.0 || softcap == 30.0)),
             "Fused CUDA top-k requires the tuned vocabulary and softcap");
         const uint16_t* lut = nullptr;
-        if (softcap > 0) {
+        if (softcap > 0 && (main_rows > 0 || output_stats)) {
             TORCH_CHECK(softcap_lut && softcap_lut->device() == logits.device() &&
                 softcap_lut->scalar_type() == at::kBFloat16 && softcap_lut->is_contiguous() &&
                 softcap_lut->numel() == 65536, "CUDA CE requires the eager BF16 softcap lookup table");
@@ -301,9 +325,9 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
         if (ordered) {
             std::optional<ModellingStatsScratch> scratch;
             CEStats observation{};
-            if (stats) {
-                scratch.emplace(logits, 2, chunk.rows, cluster_ctas);
-                observation = scratch->ce_observation();
+            if (num_stats > 0) {
+                scratch.emplace(logits, num_stats, chunk.rows, cluster_ctas);
+                observation = scratch->ce_observation(output_stats, grad_stats);
             }
             if (main_rows > 0) {
                 const int64_t capture_tokens = main_rows * chunk.tokens;
@@ -311,9 +335,9 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
                     {capture_tokens, topk_candidate_slots}, logits.options().dtype(at::kLong)
                 );
                 auto* candidates = reinterpret_cast<uint64_t*>(workspace.data_ptr<int64_t>());
-                launched = stats
-                    ? chunk.launch_ordered<true, true>(lut, candidates, capture_tokens, observation)
-                    : chunk.launch_ordered<true, false>(lut, candidates, capture_tokens);
+                launched = chunk.launch_observed_ordered<true>(
+                    output_stats, grad_stats, lut, candidates, capture_tokens, observation
+                );
                 if (launched) {
                     bump_version();
                     auto scores = at::empty({capture_tokens, accuracy_topk}, logits.options());
@@ -328,26 +352,33 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
                     ids = indices.gather(-1, std::get<1>(sorted)).view({main_rows, chunk.tokens, accuracy_topk});
                 }
             } else {
-                launched = chunk.launch_ordered<false, true>(lut, nullptr, 0, observation);
+                launched = chunk.launch_observed_ordered<false>(
+                    output_stats, grad_stats, lut, nullptr, 0, observation
+                );
                 if (launched) bump_version();
             }
-            if (launched && stats) values = scratch->finish(chunk.stream, chunk.vocab);
+            if (launched && scratch) values = scratch->finish(chunk.stream, chunk.vocab);
         }
         // Native top-k needs the original storage, so let Python select it first.
         if (!launched && main_rows > 0) return {};
         if (!launched) {
-            ModellingStatsScratch scratch(logits, 2, chunk.rows, parts);
-            scratch.collect(chunk.stream, 0, logits, lut);
+            ModellingStatsScratch scratch(logits, num_stats, chunk.rows, parts);
+            if (output_stats) scratch.collect(chunk.stream, 0, logits, lut);
             // Capture the same CE gradient before the VJP. At cap zero the
             // consumed allocation already holds it.
-            auto dy = cap > 0.0f ? at::empty_like(logits) : logits;
-            auto* dy_data = reinterpret_cast<__nv_bfloat16*>(dy.data_ptr<c10::BFloat16>());
-            if (!ordered ||
-                !chunk.launch_ordered<false, false, true>(nullptr, nullptr, 0, {}, dy_data)) {
-                chunk.launch_generic<true>(dy_data);
+            OptionalTensor dy;
+            if (grad_stats && cap > 0.0f) {
+                dy = at::empty_like(logits);
+                auto* dy_data = reinterpret_cast<__nv_bfloat16*>(dy->data_ptr<c10::BFloat16>());
+                if (!ordered ||
+                    !chunk.launch_ordered<false, false, false, true>(nullptr, nullptr, 0, {}, dy_data)) {
+                    chunk.launch_generic<true>(dy_data);
+                }
+            } else if (!ordered || !chunk.launch_ordered<false>()) {
+                chunk.launch_generic();
             }
             bump_version();
-            scratch.collect(chunk.stream, 1, dy);
+            if (grad_stats) scratch.collect(chunk.stream, static_cast<int>(output_stats), dy ? *dy : logits);
             values = scratch.finish(chunk.stream, chunk.vocab);
         }
     }
@@ -363,9 +394,11 @@ at::Tensor cuda_ce_consume(
 
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_observed(
     const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
-    double softcap, int64_t main_rows, bool stats, const OptionalTensor& softcap_lut
+    double softcap, int64_t main_rows, bool output_stats, bool grad_stats, const OptionalTensor& softcap_lut
 ) {
-    return cuda_ce_consume_impl<true>(logits, labels, gradient_scales, softcap, main_rows, stats, softcap_lut);
+    return cuda_ce_consume_impl<true>(
+        logits, labels, gradient_scales, softcap, main_rows, output_stats, grad_stats, softcap_lut
+    );
 }
 
 at::Tensor bf16_modelling_stats(const at::Tensor& tensor) {
@@ -392,7 +425,8 @@ TORCH_LIBRARY_FRAGMENT(torchtitan, m) {
     m.def("cuda_ce_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
           "float cap) -> Tensor");
     m.def("cuda_ce_consume_observed(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
-          "float cap, int main_rows, bool stats, Tensor? softcap_lut) -> (Tensor?, Tensor?, Tensor?)");
+          "float cap, int main_rows, bool output_stats, bool grad_stats, Tensor? softcap_lut) "
+          "-> (Tensor?, Tensor?, Tensor?)");
     m.def("cuda_ce_tp_row_stat(Tensor logits, Tensor? maxima, float cap) -> Tensor");
     m.def("cuda_ce_tp_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
           "Tensor maxima, Tensor sumexp, float cap, int vocab_start, int global_vocab) -> Tensor");

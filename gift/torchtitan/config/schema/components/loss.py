@@ -35,6 +35,13 @@ class ChunkedCELossConfig(CrossEntropyLossConfig):
     Incompatible loss modes use the reference CE.
     """
 
+    cuda_ce_direct_dw: bool = True
+    """Allow direct weight-gradient writes for eligible GFSDP LM heads.
+
+    With CUDA CE enabled, set this to false to use native GFSDP weight backward
+    while retaining the CUDA CE path. This flag has no effect with CE disabled.
+    """
+
     def __post_init__(self) -> None:
         if self.num_chunks < 1:
             raise ValueError("ChunkedCELoss.num_chunks must be positive")

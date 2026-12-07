@@ -88,19 +88,39 @@ struct AddStatsRowSquares {
     }
 };
 
+template <bool output_stats, bool grad_stats>
 __device__ void finish_ce_stats_part(
     uint32_t* output_cache, uint32_t* gradient_cache, const CEStats& stats,
     int64_t index, StatsRowSquares squares
 ) {
-    using Reduce = cub::BlockReduce<StatsRowSquares, threads>;
-    __shared__ typename Reduce::TempStorage reduce;
     __syncthreads();
-    flush_stats_cache(output_cache, stats_shard(stats.output_histogram));
-    flush_stats_cache(gradient_cache, stats_shard(stats.gradient_histogram));
-    const auto totals = Reduce(reduce).Reduce(squares, AddStatsRowSquares{});
+    if constexpr (output_stats && grad_stats) {
+        using Reduce = cub::BlockReduce<StatsRowSquares, threads>;
+        __shared__ typename Reduce::TempStorage reduce;
+        flush_stats_cache(output_cache, stats_shard(stats.output_histogram));
+        flush_stats_cache(gradient_cache, stats_shard(stats.gradient_histogram));
+        const auto totals = Reduce(reduce).Reduce(squares, AddStatsRowSquares{});
+        if (threadIdx.x == 0) {
+            stats.output_row_squares[index] = totals.output;
+            stats.gradient_row_squares[index] = totals.gradient;
+        }
+    } else {
+        using Reduce = cub::BlockReduce<double, threads>;
+        __shared__ typename Reduce::TempStorage reduce;
+        auto* cache = output_stats ? output_cache : gradient_cache;
+        auto* histogram = output_stats ? stats.output_histogram : stats.gradient_histogram;
+        auto* row_squares = output_stats ? stats.output_row_squares : stats.gradient_row_squares;
+        flush_stats_cache(cache, stats_shard(histogram));
+        const auto total = Reduce(reduce).Sum(output_stats ? squares.output : squares.gradient);
+        if (threadIdx.x == 0) row_squares[index] = total;
+    }
+}
+
+__device__ void observe_ignored_gradient(const CEStats& stats, int valid, bool invalid_normalization) {
     if (threadIdx.x == 0) {
-        stats.output_row_squares[index] = totals.output;
-        stats.gradient_row_squares[index] = totals.gradient;
+        const uint32_t bin = invalid_normalization ? 0x7fc0U : 0U;
+        atomicAdd(stats_shard(stats.gradient_histogram) + bin, static_cast<StatsCount>(valid));
+        stats.gradient_row_squares[blockIdx.x] = invalid_normalization ? CUDART_NAN : 0.0;
     }
 }
 
@@ -279,12 +299,15 @@ struct ModellingStatsScratch {
         return reinterpret_cast<StatsCount*>(histogram.data_ptr<int64_t>());
     }
 
-    CEStats ce_observation() {
+    CEStats ce_observation(bool output_stats, bool grad_stats) {
         auto* hist = counts();
         auto* squares = row_squares.data_ptr<double>();
+        const int grad_index = output_stats ? 1 : 0;
         return {
-            hist, hist + stats_shards * stats_bins,
-            squares, squares + row_squares.size(1) * row_squares.size(2)
+            output_stats ? hist : nullptr,
+            grad_stats ? hist + grad_index * stats_shards * stats_bins : nullptr,
+            output_stats ? squares : nullptr,
+            grad_stats ? squares + grad_index * row_squares.size(1) * row_squares.size(2) : nullptr
         };
     }
 

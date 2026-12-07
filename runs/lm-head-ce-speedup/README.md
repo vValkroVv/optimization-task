@@ -40,9 +40,11 @@ token targets and seeded synthetic activations and weights. Both shapes use
 sequence length 4,096, vocabulary 128,256, eight chunks, softcap 30 and MTP1.
 `default` uses ordinary CE and the backend's ordinary gradient path. `ce`
 enables CUDA CE and disables the specialized weight-gradient path in the
-benchmark. Both CUDA CE arms of the GFSDP2 replay defer reduction to the
-pipeline schedule. `optimized` additionally reuses the FP32 reduce-scatter
-input for native FSDP2 or writes the weight gradient directly for GFSDP2.
+benchmark. `optimized` additionally reuses the FP32 reduce-scatter input for
+native FSDP2 or writes the weight gradient directly for GFSDP2. Current runs
+use the default CE's sync and reshard rules in every arm. The historical
+GFSDP2 measurements below used a version that deferred reduction in both
+CUDA CE arms.
 
 FSDP2 measures one independent projection on a shard mesh of size eight.
 GFSDP2 measures one PP2/DP4 schedule step with four virtual stages and four
@@ -78,6 +80,91 @@ On GFSDP2 PP2, the direct write saved a further 12.28% and 1.465 GiB for 100B,
 and 8.53% and 1.713 GiB for 700B. The profile recorded 32 direct writes on each
 head rank, one per chunk in each of four microbatches. The two default repeats
 differed by at most 0.04%. [Measurements and activation counts](sharded-head-results.json)
+
+
+## CUDA CE through MTP10
+
+These measurements predate the restoration of GFSDP2's default CE
+communication schedule. They include the effect of deferring its head
+reduction to the pipeline schedule.
+
+The CUDA path uses one FP32 gradient scale per head and batch row. The main
+head uses its original target count. Each MTP head uses its loss weight and
+the valid count for its shifted labels. The shared head projects once per chunk.
+
+The SR008 replay uses eight H100s, compiled loss, real token targets, seeded
+BF16 fixtures, S4096, V128256 and softcap 30. Set `--mtp-depth` on
+`sharded_head.py` to choose the number of auxiliary heads. The GFSDP2 arm is
+PP2/DP4 with four microbatches and a bias-only trunk. P2P carries a fixed-size
+trunk tensor and the last stage builds all head features. The FSDP2 arm is
+one standalone head on eight shards. The default route uses GIFT's regular
+compiled CE and sharded backward. The optimized route uses CUDA CE with dW
+written to the GFSDP2 buffer or input reuse for native FSDP2.
+
+Each arm was run twice in reverse order with ten warmups, one untimed
+primer and ten timed calls. Wall time is the median of per-repeat medians of
+the slowest rank per call, through CUDA completion. Peak memory is the max
+GIFT estimate over ranks, timed calls and repeats. Per-rank profiles were
+collected separately. The earlier attempts with all MTP features in P2P
+oversized the pipeline traffic and are excluded from this table.
+
+| Backend / head shape | MTP | Chunks | Default ms / GiB | Optimized ms / GiB | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| gfsdp2-pp / 100b | 1 | 8 | 620.28 / 13.72 | 350.63 / 9.80 | -43.5% |
+| gfsdp2-pp / 100b | 2 | 8 | 879.54 / 16.35 | 509.42 / 10.48 | -42.1% |
+| gfsdp2-pp / 100b | 5 | 8 | 1681.48 / 24.85 | 980.74 / 13.11 | -41.7% |
+| gfsdp2-pp / 100b | 10 | 8 | 3083.22 / 38.32 | 1812.73 / 16.27 | -41.2% |
+| gfsdp2-pp / 700b | 1 | 8 | 1306.04 / 21.94 | 890.69 / 16.27 | -31.8% |
+| gfsdp2-pp / 700b | 2 | 8 | 1875.28 / 28.42 | 1294.55 / 20.71 | -31.0% |
+| gfsdp2-pp / 700b | 5 | 8 | 3639.53 / 36.62 | 2533.67 / 21.20 | -30.4% |
+| gfsdp2-pp / 700b | 10 | 8 | 6545.09 / 62.09 | 4520.19 / 28.45 | -30.9% |
+| fsdp2 / 700b | 1 | 8 | 265.12 / 20.00 | 250.57 / 16.70 | -5.5% |
+| fsdp2 / 700b | 10 | 8 | 1230.19 / 41.08 | 1156.93 / 27.91 | -6.0% |
+
+The CUDA path matched reference loss and gradients through MTP10 in the
+targeted configurations. MTP1 loss, metrics, dH and dW matched the previous
+CUDA implementation byte for byte. The H100 checks covered stock accuracy
+and modelling, real-Decoder training and evaluation, native FSDP2 ties and
+padding, and PP2 under both sharding backends. GFSDP2 kept one scheduled head
+reduction, including the native hook fallback. FSDP2 PP2 kept one reduction
+per microbatch and reused the input without a pack.
+
+[Matched results and validation evidence](mtp-depth-results.json)
+
+
+## Baseline communication parity
+
+The last loss chunk applies the incoming head group's sync and reshard rules
+in every CE arm. The GFSDP2 direct writer uses the existing gradient buffer
+and chooses immediate or pending handoff from that sync flag.
+
+The PP2/DP2 NCCL checks used four microbatches. GFSDP2 matched default CE
+all-gathers, reduce-scatters and scheduled tensor P2P in order, group, shape
+and dtype at MTP0 and MTP10, including hook fallback. In the warmed replay
+the head reduced once in the first loss call and once at `REDUCE_GRAD`.
+Native FSDP2 at MTP10 matched all warmed NCCL entries on every rank. Its head
+used four reduce-scatters and two all-gathers in both arms. Gradient input
+packs fell from four to zero. Both backends passed loss, gradient and SGD
+update checks. The GFSDP2 communication regression fails on the previous
+version at the first missing head reduce-scatter.
+
+| 700B MTP depth | Default ms | Optimized ms | Wall change | Default peak GiB | Optimized peak GiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1305.24 | 904.04 | -30.7% | 21.94 | 16.27 |
+| 10 | 6541.85 | 4525.43 | -30.8% | 62.09 | 28.45 |
+
+The GFSDP2 replay used PP2/DP4, eight H100s, the production head shape, eight
+sequence chunks, softcap 30 and compiled loss. Each depth used two repeats
+in opposite order, five warmup calls, a primer and seven timed calls per
+repeat. The timings are median wall time on the slowest rank. Memory is the
+maximum GIFT total peak. The per-rank NCCL counts match in both arms.
+
+The focused CPU loss and buffer suite passed. The optional native
+per-microbatch reduction CPU suite hit the test timeout. The PP2 NCCL
+checks above completed in both backends.
+
+Raw SR008 receipts are under `.tmp/lm-head-baseline-comms.S7vyS1/bench`,
+`.tmp/lm-head-baseline-comms.S7vyS1/gfsdp2-pp2.log` and `.tmp/native-fsdp2-comm.lmy_5hgn/run.log`.
 
 ## Vocabulary-sharded CUDA CE
 
@@ -135,156 +222,11 @@ reference within 3.17e-8 on the PP2 MTP10 replay. One BF16 accumulation
 rounded to zero where direct accumulation retained -7.73e-6. The two
 updates were zero and approximately 2.2e-4, respectively. All three
 updates and optimizer states matched their fused local AdamW replays bit
-for bit. [Same-state replay](evidence/tp-adam-oracle-rank-4.json)
+for bit. [Same-state replay](../../.tmp/tp-vocab/oracle-verified/pp2-mtp10/adam-oracle-rank-4.json)
 
 Active distributed top-k preserves the existing exchanges. Its PP2
 regression checks all four microbatches after the main-head targets are
 stitched. The current TP modelling hook uses the reference CE on steps
 when it observes the head.
 
-[GPU replay runner](tp_vocab.py) · [Per-arm timings](evidence/tp-vocab-timings.json) · [Unit check](evidence/tp-vocab-pytest.log)
-
-## Full-step monitoring and PP4/PP8 validation
-
-The SR008 runs used eight H100s and the training-source delta in `068fd1455`.
-The 13 modified or added files under `gift/` matched their local SHA256
-hashes. The remote checkout used `da74feccb` with that source delta applied
-in the working tree. Each suite verified the source manifest before launch.
-The image used PyTorch `8b353065ce260336c5fdfa74d754e8bd9b91b062`,
-CUDA 13.0 and NCCL 2.30.7. Run directories and rank logs are under
-`.tmp/lm-head-pp8-validation/` in the SR008 task checkout.
-[Tested source manifest](evidence/pp-validation-source.sha256) · [GIFT MR revision](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/fd0bc3163)
-
-### Monitored AdamW step
-
-All four arms completed a GIFT Trainer step on an eight-layer 100B crop with
-19.0B parameters, PP1 × DP8 × EP8, BF16, full activation checkpointing, MTP1,
-cap 30 and eight CE chunks. Each arm used seed 2048 and the same 512 samples
-of length 4096 from `data-002`. The config enabled model and loss compilation.
-The standard `monitored.yaml` logging interval was set to one, so the callback
-ran the monitored model blocks in eager mode on the captured step.
-
-| Backend | Loss, CE off / on | Gradient norm, CE off / on | First step, s, CE off / on | Rank 0 peak, GiB, CE off / on |
-| --- | ---: | ---: | ---: | ---: |
-| FSDP2 | 15.38872051 / 15.38872051 | 2.567940 / 2.568028 | 203.43 / 183.24 | 50.99 / 50.98 |
-| GFSDP2 | 15.37538815 / 15.37538815 | 2.500205 / 2.500530 | 201.18 / 279.81 | 63.64 / 64.91 |
-
-Within each pair, the logged loss, top-1/5/20 accuracy, and 2,096,640 valid
-tokens matched exactly. All 52 LM-head statistics were finite. The largest
-absolute difference among the logged head statistics was `6.94e-18` in
-both pairs. Per rank, both CUDA arms recorded 256 observed CE calls with
-top-20 and modelling. FSDP2 reused the FP32 reduce-scatter input 32 times.
-GFSDP2 made 256 direct writes to the FP32 head gradient slot. The cold
-step times include compilation and use the slowest rank. The rank 0
-memory peak is the Trainer's `memory/train/total_peak_mem` metric.
-
-On the GFSDP2 pair, rank 0's 1.264 GiB total increase consists of 1,292 MiB
-of additional peak PyTorch reservation and 2 MiB of non-PyTorch memory
-at reporting time. Step-1 TensorBoard also shows peak allocated memory
-rising from 60.924 to 62.020 GiB and allocated memory at batch end from
-57.137 to 58.233 GiB. The startup model footprint was 32.72 GiB in both
-arms. The original run saved step scalars. Matched allocator snapshots below
-identify the source of the increase. [GIFT total peak calculation](../../gift/torchtitan/tools/utils.py#L278)
-
-The SR008 run directory is `monitored-v3/`. [Trial config](evidence/monitored.yaml) · [Rank counters and TensorBoard scalars](evidence/monitored-summary.jsonl)
-
-#### GFSDP2 memory attribution
-
-The original CUDA arm ran first and populated the compiler caches. The
-repeat used the same eight-GPU job with rank 0 native allocator snapshots.
-Both warm arms used the populated caches. The cold arm kept CUDA CE enabled
-and used empty Triton and TorchInductor cache directories.
-
-| Cache | CUDA CE | Peak allocated through backward, GiB | Full-step peak allocated, GiB | Trainer total peak, GiB |
-| --- | --- | ---: | ---: | ---: |
-| Warm | Off | 45.793 | 60.924 | 63.640 |
-| Warm | On | 43.773 | 60.926 | 63.640 |
-| Cold | On | 44.867 | 62.020 | 64.907 |
-
-With the same cache, CUDA CE saved 2.020 GiB through backward. The peak
-of the full step occurred during batch-end monitoring after AdamW. The
-Trainer total peak matched to the byte. The warm CUDA arm retained an
-extra 8 MiB at batch end, split between the 4 MiB direct-write workspace
-and 32 BF16 softcap tables of 128 KiB each.
-
-Both CUDA arms began the step with identical allocated bytes. After the
-first cold microbatch, 24 additional live allocations from Flash Linear
-Attention occupied 1,091 MiB. The allocation stacks identify GDN's
-forward `h`, backward `dh` (128 MiB each), QKV and other intermediate
-tensors. All 24 addresses were still live after AdamW and batch-end
-monitoring. The cold arm reproduced the original 62.020 GiB allocated
-peak and 64.91 GiB total peak. PyTorch's reported peak reservation rose
-from 61.098 to 62.363 GiB between the matched warm and cold CUDA arms.
-[GDN call site](../../gift/torchtitan/models/common/attention/linear/fla_custom_ops.py#L178)
-
-The cold Triton timing cache records one rejected `dhu` autotune candidate.
-It requested 255,500 bytes of shared memory per block and exceeded the
-H100 limit of 232,448 bytes. A CPU reproduction with the installed Triton
-code showed how the first rejection creates a traceback cycle that holds
-caller tensors until cyclic GC runs. GIFT disables automatic cyclic GC.
-The GPU snapshots establish the live bytes and allocation sites. The
-reference chain is an inference from the timing cache and CPU reproduction.
-[Triton failure path](https://github.com/triton-lang/triton/blob/3f6e41132b5edf639bfb872ad73d4688765e08b8/python/triton/compiler/compiler.py#L448-L468) · [H100 shared-memory limit](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html#unified-shared-memory-l1-texture-cache) · [GIFT garbage collection](../../gift/torchtitan/tools/utils.py#L53)
-
-The SR008 run directories are `monitored-alloc-ab/` and
-`monitored-alloc-cold/`. Both contain native snapshots and all rank
-receipts. [Warm allocation diff](evidence/allocator-warm-deltas.jsonl) · [Cold allocation diff](evidence/allocator-cold-deltas.jsonl) · [Warm CE off phases](evidence/allocator-warm-off-phases.json) · [Warm CE on phases](evidence/allocator-warm-on-phases.json) · [Cold CE on phases](evidence/allocator-cold-on-phases.json)
-
-### PP schedule and collective replay
-
-The replay used the actual GIFT `Interleaved1F1B` schedule and parallelized
-100B head with a bias-only stage body. It used the stored 100B fixture,
-width 4096, vocabulary 128,256, 64-token slices, MTP1, cap 30, BF16 and
-two CE chunks. Each arm ran two warmup schedule steps and one recorded
-forward/backward step across two virtual stages per rank. Loss matched
-exactly in all four cases. The maximum absolute input-gradient difference
-was `2.98e-8`. The maximum FP32 parameter-gradient differences were
-`4.77e-7` for FSDP2 and `3.67e-5` for GFSDP2.
-
-| Backend | Layout | Microbatches | Head reduce-scatters per head rank, CE off / on | CUDA-path activity per head rank |
-| --- | --- | ---: | ---: | --- |
-| FSDP2 | PP4 × DP2 | 8 | 8 / 8 | 16 CE calls, 8 FP32 input reuses |
-| GFSDP2 | PP4 × DP2 | 8 | 2 / 2 | 16 CE calls, 16 direct dW writes |
-| FSDP2 | PP8 × DP1 | 16 | 0 / 0 | 32 CE calls |
-| GFSDP2 | PP8 × DP1 | 16 | 2 / 2 on the singleton DP group | 32 CE calls, 32 direct dW writes |
-
-Both warmed arms matched the c10d and NCCL collective order, groups, sizes,
-and dtypes on all ranks, including pipeline P2P. The head counts select
-reduce-scatter operations over the 525,336,576-element weight gradient.
-PP4 exercised real two-rank sharding. PP8 used size-one DP groups on the
-eight available GPUs. PP8 × DP2 requires 16 GPUs.
-
-The SR008 run directory is `pp-retry/`. [Replay runner](pp_replay.py) · [Collective and parity summaries](evidence/pp-replay-summary.jsonl)
-
-### Full PP Trainer steps
-
-The GIFT 3.5 debug model used 15 decoder blocks, MTP1, cap 30, BF16 and eight
-CE chunks. Both pipeline layouts processed 16 global rows from `data-002`
-at sequence length 4096. Every successful arm completed one AdamW update
-on all ranks at learning rate 0.0008 and logged 65,520 valid tokens.
-Within each pair, the largest loss difference was `9.54e-7` and the
-largest relative gradient-norm difference was 0.044%.
-
-| Backend and layout | First step, s, CE off / on | Logging-rank peak, GiB, CE off / on | CUDA-path activity per head rank |
-| --- | ---: | ---: | --- |
-| FSDP2 PP4 × DP2 | 16.97 / 16.82 | 9.17 / 8.52 | 64 CE calls, 8 FP32 input reuses |
-| GFSDP2 PP4 × DP2 | 16.73 / 16.50 | 8.85 / 8.56 | 64 CE calls, 64 direct dW writes |
-| FSDP2 PP8 × DP1 | 22.50 / 72.92 | 7.32 / 6.65 | 128 CE calls |
-| GFSDP2 PP8 × DP1 with diagnostic seeding | 21.74 / 21.72 | 7.34 / 6.93 | 128 CE calls, 128 direct dW writes |
-
-Timing includes first-call setup and uses the slowest rank. The memory
-column uses the last-stage logging rank, rank 6 at PP4 and rank 7 at PP8.
-
-The native GFSDP2 PP8 × DP1 arms stopped before the first loss call with
-the same weight-initialization error with CE off and on. GIFT's seed helper
-skips the DTensor RNG tracker when world size equals PP degree, while
-ragged weight initialization requires the tracker. The diagnostic created
-that tracker for the singleton FSDP mesh using GIFT's seed for each PP
-rank. The step then passed in both CE modes. The native startup issue
-remains open. [Seed helper](../../gift/torchtitan/distributed/utils.py#L223) · [Ragged initializer](../../gift/torchtitan/distributed/gfsdp/_random.py#L114)
-
-The SR008 logs are in `pp4-training-first/`, `pp8-training-first/`,
-`pp8-training-baseline/`, and `pp8-training-rng-diagnostic/`.
-Earlier launch failures are recorded in `monitored-first/`,
-`monitored-v2/`, and `pp-first/`.
-[PP4 config](evidence/pp4_training.yaml) · [PP8 config](evidence/pp8_training.yaml) · [Diagnostic seeding](pp_only_gfsdp_probe.py) · [Rank counters and TensorBoard scalars](evidence/pp-training-summary.jsonl)
+[GPU replay runner](tp_vocab.py) · [Per-arm timings](../../.tmp/tp-vocab/timings.json) · [Unit check](../../.tmp/tp-vocab/post-1/pytest.log)

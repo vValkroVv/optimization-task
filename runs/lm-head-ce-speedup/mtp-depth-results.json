@@ -1,0 +1,5035 @@
+{
+  "source_head": "da74feccb2c123fe5de0502371cb735a148c9779",
+  "source_sha256": {
+    "gift/torchtitan/components/loss.py": "90c96dc47e642643b3c8baac1b812b24a37a983dd171b19c9bbacdcd9239138b",
+    "gift/torchtitan/ops/_cuda_ce.cu": "d779e5a033cd409128783ded49eb2e0ac9d86cd5dfb0ad282ed8177442f45a86",
+    "runs/lm-head-ce-speedup/sharded_head.py": "9d00842e01aace43cf6f1eaefd8c793a2701918b2ae4e00010e55cd6ecab65f5",
+    "runs/lm-head-ce-speedup/benchmark.py": "e47cc1a0310ecd00f32890574d63de7619b65be22e4e73cfc1a9d524dc874a44"
+  },
+  "server": "sr008-gpu",
+  "host": "lm-mpi-job-052e2722-c46a-4d64-9ccd-5d80f7f46bd7-mpimaster-0",
+  "torch": "2.15.0.dev20260822+cu130",
+  "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "world_size": 8,
+  "measurement_order": [
+    "default",
+    "optimized",
+    "optimized",
+    "default"
+  ],
+  "warmup": 10,
+  "additional_untimed_primers": 1,
+  "samples_per_repeat": 10,
+  "raw_receipts": ".tmp/mtp-ce.bmHEVp/matched",
+  "launch_script": ".tmp/mtp-ce.bmHEVp/run_matched.sh",
+  "validation_directory": ".tmp/mtp-ce.bmHEVp",
+  "validation": [
+    "Eager CUDA CE against reference for MTP2 through MTP10, compiled parity at MTP10",
+    "MTP1 CUDA loss, components, dH and dW match baseline bytes in eager and compiled modes",
+    "MTP10 actual Decoder train/backward/SGD and main-only no-grad evaluation",
+    "Native FSDP2 tied, separate and padded NCCL heads, untied FSDP2 PP2/DP2 MTP10",
+    "GFSDP2 PP2/DP2 MTP10 direct dW and reference hook fallback on matched weights",
+    "MTP10 stock accuracy and modelling including compiled loss and native acceptance fallback"
+  ],
+  "discarded_setup_runs": [
+    ".tmp/mtp-ce.bmHEVp/pilot",
+    ".tmp/mtp-ce.bmHEVp/compare"
+  ],
+  "discard_reason": "Old replay transmitted the folded MTP hidden stack over PP P2P.",
+  "cases": [
+    {
+      "backend": "fsdp2",
+      "model": "700b",
+      "mtp_depth": 1,
+      "chunks": 8,
+      "fixture": {
+        "batch": 3,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.1
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4095,
+          4092,
+          4082,
+          4084
+        ],
+        "physical_tokens": 12288,
+        "valid_main": 12285,
+        "valid_mtp": 12258,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/700b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            },
+            {
+              "domain": "python_starcoder2",
+              "index": 2,
+              "sha256": "22ec4eff4b24c30fcc47eb53305609ef7c00ff89a6f95f666b3a158f2dd8ef5b"
+            }
+          ],
+          "model": "700b"
+        },
+        "hidden_sample_sha256": "da8598b7c5b7389a896765dd8cb103777acb996047797c03517eb0a7eb62d2ae",
+        "weight_sample_sha256": "3be2ba7f7adac820c8f11c715f3778324d4d665e3f4fc8cb5f4489bd2be1cbea",
+        "target_sample_sha256": "3806440d73deecc2eb84112db83377ce96a37ae626a47d870e7ac0480844eb24",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 1,
+        "extra_hidden_seed": null,
+        "hidden_shape": [
+          2,
+          3,
+          4096,
+          7168
+        ],
+        "weight_shape": [
+          128256,
+          7168
+        ],
+        "projection_input_shapes": [
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          12258
+        ]
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 265.1234003715217,
+          "peak_gib": 20.0047607421875,
+          "repeat_spread_percent": 0.030355455138719734,
+          "submit_ms": 15.359177021309733,
+          "final_wait_ms": 250.2251393161714,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 250.565490918234,
+          "peak_gib": 16.7000732421875,
+          "repeat_spread_percent": 0.5233551054444785,
+          "submit_ms": 10.72917808778584,
+          "final_wait_ms": 239.68005809001625,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "fsdp2-700b-mtp1-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            261.8526,
+            265.7989,
+            282.9406,
+            262.1201,
+            262.647,
+            269.5481,
+            273.8372,
+            264.5284,
+            262.9797,
+            269.9846
+          ],
+          "wall_ms": 265.1636339724064,
+          "submit_ms": 16.35781303048134,
+          "final_wait_ms": 250.44916477054358,
+          "gift_total_peak_gib": 20.0047607421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 1 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp1-c8-default-r1 --device-profile"
+        },
+        {
+          "cell": "fsdp2-700b-mtp1-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            262.237,
+            262.7679,
+            278.5961,
+            267.8309,
+            263.9046,
+            264.054,
+            273.5059,
+            272.6227,
+            264.2857,
+            265.8806
+          ],
+          "wall_ms": 265.08316677063704,
+          "submit_ms": 14.360541012138128,
+          "final_wait_ms": 250.00111386179924,
+          "gift_total_peak_gib": 20.0047607421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 1 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp1-c8-default-r2"
+        },
+        {
+          "cell": "fsdp2-700b-mtp1-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            246.9507,
+            249.7711,
+            262.6676,
+            255.1556,
+            246.0085,
+            249.0404,
+            257.616,
+            255.8821,
+            247.5728,
+            250.052
+          ],
+          "wall_ms": 249.91152854636312,
+          "submit_ms": 10.3284134529531,
+          "final_wait_ms": 239.67364570125937,
+          "gift_total_peak_gib": 16.7000732421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 1 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp1-c8-optimized-r1 --device-profile"
+        },
+        {
+          "cell": "fsdp2-700b-mtp1-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            247.9656,
+            249.7976,
+            265.0906,
+            254.6001,
+            251.4713,
+            248.2863,
+            259.4477,
+            254.8025,
+            250.9676,
+            249.9378
+          ],
+          "wall_ms": 251.21945329010487,
+          "submit_ms": 11.12994272261858,
+          "final_wait_ms": 239.68647047877312,
+          "gift_total_peak_gib": 16.7000732421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 1 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp1-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -5.490993791150645,
+      "speedup_percent": 5.810021723238146,
+      "peak_change_gib": -3.3046875
+    },
+    {
+      "backend": "fsdp2",
+      "model": "700b",
+      "mtp_depth": 10,
+      "chunks": 8,
+      "fixture": {
+        "batch": 3,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4095,
+          4092,
+          4082,
+          4084,
+          4090,
+          4075,
+          4078,
+          4088,
+          4068,
+          4072,
+          4086,
+          4061,
+          4066,
+          4084,
+          4054,
+          4060,
+          4082,
+          4047,
+          4054,
+          4080,
+          4040,
+          4048,
+          4078,
+          4033,
+          4042,
+          4076,
+          4026,
+          4036,
+          4074,
+          4019,
+          4030
+        ],
+        "physical_tokens": 12288,
+        "valid_main": 12285,
+        "valid_mtp": 12258,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/700b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            },
+            {
+              "domain": "python_starcoder2",
+              "index": 2,
+              "sha256": "22ec4eff4b24c30fcc47eb53305609ef7c00ff89a6f95f666b3a158f2dd8ef5b"
+            }
+          ],
+          "model": "700b"
+        },
+        "hidden_sample_sha256": "e4957144e88548e9584697b7afc4f43e1509bfe5c2d3bcb9e9eb3933b81b194a",
+        "weight_sample_sha256": "3be2ba7f7adac820c8f11c715f3778324d4d665e3f4fc8cb5f4489bd2be1cbea",
+        "target_sample_sha256": "b7bca4f75be8a60e7ecd38c71bde4941eaf8565f883603d78307a7222a8e79d9",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 10,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          11,
+          3,
+          4096,
+          7168
+        ],
+        "weight_shape": [
+          128256,
+          7168
+        ],
+        "projection_input_shapes": [
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          12258,
+          12243,
+          12228,
+          12213,
+          12198,
+          12183,
+          12168,
+          12153,
+          12138,
+          12123
+        ]
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 1230.1886633504182,
+          "peak_gib": 41.0789794921875,
+          "repeat_spread_percent": 0.05029457172782692,
+          "submit_ms": 348.0499400757253,
+          "final_wait_ms": 882.1044433861971,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 1156.9291492924094,
+          "peak_gib": 27.9090576171875,
+          "repeat_spread_percent": 0.13796367778362573,
+          "submit_ms": 18.301923060789704,
+          "final_wait_ms": 1137.5609433744103,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "fsdp2-700b-mtp10-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1226.0775,
+            1224.6487,
+            1231.5997,
+            1229.4997,
+            1235.0516,
+            1228.3364,
+            1228.2828,
+            1236.7592,
+            1231.5654,
+            1230.259
+          ],
+          "wall_ms": 1229.8793820664287,
+          "submit_ms": 349.93315767496824,
+          "final_wait_ms": 879.3395631946623,
+          "gift_total_peak_gib": 41.0789794921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 10 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp10-c8-default-r1 --device-profile"
+        },
+        {
+          "cell": "fsdp2-700b-mtp10-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1231.9753,
+            1230.6548,
+            1229.0922,
+            1235.8581,
+            1234.6165,
+            1227.2933,
+            1234.9588,
+            1223.6619,
+            1230.3411,
+            1225.5847
+          ],
+          "wall_ms": 1230.4979446344078,
+          "submit_ms": 346.1667224764824,
+          "final_wait_ms": 884.8693235777318,
+          "gift_total_peak_gib": 41.0789794921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 10 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp10-c8-default-r2"
+        },
+        {
+          "cell": "fsdp2-700b-mtp10-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1152.1514,
+            1155.6356,
+            1150.7519,
+            1150.871,
+            1156.6276,
+            1159.7475,
+            1158.071,
+            1159.8091,
+            1156.7699,
+            1152.4211
+          ],
+          "wall_ms": 1156.131628435105,
+          "submit_ms": 18.802971113473177,
+          "final_wait_ms": 1135.5639207176864,
+          "gift_total_peak_gib": 27.9090576171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 10 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp10-c8-optimized-r1 --device-profile"
+        },
+        {
+          "cell": "fsdp2-700b-mtp10-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1153.5966,
+            1152.7188,
+            1150.6753,
+            1153.073,
+            1159.8384,
+            1156.7109,
+            1162.0956,
+            1159.3898,
+            1158.7425,
+            1159.0134
+          ],
+          "wall_ms": 1157.7266701497138,
+          "submit_ms": 17.80087500810623,
+          "final_wait_ms": 1139.5579660311341,
+          "gift_total_peak_gib": 27.9090576171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 8,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend fsdp2 --model 700b --mtp-depth 10 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/fsdp2-700b-mtp10-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -5.955144624604691,
+      "speedup_percent": 6.3322385906531276,
+      "peak_change_gib": -13.169921875
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "100b",
+      "mtp_depth": 1,
+      "chunks": 8,
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "94c0c8979a339e5c806ef4ad678e2e169bb2535c4928199676ad697e3dff0ae1",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "e58fef27c40f1aea1b467a0309a8e4731f5baf31995fc5e08b64dd6dd7591fc0",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 1,
+        "extra_hidden_seed": null,
+        "hidden_shape": [
+          2,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "projection_input_shapes": [
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ],
+          [
+            4,
+            512,
+            4096
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ],
+          [
+            4,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          8174
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            2,
+            4096,
+            4096
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 67108864,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 620.2765959315002,
+          "peak_gib": 13.7176513671875,
+          "repeat_spread_percent": 0.03949568348076138,
+          "submit_ms": 8.056898135691881,
+          "final_wait_ms": 611.7023313418031,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 350.63240863382816,
+          "peak_gib": 9.8035888671875,
+          "repeat_spread_percent": 0.42091654018663327,
+          "submit_ms": 7.469703676179051,
+          "final_wait_ms": 343.1275791954249,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-100b-mtp1-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            616.7432,
+            622.1298,
+            619.1733,
+            620.6195,
+            621.3151,
+            621.7067,
+            619.4018,
+            618.5668,
+            620.6691,
+            620.1786
+          ],
+          "wall_ms": 620.399062987417,
+          "submit_ms": 7.262309081852436,
+          "final_wait_ms": 612.7727194689214,
+          "gift_total_peak_gib": 13.7176513671875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 1 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp1-c8-default-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp1-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            617.0453,
+            625.3988,
+            616.3661,
+            622.8765,
+            618.1841,
+            619.9331,
+            620.2586,
+            620.8684,
+            620.0497,
+            620.6542
+          ],
+          "wall_ms": 620.1541288755834,
+          "submit_ms": 8.851487189531326,
+          "final_wait_ms": 610.6319432146847,
+          "gift_total_peak_gib": 13.7176513671875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 1 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp1-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp1-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            343.7215,
+            346.8672,
+            374.1753,
+            348.3497,
+            348.9123,
+            370.1552,
+            350.5096,
+            358.27,
+            362.6451,
+            349.2824
+          ],
+          "wall_ms": 349.8960235156119,
+          "submit_ms": 7.584672421216965,
+          "final_wait_ms": 341.9923074543476,
+          "gift_total_peak_gib": 9.8035888671875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 1 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp1-c8-optimized-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp1-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            342.8235,
+            347.1284,
+            375.6296,
+            351.617,
+            348.5734,
+            374.7493,
+            348.8219,
+            351.1206,
+            363.4266,
+            352.4621
+          ],
+          "wall_ms": 351.36879375204444,
+          "submit_ms": 7.354734931141138,
+          "final_wait_ms": 344.2628509365022,
+          "gift_total_peak_gib": 9.8035888671875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 1 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp1-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -43.4716042917489,
+      "speedup_percent": 76.90224310647405,
+      "peak_change_gib": -3.9140625
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "100b",
+      "mtp_depth": 2,
+      "chunks": 8,
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082,
+          4090,
+          4075
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "2ea33c4a8a5ba36e6c30ee6f97585bceb9d03bd0d5613b94ee1707fc42c79b57",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "c767091bbd96f861e087962f096e94e131c5260fc4ef2f0580f4497da34931a7",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 2,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          3,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "projection_input_shapes": [
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ],
+          [
+            6,
+            512,
+            4096
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          8174,
+          8165
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            2,
+            4096,
+            4096
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 67108864,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 879.5353842433542,
+          "peak_gib": 16.3543701171875,
+          "repeat_spread_percent": 0.1744499011803624,
+          "submit_ms": 8.526533376425505,
+          "final_wait_ms": 870.7691049203277,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 509.42191830836236,
+          "peak_gib": 10.4793701171875,
+          "repeat_spread_percent": 0.09836236872928783,
+          "submit_ms": 7.884636288508773,
+          "final_wait_ms": 495.6099740229547,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-100b-mtp2-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            876.2832,
+            880.1999,
+            880.4039,
+            879.099,
+            881.6248,
+            882.5789,
+            881.0915,
+            881.7459,
+            879.9542,
+            879.2387
+          ],
+          "wall_ms": 880.301889963448,
+          "submit_ms": 8.25208518654108,
+          "final_wait_ms": 871.7736857943237,
+          "gift_total_peak_gib": 16.3543701171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 2 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp2-c8-default-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp2-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            880.2049,
+            879.7503,
+            879.2558,
+            878.6723,
+            878.2654,
+            878.25,
+            878.8654,
+            878.3293,
+            878.881,
+            877.7708
+          ],
+          "wall_ms": 878.7688785232604,
+          "submit_ms": 8.800981566309929,
+          "final_wait_ms": 869.7645240463316,
+          "gift_total_peak_gib": 16.3543701171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 2 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp2-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp2-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            491.3944,
+            522.9867,
+            500.4897,
+            519.9426,
+            501.8755,
+            521.2381,
+            503.3633,
+            518.2735,
+            503.7917,
+            515.553
+          ],
+          "wall_ms": 509.67233488336205,
+          "submit_ms": 7.647758815437555,
+          "final_wait_ms": 496.0310673341155,
+          "gift_total_peak_gib": 10.4793701171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 2 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp2-c8-optimized-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp2-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            498.6087,
+            523.8389,
+            498.7505,
+            519.5918,
+            504.6845,
+            516.89,
+            502.1282,
+            513.6585,
+            503.7245,
+            515.9148
+          ],
+          "wall_ms": 509.1715017333627,
+          "submit_ms": 8.12151376157999,
+          "final_wait_ms": 495.1888807117939,
+          "gift_total_peak_gib": 10.4793701171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 2 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp2-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -42.080565781147364,
+      "speedup_percent": 72.65362023762695,
+      "peak_change_gib": -5.875
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "100b",
+      "mtp_depth": 5,
+      "chunks": 8,
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082,
+          4090,
+          4075,
+          4088,
+          4068,
+          4086,
+          4061,
+          4084,
+          4054
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "d0cecbc4e18250986353b3abe5a63aa986312aa6ce21f4d5a00cf18a2ab8ece8",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "a66fbcdf69961b161425c6b32009e1f919cbeab05fd6105278e23659acfc8ef8",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 5,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          6,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "projection_input_shapes": [
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ],
+          [
+            12,
+            512,
+            4096
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ],
+          [
+            12,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          8174,
+          8165,
+          8156,
+          8147,
+          8138
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            2,
+            4096,
+            4096
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 67108864,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 1681.481294799596,
+          "peak_gib": 24.8543701171875,
+          "repeat_spread_percent": 0.1439499129397559,
+          "submit_ms": 8.563671261072159,
+          "final_wait_ms": 1673.256766749546,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 980.7415686082095,
+          "peak_gib": 13.1121826171875,
+          "repeat_spread_percent": 0.02913340540910969,
+          "submit_ms": 8.339908439666033,
+          "final_wait_ms": 972.1125217620283,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-100b-mtp5-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1677.8738,
+            1679.9036,
+            1680.5009,
+            1683.3854,
+            1683.8851,
+            1685.5861,
+            1689.2456,
+            1680.0429,
+            1679.271,
+            1678.7047
+          ],
+          "wall_ms": 1680.2719198167324,
+          "submit_ms": 8.155229035764933,
+          "final_wait_ms": 1672.3575880751014,
+          "gift_total_peak_gib": 24.8543701171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 5 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp5-c8-default-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp5-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1684.9385,
+            1687.6887,
+            1685.716,
+            1678.5282,
+            1682.7332,
+            1679.6123,
+            1682.6481,
+            1687.961,
+            1681.5484,
+            1680.087
+          ],
+          "wall_ms": 1682.6906697824597,
+          "submit_ms": 8.972113486379385,
+          "final_wait_ms": 1674.1559454239905,
+          "gift_total_peak_gib": 24.8543701171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 5 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp5-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp5-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            962.6185,
+            984.0804,
+            984.4027,
+            979.6935,
+            977.0066,
+            980.2386,
+            981.5303,
+            982.7789,
+            979.4662,
+            981.7195
+          ],
+          "wall_ms": 980.8844095095992,
+          "submit_ms": 8.241744711995125,
+          "final_wait_ms": 972.1678490750492,
+          "gift_total_peak_gib": 13.1121826171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 5 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp5-c8-optimized-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp5-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            976.8068,
+            986.0141,
+            979.5556,
+            979.7727,
+            985.6487,
+            979.8155,
+            981.3819,
+            983.8421,
+            981.5861,
+            979.647
+          ],
+          "wall_ms": 980.5987277068198,
+          "submit_ms": 8.43807216733694,
+          "final_wait_ms": 972.0571944490075,
+          "gift_total_peak_gib": 13.1121826171875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 5 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp5-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -41.67395310067382,
+      "speedup_percent": 71.44998729745092,
+      "peak_change_gib": -11.7421875
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "100b",
+      "mtp_depth": 10,
+      "chunks": 8,
+      "fixture": {
+        "batch": 2,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.3
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4092,
+          4082,
+          4090,
+          4075,
+          4088,
+          4068,
+          4086,
+          4061,
+          4084,
+          4054,
+          4082,
+          4047,
+          4080,
+          4040,
+          4078,
+          4033,
+          4076,
+          4026,
+          4074,
+          4019
+        ],
+        "physical_tokens": 8192,
+        "valid_main": 8190,
+        "valid_mtp": 8174,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            }
+          ],
+          "model": "100b"
+        },
+        "hidden_sample_sha256": "530e49c9cde64189a3ba70bd5547baaa97cc9c96e3f1fbde49749faa045277cc",
+        "weight_sample_sha256": "279723891aaac475dca80ced5e07605cf779ad78f5c803a461c85f92b50f49da",
+        "target_sample_sha256": "4d934a2d4091bbf4567eeb80df5004d784f0c3754175a81c7f9bec04cc170528",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 10,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          11,
+          2,
+          4096,
+          4096
+        ],
+        "weight_shape": [
+          128256,
+          4096
+        ],
+        "projection_input_shapes": [
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ],
+          [
+            22,
+            512,
+            4096
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ],
+          [
+            22,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          8174,
+          8165,
+          8156,
+          8147,
+          8138,
+          8129,
+          8120,
+          8111,
+          8102,
+          8093
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            2,
+            4096,
+            4096
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 67108864,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 3083.21714354679,
+          "peak_gib": 38.3172607421875,
+          "repeat_spread_percent": 0.005759520594161849,
+          "submit_ms": 8.745585102587938,
+          "final_wait_ms": 3073.970837285742,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 1812.7344939857721,
+          "peak_gib": 16.2703857421875,
+          "repeat_spread_percent": 0.09726719542464402,
+          "submit_ms": 9.192520752549171,
+          "final_wait_ms": 1803.6726345308125,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-100b-mtp10-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            3083.7757,
+            3081.8007,
+            3077.368,
+            3082.481,
+            3082.084,
+            3084.0243,
+            3077.7496,
+            3086.5298,
+            3088.8501,
+            3085.8354
+          ],
+          "wall_ms": 3083.1283568404615,
+          "submit_ms": 8.559697773307562,
+          "final_wait_ms": 3073.495106305927,
+          "gift_total_peak_gib": 38.3172607421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 10 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp10-c8-default-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp10-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            3090.0183,
+            3082.44,
+            3081.2058,
+            3082.5501,
+            3096.4252,
+            3085.4055,
+            3080.479,
+            3084.0617,
+            3086.0277,
+            3081.0806
+          ],
+          "wall_ms": 3083.3059302531183,
+          "submit_ms": 8.931472431868315,
+          "final_wait_ms": 3074.4465682655573,
+          "gift_total_peak_gib": 38.3172607421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 10 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp10-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp10-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1778.9385,
+            1815.4038,
+            1819.818,
+            1811.9357,
+            1814.8009,
+            1810.3862,
+            1812.5954,
+            1810.2009,
+            1811.7709,
+            1808.8857
+          ],
+          "wall_ms": 1811.8533245287836,
+          "submit_ms": 8.651824668049812,
+          "final_wait_ms": 1803.5243535414338,
+          "gift_total_peak_gib": 16.2703857421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 10 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp10-c8-optimized-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-100b-mtp10-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1785.7165,
+            1811.4882,
+            1821.0933,
+            1813.1622,
+            1816.1413,
+            1808.6345,
+            1809.6156,
+            1815.911,
+            1817.2539,
+            1814.0691
+          ],
+          "wall_ms": 1813.6156634427607,
+          "submit_ms": 9.73321683704853,
+          "final_wait_ms": 1803.8209155201912,
+          "gift_total_peak_gib": 16.2703857421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 100b --mtp-depth 10 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-100b-mtp10-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -41.206395476236665,
+      "speedup_percent": 70.0865269445791,
+      "peak_change_gib": -22.046875
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "700b",
+      "mtp_depth": 1,
+      "chunks": 8,
+      "fixture": {
+        "batch": 3,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.1
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4095,
+          4092,
+          4082,
+          4084
+        ],
+        "physical_tokens": 12288,
+        "valid_main": 12285,
+        "valid_mtp": 12258,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/700b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            },
+            {
+              "domain": "python_starcoder2",
+              "index": 2,
+              "sha256": "22ec4eff4b24c30fcc47eb53305609ef7c00ff89a6f95f666b3a158f2dd8ef5b"
+            }
+          ],
+          "model": "700b"
+        },
+        "hidden_sample_sha256": "da8598b7c5b7389a896765dd8cb103777acb996047797c03517eb0a7eb62d2ae",
+        "weight_sample_sha256": "3be2ba7f7adac820c8f11c715f3778324d4d665e3f4fc8cb5f4489bd2be1cbea",
+        "target_sample_sha256": "3806440d73deecc2eb84112db83377ce96a37ae626a47d870e7ac0480844eb24",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 1,
+        "extra_hidden_seed": null,
+        "hidden_shape": [
+          2,
+          3,
+          4096,
+          7168
+        ],
+        "weight_shape": [
+          128256,
+          7168
+        ],
+        "projection_input_shapes": [
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ],
+          [
+            6,
+            512,
+            7168
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ],
+          [
+            6,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          12258
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            3,
+            4096,
+            7168
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 176160768,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 1306.0439124237746,
+          "peak_gib": 21.9422607421875,
+          "repeat_spread_percent": 0.09717655786007917,
+          "submit_ms": 7.596292532980442,
+          "final_wait_ms": 1297.6766538340598,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 890.6905930489302,
+          "peak_gib": 16.2703857421875,
+          "repeat_spread_percent": 0.09002821405585948,
+          "submit_ms": 7.440680637955666,
+          "final_wait_ms": 883.3986320532858,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-700b-mtp1-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1298.8187,
+            1297.4043,
+            1313.6983,
+            1317.9197,
+            1301.5959,
+            1312.7454,
+            1303.8239,
+            1313.5236,
+            1305.7948,
+            1307.5615
+          ],
+          "wall_ms": 1306.6781884990633,
+          "submit_ms": 8.188759442418814,
+          "final_wait_ms": 1296.983057167381,
+          "gift_total_peak_gib": 21.9422607421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 1 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp1-c8-default-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp1-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1304.8239,
+            1304.746,
+            1305.0876,
+            1308.2951,
+            1303.1276,
+            1313.8421,
+            1310.3446,
+            1310.2169,
+            1299.4624,
+            1305.7316
+          ],
+          "wall_ms": 1305.409636348486,
+          "submit_ms": 7.00382562354207,
+          "final_wait_ms": 1298.3702505007386,
+          "gift_total_peak_gib": 21.9422607421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 1 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp1-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp1-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            867.3834,
+            900.1582,
+            901.6739,
+            892.7104,
+            888.5904,
+            890.9582,
+            889.6215,
+            894.7632,
+            889.1629,
+            887.6172
+          ],
+          "wall_ms": 890.2898370288312,
+          "submit_ms": 7.302804384380579,
+          "final_wait_ms": 883.34875786677,
+          "gift_total_peak_gib": 16.2703857421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 1 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp1-c8-optimized-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp1-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            853.7955,
+            894.0782,
+            903.607,
+            893.1073,
+            892.3646,
+            891.7141,
+            890.1251,
+            889.7842,
+            890.4686,
+            890.4275
+          ],
+          "wall_ms": 891.0913490690291,
+          "submit_ms": 7.578556891530752,
+          "final_wait_ms": 883.4485062398016,
+          "gift_total_peak_gib": 16.2703857421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 1 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp1-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -31.80240077870169,
+      "speedup_percent": 46.63272775263576,
+      "peak_change_gib": -5.671875
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "700b",
+      "mtp_depth": 2,
+      "chunks": 8,
+      "fixture": {
+        "batch": 3,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.1,
+          0.1
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4095,
+          4092,
+          4082,
+          4084,
+          4090,
+          4075,
+          4078
+        ],
+        "physical_tokens": 12288,
+        "valid_main": 12285,
+        "valid_mtp": 12258,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/700b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            },
+            {
+              "domain": "python_starcoder2",
+              "index": 2,
+              "sha256": "22ec4eff4b24c30fcc47eb53305609ef7c00ff89a6f95f666b3a158f2dd8ef5b"
+            }
+          ],
+          "model": "700b"
+        },
+        "hidden_sample_sha256": "5e8aa39a5ab1e34fac0bbfafebd4b94735df13a30c0da155a6c748b40889e95a",
+        "weight_sample_sha256": "3be2ba7f7adac820c8f11c715f3778324d4d665e3f4fc8cb5f4489bd2be1cbea",
+        "target_sample_sha256": "6aa4c93564c6219bb4731b6748eb05e79e941cfa34771984885d038eea39bbe6",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 2,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          3,
+          3,
+          4096,
+          7168
+        ],
+        "weight_shape": [
+          128256,
+          7168
+        ],
+        "projection_input_shapes": [
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ],
+          [
+            9,
+            512,
+            7168
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ],
+          [
+            9,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          12258,
+          12243
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            3,
+            4096,
+            7168
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 176160768,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 1875.2771846484393,
+          "peak_gib": 28.4227294921875,
+          "repeat_spread_percent": 0.13269211156026195,
+          "submit_ms": 8.319118060171604,
+          "final_wait_ms": 1866.147835040465,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 1294.5491175632924,
+          "peak_gib": 20.7117919921875,
+          "repeat_spread_percent": 0.35244870796267147,
+          "submit_ms": 7.8569750767201185,
+          "final_wait_ms": 1286.2038617022336,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-700b-mtp2-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1867.1881,
+            1874.2416,
+            1873.826,
+            1870.8234,
+            1879.4872,
+            1875.5806,
+            1878.2448,
+            1872.0461,
+            1869.8142,
+            1879.0004
+          ],
+          "wall_ms": 1874.0338371135294,
+          "submit_ms": 7.746119052171707,
+          "final_wait_ms": 1866.0639561712742,
+          "gift_total_peak_gib": 28.4227294921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 2 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp2-c8-default-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp2-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1867.7519,
+            1877.6368,
+            1876.4414,
+            1878.9952,
+            1876.5996,
+            1881.3016,
+            1875.4965,
+            1868.9577,
+            1873.3868,
+            1878.4672
+          ],
+          "wall_ms": 1876.5205321833491,
+          "submit_ms": 8.892117068171501,
+          "final_wait_ms": 1866.2317139096558,
+          "gift_total_peak_gib": 28.4227294921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 2 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp2-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp2-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1290.1435,
+            1294.9516,
+            1300.7508,
+            1301.6483,
+            1293.4728,
+            1297.0827,
+            1300.7756,
+            1294.8845,
+            1296.5701,
+            1299.4455
+          ],
+          "wall_ms": 1296.8264152295887,
+          "submit_ms": 7.957156281918287,
+          "final_wait_ms": 1287.7701558172703,
+          "gift_total_peak_gib": 20.7117919921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 2 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp2-c8-optimized-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp2-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            1287.6973,
+            1288.2005,
+            1292.3293,
+            1299.5623,
+            1292.2143,
+            1287.8931,
+            1292.8261,
+            1297.9628,
+            1292.0028,
+            1301.7293
+          ],
+          "wall_ms": 1292.271819896996,
+          "submit_ms": 7.75679387152195,
+          "final_wait_ms": 1284.6375675871968,
+          "gift_total_peak_gib": 20.7117919921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 2 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp2-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -30.9675855835689,
+      "speedup_percent": 44.85948499028305,
+      "peak_change_gib": -7.7109375
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "700b",
+      "mtp_depth": 5,
+      "chunks": 8,
+      "fixture": {
+        "batch": 3,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4095,
+          4092,
+          4082,
+          4084,
+          4090,
+          4075,
+          4078,
+          4088,
+          4068,
+          4072,
+          4086,
+          4061,
+          4066,
+          4084,
+          4054,
+          4060
+        ],
+        "physical_tokens": 12288,
+        "valid_main": 12285,
+        "valid_mtp": 12258,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/700b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            },
+            {
+              "domain": "python_starcoder2",
+              "index": 2,
+              "sha256": "22ec4eff4b24c30fcc47eb53305609ef7c00ff89a6f95f666b3a158f2dd8ef5b"
+            }
+          ],
+          "model": "700b"
+        },
+        "hidden_sample_sha256": "e11c90721863c41d9f641b74b912e117939157aa7768e0ab9e684cea1df43b2c",
+        "weight_sample_sha256": "3be2ba7f7adac820c8f11c715f3778324d4d665e3f4fc8cb5f4489bd2be1cbea",
+        "target_sample_sha256": "43a89c0fc16df7737b2caeee52db58b30c8d67107b3a7920c16664971c1a4e28",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 5,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          6,
+          3,
+          4096,
+          7168
+        ],
+        "weight_shape": [
+          128256,
+          7168
+        ],
+        "projection_input_shapes": [
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ],
+          [
+            18,
+            512,
+            7168
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ],
+          [
+            18,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          12258,
+          12243,
+          12228,
+          12213,
+          12198
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            3,
+            4096,
+            7168
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 176160768,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 3639.5259832497686,
+          "peak_gib": 36.6219482421875,
+          "repeat_spread_percent": 0.03626214338987577,
+          "submit_ms": 8.887269534170628,
+          "final_wait_ms": 3630.774508230388,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 2533.666934352368,
+          "peak_gib": 21.2039794921875,
+          "repeat_spread_percent": 0.09121070910147466,
+          "submit_ms": 8.190341293811798,
+          "final_wait_ms": 2525.2489352133125,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-700b-mtp5-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            3641.101,
+            3644.5244,
+            3637.2741,
+            3637.7914,
+            3657.2227,
+            3656.2786,
+            3638.4358,
+            3642.6632,
+            3630.4636,
+            3639.2705
+          ],
+          "wall_ms": 3640.185748692602,
+          "submit_ms": 9.360237512737513,
+          "final_wait_ms": 3631.36107288301,
+          "gift_total_peak_gib": 36.6219482421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 5 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp5-c8-default-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp5-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            3633.6698,
+            3643.5406,
+            3629.3518,
+            3652.2986,
+            3640.4027,
+            3645.6163,
+            3637.3298,
+            3627.2278,
+            3645.3968,
+            3633.7916
+          ],
+          "wall_ms": 3638.8662178069353,
+          "submit_ms": 8.414301555603743,
+          "final_wait_ms": 3630.1879435777664,
+          "gift_total_peak_gib": 36.6219482421875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 5 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp5-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp5-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            2521.4627,
+            2538.2546,
+            2528.0543,
+            2533.5226,
+            2532.2208,
+            2532.8032,
+            2533.8051,
+            2530.6801,
+            2527.3335,
+            2534.7524
+          ],
+          "wall_ms": 2532.51197328791,
+          "submit_ms": 8.042376954108477,
+          "final_wait_ms": 2523.9857505075634,
+          "gift_total_peak_gib": 21.2039794921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 5 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp5-c8-optimized-r1"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp5-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            2518.4733,
+            2535.2292,
+            2523.4248,
+            2535.2018,
+            2525.7016,
+            2536.2028,
+            2532.8875,
+            2535.8407,
+            2535.909,
+            2534.442
+          ],
+          "wall_ms": 2534.821895416826,
+          "submit_ms": 8.33830563351512,
+          "final_wait_ms": 2526.5121199190617,
+          "gift_total_peak_gib": 21.2039794921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 5 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp5-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -30.384699930345548,
+      "speedup_percent": 43.646583294108844,
+      "peak_change_gib": -15.41796875
+    },
+    {
+      "backend": "gfsdp2-pp",
+      "model": "700b",
+      "mtp_depth": 10,
+      "chunks": 8,
+      "fixture": {
+        "batch": 3,
+        "seq": 4096,
+        "chunks_requested": 8,
+        "head_weights": [
+          1.0,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1
+        ],
+        "valid_target_counts": [
+          4095,
+          4095,
+          4095,
+          4092,
+          4082,
+          4084,
+          4090,
+          4075,
+          4078,
+          4088,
+          4068,
+          4072,
+          4086,
+          4061,
+          4066,
+          4084,
+          4054,
+          4060,
+          4082,
+          4047,
+          4054,
+          4080,
+          4040,
+          4048,
+          4078,
+          4033,
+          4042,
+          4076,
+          4026,
+          4036,
+          4074,
+          4019,
+          4030
+        ],
+        "physical_tokens": 12288,
+        "valid_main": 12285,
+        "valid_mtp": 12258,
+        "fixture": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs/700b.pt",
+        "fixture_provenance": {
+          "input_type": "real data-002 targets and positions; seeded synthetic hidden, z-hidden and weights",
+          "seed": 2048,
+          "rows": [
+            {
+              "domain": "wikipedia_en",
+              "index": 0,
+              "sha256": "af8a8fa9ebd73c4da47357f8c0e55107370086b75872c4e54cd1b52998a158a2"
+            },
+            {
+              "domain": "math_finemath_3plus",
+              "index": 1,
+              "sha256": "547aca97057a58a2dae2e8dd5215a53e6e5dad5dcce5b256e7eead977aabb1f9"
+            },
+            {
+              "domain": "python_starcoder2",
+              "index": 2,
+              "sha256": "22ec4eff4b24c30fcc47eb53305609ef7c00ff89a6f95f666b3a158f2dd8ef5b"
+            }
+          ],
+          "model": "700b"
+        },
+        "hidden_sample_sha256": "e4957144e88548e9584697b7afc4f43e1509bfe5c2d3bcb9e9eb3933b81b194a",
+        "weight_sample_sha256": "3be2ba7f7adac820c8f11c715f3778324d4d665e3f4fc8cb5f4489bd2be1cbea",
+        "target_sample_sha256": "b7bca4f75be8a60e7ecd38c71bde4941eaf8565f883603d78307a7222a8e79d9",
+        "normalization_sample_sha256": "8e724f600f50c21b6467d16f9811c71b9dfb8f9ac0f18dc08b8801409a94a576",
+        "mtp_depth": 10,
+        "extra_hidden_seed": 2049,
+        "hidden_shape": [
+          11,
+          3,
+          4096,
+          7168
+        ],
+        "weight_shape": [
+          128256,
+          7168
+        ],
+        "projection_input_shapes": [
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ],
+          [
+            33,
+            512,
+            7168
+          ]
+        ],
+        "projection_output_shapes": [
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ],
+          [
+            33,
+            512,
+            128256
+          ]
+        ],
+        "valid_mtp_by_head": [
+          12258,
+          12243,
+          12228,
+          12213,
+          12198,
+          12183,
+          12168,
+          12153,
+          12138,
+          12123
+        ],
+        "pipeline": {
+          "schedule": "Interleaved1F1B",
+          "pp_degree": 2,
+          "dp_shard_degree": 4,
+          "virtual_stages": 4,
+          "microbatches": 4,
+          "p2p_activation_shape": [
+            3,
+            4096,
+            7168
+          ],
+          "p2p_activation_dtype": "torch.bfloat16",
+          "p2p_activation_bytes": 176160768,
+          "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient"
+        }
+      },
+      "arms": {
+        "default": {
+          "wall_ms": 6545.089453924447,
+          "peak_gib": 62.0946044921875,
+          "repeat_spread_percent": 0.07079211791829465,
+          "submit_ms": 9.366628248244524,
+          "final_wait_ms": 6535.482843173668,
+          "allocator_retries": 0,
+          "repeats": 2
+        },
+        "optimized": {
+          "wall_ms": 4520.187527406961,
+          "peak_gib": 28.4461669921875,
+          "repeat_spread_percent": 0.031361205812352466,
+          "submit_ms": 9.756285231560469,
+          "final_wait_ms": 4510.041129076853,
+          "allocator_retries": 0,
+          "repeats": 2
+        }
+      },
+      "cells": [
+        {
+          "cell": "gfsdp2-pp-700b-mtp10-c8-default-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            6532.4244,
+            6546.5187,
+            6544.9599,
+            6564.892,
+            6559.9904,
+            6544.0473,
+            6550.6907,
+            6548.292,
+            6553.9886,
+            6543.5375
+          ],
+          "wall_ms": 6547.4053379148245,
+          "submit_ms": 9.640310425311327,
+          "final_wait_ms": 6538.036820944399,
+          "gift_total_peak_gib": 62.0946044921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 10 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp10-c8-default-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp10-c8-default-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            6537.4386,
+            6555.9196,
+            6554.7858,
+            6539.288,
+            6540.7295,
+            6548.344,
+            6544.3167,
+            6536.6214,
+            6541.2304,
+            6544.746
+          ],
+          "wall_ms": 6542.77356993407,
+          "submit_ms": 9.092946071177721,
+          "final_wait_ms": 6532.928865402937,
+          "gift_total_peak_gib": 62.0946044921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 10 --route default --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp10-c8-default-r2"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp10-c8-optimized-r1",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            4509.9041,
+            4531.4288,
+            4518.749,
+            4520.0151,
+            4520.5569,
+            4533.8471,
+            4521.2356,
+            4519.0002,
+            4535.1364,
+            4522.142
+          ],
+          "wall_ms": 4520.896208938211,
+          "submit_ms": 9.327061474323273,
+          "final_wait_ms": 4511.301834136248,
+          "gift_total_peak_gib": 28.4461669921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 10 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp10-c8-optimized-r1 --device-profile"
+        },
+        {
+          "cell": "gfsdp2-pp-700b-mtp10-c8-optimized-r2",
+          "torch_version": "2.15.0.dev20260822+cu130",
+          "torch_git": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+          "gpu": "NVIDIA H100 80GB HBM3",
+          "wall_ms_series": [
+            4501.2799,
+            4517.4565,
+            4519.1063,
+            4527.5545,
+            4526.8433,
+            4518.9927,
+            4519.8514,
+            4517.1811,
+            4524.0582,
+            4532.6359
+          ],
+          "wall_ms": 4519.47884587571,
+          "submit_ms": 10.185508988797665,
+          "final_wait_ms": 4508.780424017459,
+          "gift_total_peak_gib": 28.4461669921875,
+          "allocator_retries": 0,
+          "activation": [
+            {
+              "rank": 0,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 1,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 2,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 3,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 4,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 5,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            },
+            {
+              "rank": 6,
+              "owns_head": false,
+              "cuda_ce_calls": 0,
+              "direct_dw_calls": 0
+            },
+            {
+              "rank": 7,
+              "owns_head": true,
+              "cuda_ce_calls": 32,
+              "direct_dw_calls": 32
+            }
+          ],
+          "command": "python -Bu -m torch.distributed.run --standalone --nproc-per-node=8 runs/lm-head-ce-speedup/sharded_head.py --backend gfsdp2-pp --model 700b --mtp-depth 10 --route optimized --seq 4096 --chunks 8 --cap 30 --warmup 10 --samples 10 --fixtures /workspace-SR008.nfs2/vkropotin/optimization-task/runs/head-frontier-nov/shape-matrix-1125/inputs --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/mtp-ce.bmHEVp/matched/gfsdp2-pp-700b-mtp10-c8-optimized-r2"
+        }
+      ],
+      "latency_change_percent": -30.937727295741567,
+      "speedup_percent": 44.79685664012898,
+      "peak_change_gib": -33.6484375
+    }
+  ]
+}

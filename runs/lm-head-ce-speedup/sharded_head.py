@@ -5,6 +5,7 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -13,6 +14,7 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
 import benchmark as bench
+from torchtitan.components.batch import prepare_batch_metadata
 from torchtitan.components.loss import MTPLoss
 from torchtitan.config import CompileConfig, ParallelismConfig
 from torchtitan.distributed.pipeline_parallel import (
@@ -21,7 +23,6 @@ from torchtitan.distributed.pipeline_parallel import (
     _get_pp_rank_to_stage_indices_mapping,
 )
 from torchtitan.models.common.embeddings.token_debeddings import Unembedding
-from torchtitan.protocols.batch import BatchMetadata
 from torchtitan.tools.utils import device_memory_usage
 
 
@@ -55,17 +56,87 @@ def native_fsdp_head(weight, world, cap, device):
 
 
 class ReplayStage(nn.Module):
-    def __init__(self, width, device, head):
+    def __init__(self, width, device, head, head_features):
         super().__init__()
         self.bias = nn.Parameter(torch.zeros(width, device=device))
         self.lm_head = head
+        self.head_features = head_features
 
     def forward(self, inputs, batch_metadata=None):
         hidden = inputs + self.bias
-        return hidden.movedim(2, 0).contiguous() if self.lm_head is not None else hidden
+        if self.head_features is None:
+            return hidden
+        # The fixture values are exact at zero bias. The shared residual sends
+        # the sum of all head gradients back through the trunk.
+        trunk_delta = hidden - self.head_features[0]
+        return self.head_features + trunk_delta.unsqueeze(0)
 
 
-def pipeline_call(args, record, device, world):
+def load_replay_inputs(args, device):
+    record, folded_targets, receipt = bench.fixture(args, device)
+    labels = record["labels"]
+    positions = record["positions"]
+    hidden = record["hidden"]
+    seed = None
+    if args.mtp_depth > 1:
+        # Keep the original main and MTP1 inputs and use a separate RNG stream
+        # for the added heads. Generating one head at a time fixes the prefix.
+        seed = record["provenance"]["seed"] + 1
+        generator = torch.Generator(device=device).manual_seed(seed)
+        expanded = hidden.new_empty((args.mtp_depth + 1, *hidden.shape[1:]))
+        expanded[:2].copy_(hidden)
+        for extra_head in expanded[2:]:
+            extra_head.normal_(generator=generator)
+        record["hidden"] = hidden = expanded
+
+        extra_targets = [
+            MTPLoss._shift_labels(labels, head, positions)
+            for head in range(2, args.mtp_depth + 1)
+        ]
+        extra_counts = [target.ne(bench.IGNORE).sum(dim=-1) for target in extra_targets]
+        counts = torch.cat((record["valid_target_counts"], *extra_counts))
+        # Preserve the original MTP1 coefficient for each auxiliary head.
+        main_weight, mtp_weight = record["head_weights"]
+        record["head_weights"] = [main_weight] + [mtp_weight] * args.mtp_depth
+        record["valid_target_counts"] = counts
+        receipt.update(
+            head_weights=record["head_weights"],
+            valid_target_counts=counts.tolist(),
+            hidden_sample_sha256=bench.sampled_digest(hidden),
+            target_sample_sha256=bench.sampled_digest(
+                torch.cat((folded_targets, *extra_targets))
+            ),
+            normalization_sample_sha256=bench.sampled_digest(counts),
+        )
+
+    num_heads, batch, _, width = hidden.shape
+    vocab = record["weight"].size(0)
+    chunk_widths = [chunk.size(1) for chunk in labels.chunk(args.chunks, dim=1)]
+    valid_counts = receipt["valid_target_counts"]
+    receipt.update(
+        mtp_depth=args.mtp_depth,
+        extra_hidden_seed=seed,
+        hidden_shape=list(hidden.shape),
+        weight_shape=list(record["weight"].shape),
+        projection_input_shapes=[
+            [num_heads * batch, seq, width] for seq in chunk_widths
+        ],
+        projection_output_shapes=[
+            [num_heads * batch, seq, vocab] for seq in chunk_widths
+        ],
+        valid_mtp_by_head=[
+            sum(valid_counts[start : start + batch])
+            for start in range(batch, len(valid_counts), batch)
+        ],
+    )
+    model_context = SimpleNamespace(training=True, _num_mtp_heads=args.mtp_depth)
+    metadata = prepare_batch_metadata(
+        record, labels, [model_context], positions=positions, token_mask=None
+    )
+    return record, receipt, metadata
+
+
+def pipeline_call(args, record, device, world, metadata, fixture):
     from torchtitan.distributed.gfsdp import MixedPrecisionPolicy, fully_shard
 
     pp = 2
@@ -82,18 +153,35 @@ def pipeline_call(args, record, device, world):
     indices = _get_pp_rank_to_stage_indices_mapping(
         pp_rank, pp, schedule_name, stage_count
     )
+    main_hidden = record["hidden"][0]
+    fixture["pipeline"] = {
+        "schedule": schedule_name,
+        "pp_degree": pp,
+        "dp_shard_degree": world // pp,
+        "virtual_stages": stage_count,
+        "microbatches": microbatches,
+        "p2p_activation_shape": list(main_hidden.shape),
+        "p2p_activation_dtype": str(main_hidden.dtype),
+        "p2p_activation_bytes": main_hidden.numel() * main_hidden.element_size(),
+        "scope": "Bias-only trunk with a final-stage head fixture and shared trunk gradient",
+    }
+    # Keep only the original trunk tensor on the first stage.
+    inputs = main_hidden.clone() if 0 in indices else None
     parts = []
     stages = []
     head = None
     for index in indices:
+        stage_head = None
+        head_features = None
         if index == stage_count - 1:
-            head = fully_shard(
+            stage_head = head = fully_shard(
                 projection(record["weight"], args.cap, device),
                 mesh=mesh["dp"],
                 mp_policy=mp_policy,
                 reshard_after_forward=False,
             )
-        part = ReplayStage(record["weight"].size(1), device, head)
+            head_features = record["hidden"]
+        part = ReplayStage(main_hidden.size(-1), device, stage_head, head_features)
         root = fully_shard(part, mesh=mesh["dp"], mp_policy=mp_policy)
         root.set_allow_no_grad_reduce(True)
         root.set_force_sum_reduction_for_comms(True)
@@ -132,12 +220,7 @@ def pipeline_call(args, record, device, world):
         loss_fn=loss,
     )
     loss.execution_scale = 1.0 / (microbatches * (world // pp))
-    inputs = record["hidden"].permute(1, 2, 0, 3).contiguous() if 0 in indices else None
     targets = record["labels"]
-    metadata = BatchMetadata(
-        positions=record["positions"],
-        pre_shift_target_counts=record["pre_shift_target_counts"],
-    )
     arg_mbs = [(inputs,) if inputs is not None else () for _ in range(microbatches)]
     kwarg_mbs = [{"batch_metadata": metadata} for _ in range(microbatches)]
 
@@ -163,7 +246,7 @@ def pipeline_call(args, record, device, world):
 
 
 def measure(args, device, world, stack):
-    record, _, fixture = bench.fixture(args, device)
+    record, fixture, metadata = load_replay_inputs(args, device)
     if args.backend == "fsdp2":
         if args.route == "ce":
             from torchtitan.distributed import _fsdp2_head_reduce
@@ -177,7 +260,9 @@ def measure(args, device, world, stack):
             )
         arm = "baseline" if args.route == "default" else "cuda"
         with patch.object(bench, "make_head", native_fsdp_head):
-            head, call, _ = bench.create_head_call(args, record, device, world, arm)
+            head, call, _ = bench.create_head_call(
+                args, record, device, world, arm, batch_metadata=metadata
+            )
 
         def reset():
             head.weight.grad = None
@@ -192,7 +277,9 @@ def measure(args, device, world, stack):
                     _direct_head_dw, "select_direct_head_dw", lambda *a, **k: None
                 )
             )
-        head, call, reset, microbatches = pipeline_call(args, record, device, world)
+        head, call, reset, microbatches = pipeline_call(
+            args, record, device, world, metadata, fixture
+        )
     del record
     samples = bench.elapsed(
         call,
@@ -207,7 +294,7 @@ def measure(args, device, world, stack):
     dist.barrier()
     profile = bench.profile_call(call, device, include_device=args.device_profile)
     expected_ce = (
-        args.chunks * microbatches
+        len(fixture["projection_input_shapes"]) * microbatches
         if head is not None and args.route != "default"
         else 0
     )
@@ -236,6 +323,9 @@ def main():
     parser.add_argument("--model", choices=bench.SHAPES, required=True)
     parser.add_argument("--seq", type=int, default=4096)
     parser.add_argument("--chunks", type=int, default=8)
+    parser.add_argument(
+        "--mtp-depth", type=int, default=1, help="Number of auxiliary heads"
+    )
     parser.add_argument("--cap", type=float, choices=(0.0, 30.0), default=30.0)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--samples", type=int, default=10)
@@ -243,6 +333,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device-profile", action="store_true")
     args = parser.parse_args()
+    if args.mtp_depth < 1:
+        parser.error("--mtp-depth must be positive")
     args.batch = bench.SHAPES[args.model][0]
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])

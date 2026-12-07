@@ -41,8 +41,13 @@ __global__ __launch_bounds__(threads) void sharded_cross_entropy(
     const int64_t label = labels[row];
     if (label == ignore_index) {
         if (threadIdx.x == 0) losses[row] = 0.0f;
+        // The global sum also carries NaNs from shards whose maxima were
+        // overwritten by the MAX collective.
+        const float denominator = sumexp[row];
+        const bool valid = isfinite(maxima[row]) && isfinite(denominator) && denominator > 0.0f;
+        const auto gradient = __float2bfloat16_rn(valid ? 0.0f : CUDART_NAN_F);
         for (int64_t col = threadIdx.x; col < vocab; col += threads) {
-            row_logits[col] = __float2bfloat16_rn(0.0f);
+            row_logits[col] = gradient;
         }
         return;
     }

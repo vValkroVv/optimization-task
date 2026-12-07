@@ -1,5 +1,8 @@
 """Check LM-head monitoring at the loss boundary."""
 
+import gc
+import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +13,11 @@ from tests.unit_tests.callbacks.trainer_stub import make_trainer, snapshot
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.metrics.stats import apply_stat_op
 from torchtitan.callbacks.sources import modelling_source
-from torchtitan.callbacks.sources.modelling_source import ModellingSource, _HEAD_STATS
+from torchtitan.callbacks.sources.modelling_source import (
+    _HEAD_STATS,
+    HeadModellingHook,
+    ModellingSource,
+)
 from torchtitan.callbacks.sources.trainer_source import TrainerSource
 from torchtitan.components import _lm_head_observation, loss as loss_module
 from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
@@ -90,12 +97,13 @@ def _run(
     if mode in ("full", "topk", "hidden+topk"):
         accuracy = TrainerSource(TrainerSource.Config(topk_accuracy=[1, 5, 20]))
     modelling = None
-    if mode in ("full", "hidden", "hidden+topk"):
+    if mode in ("full", "hidden", "hidden+topk", "output", "grad_output"):
+        capture_hidden = mode in ("full", "hidden", "hidden+topk")
         config = ModellingSource.Config(
-            capture_inputs=True,
-            capture_grad_inputs=True,
-            capture_forward=mode == "full",
-            capture_backward=mode == "full",
+            capture_inputs=capture_hidden,
+            capture_grad_inputs=capture_hidden,
+            capture_forward=mode in ("full", "output"),
+            capture_backward=mode in ("full", "grad_output"),
             include_patterns=["^lm_head$"],
             **({"metrics": [metric]} if metric is not None else {}),
         )
@@ -185,7 +193,17 @@ def cuda_calls(monkeypatch):
     monkeypatch.setattr(modelling_source, "bf16_modelling_stats", _reference_stats)
     calls = []
 
-    def simulate(logits, labels, scales, cap, *, main_rows=0, topk=0, stats=False):
+    def simulate(
+        logits,
+        labels,
+        scales,
+        cap,
+        *,
+        main_rows=0,
+        topk=0,
+        stats=False,
+        grad_stats=False,
+    ):
         raw = logits.detach().clone().requires_grad_()
         public = apply_softcap(raw, cap)
         losses = loss_module._cross_entropy_per_token(public.float(), labels)
@@ -195,12 +213,16 @@ def cuda_calls(monkeypatch):
         logits.copy_(grad_raw)
         ids = public.detach().topk(topk, dim=-1).indices[:main_rows] if topk else None
         out = _reference_stats(public) if stats else None
-        grad = _reference_stats(grad_public) if stats else None
+        grad = _reference_stats(grad_public) if grad_stats else None
         return losses.detach(), ids, out, grad
 
-    def observed(*args, main_rows, topk, stats, softcap_cache):
-        calls.append((main_rows, topk, stats))
-        return simulate(*args, main_rows=main_rows, topk=topk, stats=stats)
+    def observed(*args, main_rows, topk, stats, softcap_cache, grad_stats=None):
+        if grad_stats is None:
+            grad_stats = stats
+        calls.append((main_rows, topk, stats, grad_stats))
+        return simulate(
+            *args, main_rows=main_rows, topk=topk, stats=stats, grad_stats=grad_stats
+        )
 
     def plain(*args):
         calls.append("plain")
@@ -215,14 +237,16 @@ def cuda_calls(monkeypatch):
 @pytest.mark.parametrize(
     "cap,mode,hook,dispatch",
     [
-        (0.0, "full", None, (2, 20, True)),
-        (30.0, "full", None, (2, 20, True)),
-        (30.0, "topk", None, (2, 20, False)),
+        (0.0, "full", None, (2, 20, True, True)),
+        (30.0, "full", None, (2, 20, True, True)),
+        (30.0, "output", None, (0, 0, True, False)),
+        (30.0, "grad_output", None, (0, 0, False, True)),
+        (30.0, "topk", None, (2, 20, False, False)),
         (0.0, "hidden", None, "plain"),
-        (30.0, "hidden+topk", None, (2, 20, False)),
+        (30.0, "hidden+topk", None, (2, 20, False, False)),
         (30.0, "full", "pre", None),
         (0.0, "full", "weight", None),
-        (0.0, "full", "hidden_z", (2, 20, True)),
+        (0.0, "full", "hidden_z", (2, 20, True, True)),
         (30.0, "full", "hidden_z", None),
         (0.0, "off", "hidden_z", "plain"),
     ],
@@ -264,16 +288,69 @@ def test_head_metric_runs_reduce_even_if_step_has_stat(cuda_calls):
     )
 
 
+@pytest.mark.parametrize("exit_mode", ["unused", "normal", "exception"])
+def test_head_observation_releases_lut_without_cyclic_gc(exit_mode):
+    head = nn.Linear(4, 8)
+    source = ModellingSource(ModellingSource.Config())
+    source.active = True
+    hook = HeadModellingHook(source, "lm_head", source._head_stats_plan())
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with head.register_forward_hook(hook):
+            compatible, observation = _lm_head_observation.select_head_observation(
+                head, 1, allow_modelling=True
+            )
+            assert compatible and observation is not None
+            observer_ref = weakref.ref(observation)
+            if exit_mode != "unused":
+                raises = (
+                    pytest.raises(RuntimeError, match="loss failed")
+                    if exit_mode == "exception"
+                    else nullcontext()
+                )
+                with raises, observation:
+                    assert hook.deferred
+                    table = torch.empty(65536, dtype=torch.bfloat16)
+                    table_ref = weakref.ref(table)
+                    observation.softcap_cache[30.0, table.device] = table
+                    del table
+                    if exit_mode == "exception":
+                        raise RuntimeError("loss failed")
+                assert not hook.deferred
+                assert not observation.softcap_cache
+                assert table_ref() is None
+            del observation
+            assert observer_ref() is None
+    finally:
+        if gc_enabled:
+            gc.enable()
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="requires CUDA compute capability 9.0 or higher",
 )
 @pytest.mark.parametrize(
-    "num_mtp,vocab",
-    [(1, 513), (10, 513), (10, 128256)],
-    ids=["mtp1-generic", "mtp10-generic", "mtp10-ordered-vocab"],
+    "num_mtp,vocab,mode",
+    [
+        (1, 513, "full"),
+        (10, 513, "full"),
+        (10, 128256, "full"),
+        (1, 128256, "output"),
+        (1, 128256, "grad_output"),
+    ],
+    ids=[
+        "mtp1-generic",
+        "mtp10-generic",
+        "mtp10-ordered-vocab",
+        "mtp1-ordered-vocab-output",
+        "mtp1-ordered-vocab-grad-output",
+    ],
 )
-def test_cuda_observation_preserves_unobserved_training_bits(caplog, num_mtp, vocab):
+def test_cuda_observation_preserves_unobserved_training_bits(
+    caplog, num_mtp, vocab, mode
+):
     kwargs = dict(cap=30.0, device="cuda", vocab=vocab)
     if num_mtp == 10:
         ignore = IGNORE_INDEX
@@ -290,7 +367,9 @@ def test_cuda_observation_preserves_unobserved_training_bits(caplog, num_mtp, vo
         assert "CUDA CE active (softcap=30)" in caplog.messages
         assert not any("using reference CE" in message for message in caplog.messages)
         caplog.clear()
-        training, (ids, counts), records, _ = _run(**kwargs, use_cuda_ce=True)
+        training, (ids, counts), records, _ = _run(
+            **kwargs, use_cuda_ce=True, mode=mode
+        )
         assert "CUDA CE active (softcap=30)" in caplog.messages
         assert not any("using reference CE" in message for message in caplog.messages)
     for actual, expected in zip(training, expected_training):
@@ -299,12 +378,14 @@ def test_cuda_observation_preserves_unobserved_training_bits(caplog, num_mtp, vo
         )
 
     # Compare sorted IDs for the main head and public BF16 stats for all heads.
-    _, (native_ids, native_counts), native_records, _ = _run(**kwargs)
-    assert len(ids) == kwargs.get("num_chunks", 2)
+    _, (native_ids, native_counts), native_records, _ = _run(**kwargs, mode=mode)
+    if mode == "full":
+        assert len(ids) == kwargs.get("num_chunks", 2)
     torch.testing.assert_close(
         ids, tuple(chunk[:2] for chunk in native_ids), rtol=0, atol=0
     )
     torch.testing.assert_close(counts, native_counts, rtol=0, atol=0)
+    assert native_records
     assert list(records) == list(native_records)
     for name, record in records.items():
         assert record.pending_stages == native_records[name].pending_stages

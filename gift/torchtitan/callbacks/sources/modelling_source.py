@@ -1238,8 +1238,11 @@ class HeadModellingHook:
 
     @property
     def output_stats(self) -> bool:
-        config = self.source.config
-        return config.capture_forward or config.capture_backward
+        return self.source.config.capture_forward
+
+    @property
+    def grad_stats(self) -> bool:
+        return self.source.config.capture_backward
 
     def should_capture(self) -> bool:
         return (

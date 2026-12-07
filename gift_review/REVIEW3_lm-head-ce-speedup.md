@@ -1,0 +1,38 @@
+# Head CE follow-up review
+
+## Verdict
+
+Keep consuming CE opt-in. The local integrated implementation closes the observer lifetime, directional scratch, and native-weight-backward selection findings. One reproducible correctness difference remains in consuming CE. An ignored target with a nonfinite public log-softmax can silently yield finite gradients where native GIFT propagates NaNs. Fix it before treating the fast path as a drop-in replacement. The failure reproduces on one unsharded head with the direct writer disabled. The PP/FSDP lifecycle is a separate contract.
+
+This review covers the working copy of the pulled GIFT snapshot at recorded source `fd0bc3163`, based on `a1cf6bf8d`. Local task main and HEAD are `07216dd22784dbe76c2ff2d86be3e302781032ad`. Its committed GIFT tree is `9a4640dc24a5799a50475777ef4fe4b1a1a3856d`. The current tracked GIFT changes have SHA-256 `c18e455672c96524e182ae4de9408e4756473fcae003484fa4eeccd5e4b2aebe` for `git diff --binary -- gift`. The fixes are working-copy changes. The upstream main tip was outside this local-only review. [Source provenance](../docs/group-reviews/lm-head-ce-integration-review.md) · [Previous round](REVIEW2_lm-head-ce-speedup.md)
+
+## Requirements and decisions
+
+| Priority and requirement | Disposition |
+|---|---|
+| High for correctness during numerical failure. Preserve GIFT forward, backward and the diagnostic meaning of the public output gradient. | Keep exclusive reuse of detached logits and the FP32 CE normalization. Repair the ignored-row shortcut inside CE. Correcting a callback or scanning only final scalar losses cannot restore the training gradient. |
+| High for release configuration. Retain the native per-chunk rounding contract when required. | Keep the switch. With consuming CE enabled, select `cuda_ce_direct_dw=false` for native BF16 dW before FP32 accumulation. The compatibility default of true can produce a different AdamW update. Locally the direct selector also has its own eligibility checks, so fallback to reference CE alone does not establish native weight backward. Quality acceptance for direct accumulation is still open. [Selector](../gift/torchtitan/components/loss.py#L929) · [Optimizer comparison](../runs/lm-head-ce-speedup/evidence/tp-adam-oracle-rank-4.json) |
+| Reduce LM-head memory while preserving observation and sharding ownership. | Keep the per-call observer and native directional allocation. The softcap lookup table can be reused across chunks and released when the call exits. The single-direction kernels avoid materializing unused values. Keep GFSDP as owner of pending gradients and native FSDP2 as owner of reduction. The four-rank evidence supports the tested trainable-decoder scenarios. [Lifetime and scratch results](REVIEW2_lm-head-ce-speedup.md) · [NCCL results](../.tmp/head-ce-integration.zj1aKzuW/nccl.log) |
+| Production throughput and total memory. | Local scratch savings justify the mechanism. A production gain needs paired unprofiled 10+10 runs on both agreed eight-GPU recipes. The previous monitored control and candidate both peaked at 63.640 GiB. Those historical values do not measure the patched revision. [Acceptance protocol](../planning/validation.md#memory-and-final-approval) · [Historical evidence](REVIEW_lm-head-ce-speedup.md) |
+
+## F7. The ignored-row shortcut changes propagation of nonfinite gradients
+
+Native unreduced CE returns zero loss for target -100. Its log-softmax backward still uses the row's log probabilities. When the normalized row contains NaNs, a zero upstream gradient can therefore produce NaNs. Generic CE immediately writes zeros for the ignored row. Ordered CE also clears the row, and its observer explicitly adds zeros to the gradient histogram. The TP kernel has the same unconditional early return, although the new runtime reproduction used a local vocabulary. This behavior is present in the consuming CE code before the latest observation fixes. [Reference loss](../gift/torchtitan/components/loss.py#L87) · [Generic shortcut](../gift/torchtitan/ops/_cuda_ce.cu#L106) · [Ordered shortcut](../gift/torchtitan/ops/_cuda_ce_ordered.cuh#L78) · [Gradient statistics](../gift/torchtitan/ops/_cuda_ce_modelling_stats.cuh#L119) · [TP shortcut](../gift/torchtitan/ops/_cuda_ce_sharded.cuh#L42)
+
+The effect reaches both optimizer-visible dW and the gradient returned to the decoder. A loss-only check misses it. This matters when detecting divergence, particularly if monitoring captures only gradients. Ordinary finite ignored rows passed the control. No frequency or convergence claim follows from injecting an overflow.
+
+Minimum repair: preserve native dLogits for exceptional ignored rows in local and sharded CE, and have the observer report that same public pre-softcap gradient. Base the decision on the public scores after softcap. A raw positive infinity can saturate to a finite score with a positive cap, and an isolated negative infinity among otherwise finite scores can have a valid log-softmax. A blanket rule for all nonfinite raw values would change those cases. A TP repair must consider the global normalization, including nonfinites on another shard. Avoid a host synchronization or another full-sized buffer on healthy batches. Regression coverage should include the generic and ordered paths, plain and observed calls, cap zero and positive cap, and an exceptional value on a different TP shard. A deliberately different masking policy would require an explicit change to the training and monitoring contract.
+
+## Verification and limits
+
+A deterministic H100 test used the actual unsharded Unembedding and ChunkedCELoss forward and backward on GPU 4, with PyTorch 2.15.0.dev20260822+cu130 at 8b353065. Set vocabulary to 513, BF16 hidden width to four, cap to zero, chunks to one and targets to [2, -100]. Start with zero weights, set weight[3,0] to 3e38 and use the two hidden rows [0,0,0,0] and [2,0,0,0]. All inputs and weights are finite. The BF16 projection overflows exactly one logit at the ignored target. Both arms disabled direct dW. The optimized loss recorded that consuming CE was active. [Full head output](../.tmp/head-ce-integration.zj1aKzuW/review3-head.log)
+
+| Result | Reference GIFT | Consuming CE |
+|---|---:|---:|
+| Loss | 6.240275859832764 | 6.240275859832764 |
+| Nonfinite elements of dW (513 × 4) | 2052 | 0 |
+| Nonfinite elements of dH (2 × 4) | 4 | 0 |
+
+A second H100 probe used two rows and vocabularies 513 and 128256. One ignored row contained positive infinity at cap zero or NaN at cap 30. Both implementations returned zero ignored loss. The reference had a full nonfinite ignored-row gradient in all four cases. Observed CE returned zeros and reported gradient finite_ratio = 1.0 over both rows. All-finite controls returned finite gradients on both implementations. [Operator output](../.tmp/head-ce-integration.zj1aKzuW/review3-ignored.log)
+
+Independent source review also traced the FP32 slot handoff, scheduled PP reduction and FSDP2 pack fallback. The prior NCCL tests cover six distinct scenarios on each of four H100s, including PP2 × DP2 with MTP0 and MTP10. No additional blocking handoff defect was identified in those paths. A forced-decline CPU probe on cap-30 MTP1 also matched the reference on loss, both gradients, IDs, counts, and all 12 recorded modelling values and their order. The existing private-operator fullgraph diagnostic, cold extension/cache requirements, inherited RNG and TP findings retain their previous scope. This round did not modify training code, run a training campaign or revisit the inherited findings. [Earlier issue attribution](REVIEW_lm-head-ce-speedup.md) · [Supported compile and monitoring verification](REVIEW2_lm-head-ce-speedup.md)

@@ -143,7 +143,7 @@ def explain_gradients(args, device):
         ),
     )
     scales = loss._ce_gradient_scales(
-        counts, loss.execution_scale / args.batch, weights[1]
+        counts, loss.execution_scale / args.batch, tuple(weights[1:])
     )
     evidence = {"fixture": fixture, "shape": list(raw.shape), "caps": {}}
     for cap in (0.0, 30.0):
@@ -256,7 +256,7 @@ def compare_chunk(args, device):
     args.batch = 2 if args.model == "100b" else 3
     args.seq = 4096
     raw, target, weights, counts, fixture = bench.ce_inputs(args, device)
-    scales = _ce_gradient_scales(counts, 1.0 / args.batch, weights[1])
+    scales = _ce_gradient_scales(counts, 1.0 / args.batch, tuple(weights[1:]))
     cap = 30.0
     check = directions(raw, target, scales, cap, args.batch)
     softcap_cache = {}

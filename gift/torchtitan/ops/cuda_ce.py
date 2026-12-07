@@ -37,14 +37,24 @@ def _fake_cuda_ce(logits, labels, gradient_scales, cap):
 
 
 def _fake_cuda_ce_observed(
-    logits, labels, gradient_scales, cap, main_rows, stats, softcap_lut
+    logits,
+    labels,
+    gradient_scales,
+    cap,
+    main_rows,
+    output_stats,
+    grad_stats,
+    softcap_lut,
 ):
+    num_directions = int(output_stats) + int(grad_stats)
     return (
         _fake_cuda_ce(logits, labels, gradient_scales, cap),
         logits.new_empty((main_rows, labels.shape[1], 20), dtype=torch.int64)
         if main_rows
         else None,
-        logits.new_empty((2, 13), dtype=torch.float32) if stats else None,
+        logits.new_empty((num_directions, 13), dtype=torch.float32)
+        if num_directions
+        else None,
     )
 
 
@@ -166,6 +176,7 @@ def cuda_ce_observed(
     main_rows: int = 0,
     topk: int = 0,
     stats: bool = False,
+    grad_stats: bool | None = None,
     softcap_cache: dict[tuple[float, torch.device], torch.Tensor] | None = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
@@ -173,15 +184,20 @@ def cuda_ce_observed(
 ):
     """Consume detached logits and return loss, ordered IDs and public BF16 statistics.
 
-    Statistics include all folded rows, with the BF16 gradient measured before
-    the softcap VJP. IDs include only the leading main rows. The caller may
-    reuse the eager softcap table among chunks of one loss call on one stream.
+    `stats` requests output statistics, and `grad_stats` requests the BF16
+    gradient statistics before the softcap VJP. Omit `grad_stats` to use
+    `stats` for both. Statistics include all folded rows, and IDs include only
+    the leading main rows. The caller may reuse the eager softcap table among
+    chunks of one loss call on one stream.
     Return None without changing logits when the input layout is unsupported.
     """
+    if grad_stats is None:
+        grad_stats = stats
+    capture_stats = stats or grad_stats
     if (
         not cuda_ce_supported(logits, labels)
         or labels.numel() == 0
-        or (stats and not _stats_grid_fits(logits))
+        or (capture_stats and not _stats_grid_fits(logits))
     ):
         return None
     if not 0 <= main_rows <= labels.shape[0] or not 0 <= topk <= logits.shape[-1]:
@@ -214,28 +230,31 @@ def cuda_ce_observed(
 
     prepare_cuda_ce()
     observe = torch.ops.torchtitan.cuda_ce_consume_observed
+    losses = ids = values = None
     if fused_topk:
         losses, ids, values = observe(
-            logits, labels, gradient_scales, cap, main_rows, stats, lut
+            logits, labels, gradient_scales, cap, main_rows, stats, grad_stats, lut
         )
-        if losses is not None:
-            return (
-                losses,
-                ids,
-                values[0] if stats else None,
-                values[1] if stats else None,
+    if losses is None:
+        if capture_ids:
+            scores = apply_softcap(logits, cap)
+            ids = scores.topk(topk, dim=-1).indices[:main_rows]
+            del scores
+        if capture_stats:
+            losses, _, values = observe(
+                logits, labels, gradient_scales, cap, 0, stats, grad_stats, lut
+            )
+        else:
+            losses = torch.ops.torchtitan.cuda_ce_consume(
+                logits, labels, gradient_scales, cap
             )
 
-    ids = None
-    if capture_ids:
-        scores = apply_softcap(logits, cap)
-        ids = scores.topk(topk, dim=-1).indices[:main_rows]
-        del scores
-    if stats:
-        losses, _, values = observe(logits, labels, gradient_scales, cap, 0, True, lut)
-        return losses, ids, values[0], values[1]
-    losses = torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
-    return losses, ids, None, None
+    return (
+        losses,
+        ids,
+        values[0] if stats else None,
+        values[int(stats)] if grad_stats else None,
+    )
 
 
 def bf16_modelling_stats_supported(tensor: torch.Tensor) -> bool:

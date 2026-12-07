@@ -22,6 +22,7 @@ from torchtitan.components.loss import (
     IGNORE_INDEX,
     MSELoss,
     _ce_gradient_scales,
+    _cross_entropy_per_token,
     unpack_language_targets,
 )
 from torchtitan.distributed._lm_head_hooks import head_exposes_logits
@@ -210,6 +211,84 @@ class _FakeDecoder(nn.Module):
 
 
 class TestChunkedCELoss(unittest.TestCase):
+    def test_consuming_ce_with_native_gfsdp_weight_backward(self) -> None:
+        class State:
+            _state_ctx = SimpleNamespace(is_last_backward=True)
+            _auto_reshard_after_forward = False
+            _fsdp_param_groups = ()
+            _mp_policy = torch.distributed.fsdp.MixedPrecisionPolicy()
+
+            def _lazy_init(self):
+                pass
+
+            def _pre_forward(self, module, args, kwargs):
+                return args, kwargs
+
+            def _post_forward(self, module, args, output):
+                return output
+
+        class ShardedHead(GFSDPModule, Unembedding):
+            _gfsdp_orig_cls = Unembedding
+
+            def _get_fsdp_state(self):
+                return state
+
+        state = State()
+        head = Unembedding.Config(in_features=4, out_features=32).build()
+        head.__class__ = ShardedHead
+        state._modules = (head,)
+        head.register_forward_pre_hook(state._pre_forward, with_kwargs=True)
+        head.register_forward_hook(state._post_forward)
+        head.to(dtype=torch.bfloat16)
+        rng = torch.Generator().manual_seed(7)
+        with torch.no_grad():
+            head.weight.copy_(torch.randn(32, 4, generator=rng))
+        hidden = torch.randn(1, 5, 4, dtype=torch.bfloat16, generator=rng)
+        labels = torch.tensor([[2, 17, IGNORE_INDEX, 9, 21]])
+
+        def consume(logits, targets, scales, cap):
+            self.assertEqual(cap, 0.0)
+            inputs = logits.clone().requires_grad_()
+            token_losses = _cross_entropy_per_token(inputs.float(), targets)
+            (grad,) = torch.autograd.grad(
+                (token_losses * scales[:, None]).sum(), inputs
+            )
+            logits.copy_(grad)
+            return token_losses.detach()
+
+        def run(**options):
+            loss = ChunkedCELoss.Config(num_chunks=2, **options).build()
+            loss.set_lm_head(head)
+            inputs = hidden.clone().requires_grad_()
+            head.zero_grad(set_to_none=True)
+            result = loss(inputs, labels)
+            result.backward()
+            return result, inputs.grad, head.weight.grad
+
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch("torchtitan.components.loss.prepare_cuda_ce"),
+            patch("torchtitan.components.loss.cuda_ce", side_effect=consume) as ce,
+            patch(
+                "torchtitan.distributed.gfsdp._direct_head_dw.select_direct_head_dw",
+                return_value=None,
+            ) as select_direct_dw,
+        ):
+            reference = run()
+            ce.assert_not_called()
+            select_direct_dw.assert_not_called()
+
+            actual = run(use_cuda_ce=True, cuda_ce_direct_dw=False)
+            self.assertEqual(ce.call_count, 2)
+            select_direct_dw.assert_not_called()
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+            ce.reset_mock()
+            run(use_cuda_ce=True)
+            self.assertEqual(ce.call_count, 2)
+            select_direct_dw.assert_called_once()
+
     def test_heads_with_output_hooks_keep_the_reference_projection(self) -> None:
         model, _ = self._make_model_and_loss()
         self.assertFalse(head_exposes_logits(model.output))
