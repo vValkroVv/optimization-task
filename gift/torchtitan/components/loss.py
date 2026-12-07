@@ -1052,6 +1052,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                                 )
                                 if result is not None:
                                     dlogits, token_losses = result
+                                    del result
                             elif cuda_ce_supported(logits, label_chunk):
                                 dlogits = logits.detach()
                                 token_losses = consume(
@@ -1113,7 +1114,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                                 assert h_chunk.grad is not None
                                 grad_accumulator.add(h_chunk.grad)
                                 h_chunk.grad = None
-                        del dlogits, logits, chunk_loss
+                        del dlogits, token_losses, logits, chunk_loss
                     token_offset = token_end
             completed = True
         finally:

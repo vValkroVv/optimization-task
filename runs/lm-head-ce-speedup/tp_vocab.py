@@ -50,6 +50,7 @@ from torchtitan.models.common.decoder_blocks.sharding import (
     dense_param_placement,
 )
 from torchtitan.models.common.embeddings.token_debeddings import Unembedding
+from torchtitan.models.common import regularization
 from torchtitan.protocols.sharding import ShardingConfig
 from torchtitan.tools.utils import device_memory_usage
 
@@ -361,6 +362,34 @@ def observe_activation(arm, args, stack):
         return wrapped
 
     stack.enter_context(patch.object(loss_module, "cuda_ce_tp", count(loss_module.cuda_ce_tp, "cuda_ce_tp")))
+    if args.mode == "verify" and args.backend == "tp" and args.pp == 1:
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        storage_ref = None
+        original_consume = loss_module._consume_tp_vocab_ce
+        original_hidden_loss_chunk = regularization.hidden_loss_chunk
+
+        def observe_tp_consume(*pos, **kw):
+            nonlocal storage_ref
+            result = original_consume(*pos, **kw)
+            assert result is not None, "TP CUDA CE fell back during lifetime verification"
+            storage = result[0].to_local().untyped_storage()
+            storage_ref = StorageWeakRef(storage)
+            return result
+
+        @contextmanager
+        def check_previous_chunk_storage(*pos, **kw):
+            with original_hidden_loss_chunk(*pos, **kw):
+                if storage_ref is not None:
+                    assert storage_ref.expired(), (
+                        "previous TP dlogits storage is live at the next projection"
+                    )
+                yield
+
+        stack.enter_context(patch.object(loss_module, "_consume_tp_vocab_ce", observe_tp_consume))
+        stack.enter_context(
+            patch.object(regularization, "hidden_loss_chunk", check_previous_chunk_storage)
+        )
     if args.backend == "gfsdp2":
         writer = _direct_head_dw.DirectHeadDw
         stack.enter_context(patch.object(writer, "write", count(writer.write, "gfsdp_direct_writes")))

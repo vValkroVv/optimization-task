@@ -111,16 +111,7 @@ class TrainerSource(MonitorSource):
         if (
             type(self) is TrainerSource
             and len(targets) == 1
-            and (
-                all(
-                    getattr(state.parallel_dims, axis, None) == 1
-                    for axis in ("pp", "cp", "tp")
-                )
-                or (
-                    getattr(state.parallel_dims, "tp_enabled", False)
-                    and state.parallel_dims.cp == 1
-                )
-            )
+            and getattr(state.parallel_dims, "cp", None) == 1
         ):
             hook = HeadTopKHook(self)
         for module in targets:

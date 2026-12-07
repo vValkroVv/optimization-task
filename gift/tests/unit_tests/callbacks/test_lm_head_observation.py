@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from tests.unit_tests.callbacks.trainer_stub import make_trainer, snapshot
+from torchtitan.callbacks.builtin.monitoring import MonitoringCallback
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.metrics.stats import apply_stat_op
 from torchtitan.callbacks.sources import modelling_source
@@ -29,6 +30,7 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
     ReduceStageConfig,
     StatOpConfig,
 )
+from torchtitan.distributed.backends.fsdp2 import FSDP2Backend
 from torchtitan.models.common.embeddings.token_debeddings import Unembedding
 from torchtitan.models.common.regularization import (
     HiddenZLoss,
@@ -232,6 +234,104 @@ def cuda_calls(monkeypatch):
     monkeypatch.setattr(_lm_head_observation, "cuda_ce", plain)
     monkeypatch.setattr(loss_module, "cuda_ce", plain)
     return calls
+
+
+def test_pipeline_accuracy_keeps_consuming_ce_with_stock_hook(cuda_calls):
+    labels = torch.tensor([[1, 2, IGNORE_INDEX], [3, 0, 1]])
+    targets = labels.clamp_min(0)
+    main_ids = targets.clone()
+    main_ids[1, 0] = 0
+    main_hidden = torch.nn.functional.one_hot(main_ids, num_classes=4)
+    main_hidden = main_hidden + 0.25 * torch.nn.functional.one_hot(
+        targets, num_classes=4
+    )
+    mtp_hidden = torch.nn.functional.one_hot((targets + 1) % 4, num_classes=4)
+    hidden = torch.stack((main_hidden, mtp_hidden)).to(torch.bfloat16)
+    head = Unembedding.Config(in_features=4, out_features=4).build().to(torch.bfloat16)
+    with torch.no_grad():
+        head.weight.copy_(torch.eye(4))
+    loss = MTPLoss(MTPLoss.Config(loss_weights=[0.3], num_chunks=2, use_cuda_ce=True))
+    loss.set_lm_head(head)
+    model = nn.ModuleDict({"lm_head": head})
+    dims = SimpleNamespace(
+        pp=2,
+        cp=1,
+        tp=1,
+        pp_enabled=True,
+        tp_enabled=False,
+        dp_replicate=1,
+        dp_shard=1,
+        world_size=2,
+        get_optional_mesh=lambda _: None,
+    )
+    trainer = make_trainer(
+        model_parts=[model],
+        parallel_dims=dims,
+        loss_fn=loss,
+        config=SimpleNamespace(training=SimpleNamespace(local_batch_size=2)),
+    )
+    callback = MonitoringCallback(
+        MonitoringCallback.Config(
+            log_interval=2,
+            sources={"trainer": TrainerSource.Config(topk_accuracy=[1, 2])},
+        ),
+        sharding_backend=FSDP2Backend(),
+    )
+    callback.fit_start(snapshot(trainer, step=0))
+    observed = (1, 2, False, False)
+    expected_dispatch = {1: ["plain"] * 4, 2: [observed] * 4, 3: [], 4: []}
+    results = []
+    try:
+        for step, dispatch in expected_dispatch.items():
+            cuda_calls.clear()
+            head.zero_grad(set_to_none=True)
+            step_hidden = hidden.detach().requires_grad_()
+            state = snapshot(trainer, step=step, labels=labels)
+            callback.batch_start(state)
+            foreign_outputs = []
+
+            def save_output(_module, _inputs, output):
+                foreign_outputs.append(output.detach())
+
+            with (
+                head.register_forward_hook(save_output) if step >= 3 else nullcontext()
+            ):
+                values = []
+                for micro_hidden, micro_labels in zip(
+                    step_hidden.split(1, dim=1), labels.split(1, dim=0), strict=True
+                ):
+                    valid = micro_labels.ne(IGNORE_INDEX)
+                    metadata = BatchMetadata(
+                        token_labels_mask=valid, pre_shift_target_counts=valid.sum(-1)
+                    )
+                    values.append(
+                        loss(micro_hidden, micro_labels, batch_metadata=metadata)
+                    )
+                value = torch.stack(values).sum()
+                value.backward()
+            assert cuda_calls == dispatch
+            assert len(foreign_outputs) == (4 if step >= 3 else 0)
+            callback.after_forward(state)
+            callback.batch_end(state)
+            accuracy = {
+                record.name: record.value
+                for record in state._records
+                if record.name.startswith("token_accuracy/")
+            }
+            expected_accuracy = (
+                {
+                    "token_accuracy/top1": torch.tensor(0.8),
+                    "token_accuracy/top2": torch.tensor(1.0),
+                }
+                if step % 2 == 0
+                else {}
+            )
+            torch.testing.assert_close(accuracy, expected_accuracy)
+            results.append((value.detach(), step_hidden.grad, head.weight.grad))
+        for result in results[:3]:
+            torch.testing.assert_close(result, results[-1])
+    finally:
+        callback.close()
 
 
 @pytest.mark.parametrize(

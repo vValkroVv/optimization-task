@@ -230,3 +230,12 @@ stitched. The current TP modelling hook uses the reference CE on steps
 when it observes the head.
 
 [GPU replay runner](tp_vocab.py) · [Per-arm timings](../../.tmp/tp-vocab/timings.json) · [Unit check](../../.tmp/tp-vocab/post-1/pytest.log)
+
+## TP chunk lifetime and PP accuracy hook
+
+Two targeted eager H100/NCCL checks reproduced both issues at `8ef7f8b4b` and exercised the fixes on the same pair of GPUs. The earlier speed runs did not check either the lifetime of the previous shard at the next projection or CUDA CE selection with the PP2/TP1 stock accuracy hook installed.
+
+* **TP2, PP1.** With the 100B head fixture (B2, S4096, H4096, V128256, MTP1, eight chunks, softcap 30), each previous gradient shard still owned 262,668,288 bytes when the next projection began. After the fix, a weak reference to its backing storage had expired before projections 2 through 8 on both ranks. Loss, sampled hidden and weight gradient hashes, and TP collective counts matched before and after.
+* **PP2, TP1.** A four-stage interleaved GFSDP2 schedule ran four microbatches with two loss chunks each. With stock token accuracy configured, the head rank previously made zero consuming CE calls on ordinary and monitored steps. After the fix it made eight plain calls on the ordinary step and eight observed calls on the monitored step. Main-head top-k IDs and counts matched the reference, as did loss and local parameter gradients on this fixture. The callback regression also exercises the monitoring interval and fallback with an additional user hook.
+
+The TP allocation samples describe live storage at the next projection boundary. Full-training peak memory and step time were outside these checks. The pure-TP replay's `--mode verify` checks this lifetime on subsequent runs. [Per-rank measurements and source hashes](evidence/tp-chunk-lifetime-pp-accuracy.json) · [TP replay](tp_vocab.py) · [Callback regression](../../gift/tests/unit_tests/callbacks/test_lm_head_observation.py)
