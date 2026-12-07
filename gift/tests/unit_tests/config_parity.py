@@ -40,13 +40,11 @@ def structural_dump(obj, *, semantic_types: bool = False):
             for f in dataclasses.fields(obj)
             if f.compare
         }
-        # Keep the existing snapshots when the experimental CUDA route is off.
-        if (
-            semantic_types
-            and identity in ("loss:chunked_cross_entropy", "loss:mtp")
-            and fields.get("use_cuda_ce") is False
-        ):
-            del fields["use_cuda_ce"]
+        if semantic_types and identity in ("loss:chunked_cross_entropy", "loss:mtp"):
+            if fields.get("use_cuda_ce") is False:
+                del fields["use_cuda_ce"]
+            if fields.get("cuda_ce_direct_dw") is True:
+                del fields["cuda_ce_direct_dw"]
         return {
             type_key: identity,
             **fields,
