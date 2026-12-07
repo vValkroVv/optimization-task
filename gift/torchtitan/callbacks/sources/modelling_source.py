@@ -34,7 +34,11 @@ from torchtitan.protocols.cp_layout import (
 from torchtitan.protocols.sharding_backend import ShardStats
 
 from torchtitan.callbacks.base import ObserverState
-from torchtitan.callbacks.metrics.reducers import LOSS_SUM, ParallelReducer, sum_cp_values
+from torchtitan.callbacks.metrics.reducers import (
+    LOSS_SUM,
+    ParallelReducer,
+    sum_cp_values,
+)
 from torchtitan.callbacks.metrics.sample import CPShard, MetricRecord, Sample
 from torchtitan.config.schema.callbacks.metrics.sample import (
     DTensorMode,
@@ -636,9 +640,13 @@ class ModellingSource(MonitorSource):
                 )
             ):
                 hook = HeadModellingHook(self, fqn, self._head_plan)
-                self._handles.append(module.register_forward_hook(hook, with_kwargs=True))
+                self._handles.append(
+                    module.register_forward_hook(hook, with_kwargs=True)
+                )
                 if capture_backward:
-                    self._handles.append(module.register_full_backward_hook(hook.backward))
+                    self._handles.append(
+                        module.register_full_backward_hook(hook.backward)
+                    )
                 continue
             if (
                 self.config.capture_forward
@@ -683,11 +691,6 @@ class ModellingSource(MonitorSource):
             if (
                 plan.interleaved
                 or tuple(step.stat for step in plan.stat_prefix) != stats
-                or any(step.kind != MetricStepKind.stat for step in plan.stat_prefix)
-                or any(
-                    step.kind != MetricStepKind.reduce or step.stat is not None
-                    for step in plan.steps[len(stats) :]
-                )
             ):
                 return ()
             denominator = None
@@ -1750,7 +1753,11 @@ class HeadModellingHook:
         )
 
     def __call__(
-        self, module: nn.Module, inputs: tuple[Any, ...], kwargs: dict[str, Any], output: Any
+        self,
+        module: nn.Module,
+        inputs: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        output: Any,
     ) -> None:
         if not self.deferred:
             self._forward_hook(module, inputs, kwargs, output)
@@ -1843,7 +1850,11 @@ class HeadModellingHook:
     def capture_output(self, module: nn.Module, logits: torch.Tensor) -> None:
         if self.output_stats:
             self.source._capture(
-                module, self.fqn, logits, role="output", metadata=current_batch_metadata()
+                module,
+                self.fqn,
+                logits,
+                role="output",
+                metadata=current_batch_metadata(),
             )
         if self.grad_stats and logits.requires_grad:
             logits.register_hook(self._capture_output_gradient)

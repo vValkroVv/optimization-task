@@ -46,12 +46,16 @@ def test_managed_accuracy_capture_preserves_native_hook_order_and_counts(pp):
     def after(module, inputs, output):
         calls.append(("after", len(source._topk_chunks)))
 
-    logits = torch.tensor(
-        [
-            [[9.0, 0.0, 1.0], [1.0, 0.0, 2.0], [8.0, 2.0, 3.0]],
-            [[0.0, 9.0, 1.0], [1.0, 0.0, 2.0], [0.0, 8.0, 3.0]],
-        ]
-    ).unsqueeze(0).transpose(1, 2)  # [B, S, H, V]
+    logits = (
+        torch.tensor(
+            [
+                [[9.0, 0.0, 1.0], [1.0, 0.0, 2.0], [8.0, 2.0, 3.0]],
+                [[0.0, 9.0, 1.0], [1.0, 0.0, 2.0], [0.0, 8.0, 3.0]],
+            ]
+        )
+        .unsqueeze(0)
+        .transpose(1, 2)
+    )  # [B, S, H, V]
     with ExitStack() as stack:
         stack.enter_context(head.register_forward_hook(before))
         stack.callback(source.close)

@@ -50,7 +50,9 @@ def _batch_metadata(labels, num_mtp, token_mask=None):
     for head_labels in targets.unbind(-1):
         valid = head_labels.ne(IGNORE_INDEX)
         weights.append(row_loss_weights(valid, valid.sum(dim=-1)))
-    physical = torch.ones_like(labels, dtype=torch.bool) if token_mask is None else token_mask
+    physical = (
+        torch.ones_like(labels, dtype=torch.bool) if token_mask is None else token_mask
+    )
     return BatchMetadata(
         ce_weights=weights[0],
         mtp_loss=MTPLossInputs(targets, torch.stack(weights, dim=-1)),
@@ -127,13 +129,30 @@ def _run(
     modelling = None
     if mode in ("full", "hidden", "hidden+topk", "output", "grad_output"):
         capture_hidden = mode in ("full", "hidden", "hidden+topk")
+        metrics = (
+            [metric]
+            if metric is not None
+            else [
+                MetricConfig(
+                    name=name,
+                    pipeline=list(plan),
+                    reduce=ReduceConfig(
+                        group="loss",
+                        op={"min": "min", "max": "max", "amax": "max"}.get(
+                            name, "mean"
+                        ),
+                    ),
+                )
+                for name, plan in _HEAD_STATS
+            ]
+        )
         config = ModellingSource.Config(
             capture_inputs=capture_hidden,
             capture_grad_inputs=capture_hidden,
             capture_forward=mode in ("full", "output"),
             capture_backward=mode in ("full", "grad_output"),
             include_patterns=["^lm_head$"],
-            **({"metrics": [metric]} if metric is not None else {}),
+            metrics=metrics,
         )
         modelling = ModellingSource(config)
     sources = [source for source in (accuracy, modelling) if source is not None]
@@ -211,7 +230,12 @@ def _reference_stats(tensor, *, raw_stats):
                 value = samples.sum(dtype=torch.float64)
             elif name == "l2norm":
                 value = apply_stat_op(tensor.detach(), axes, plan[0]).sum()
-            elif name in ("zero_ratio", "finite_ratio", "actabs_gt_1000", "actrel_gt_100"):
+            elif name in (
+                "zero_ratio",
+                "finite_ratio",
+                "actabs_gt_1000",
+                "actrel_gt_100",
+            ):
                 value = (value.double() * tensor.numel()).round()
         values.append(value.double() if raw_stats else value.float())
     return torch.stack(values)
@@ -252,7 +276,9 @@ def cuda_calls(monkeypatch):
         main = public if public.ndim == 3 else public.select(-2, 0)
         ids = main.detach().topk(topk, dim=-1).indices if topk else None
         out = _reference_stats(public, raw_stats=raw_stats) if stats else None
-        grad = _reference_stats(grad_public, raw_stats=raw_stats) if grad_stats else None
+        grad = (
+            _reference_stats(grad_public, raw_stats=raw_stats) if grad_stats else None
+        )
         return losses.detach(), ids, out, grad
 
     def observed(*args, topk, stats, softcap_cache, raw_stats, grad_stats=None):
@@ -327,7 +353,9 @@ def test_pipeline_accuracy_keeps_consuming_ce_with_stock_hook(cuda_calls):
             state = snapshot(
                 trainer,
                 step=step,
-                prepared_tokens=tuple(PreparedTokens(row, None) for row in micro_targets),
+                prepared_tokens=tuple(
+                    PreparedTokens(row, None) for row in micro_targets
+                ),
             )
             callback.batch_start(state)
             callback.batch_prepared(state)
@@ -428,13 +456,57 @@ def test_padded_head_observations_use_native_token_mask(cuda_calls):
     assert pooled.value[-1].item() == 8 * 2 * 32  # Valid tokens * heads * vocab.
 
 
-def test_head_metric_runs_reduce_even_if_step_has_stat(cuda_calls):
+def test_observed_layout_fallback_keeps_public_metrics(cuda_calls, monkeypatch):
+    base = _run(cap=30.0)
+
+    def unsupported(*args, **kwargs):
+        cuda_calls.append("unsupported")
+        return None
+
+    monkeypatch.setattr(_lm_head_observation, "cuda_ce_observed", unsupported)
+    result = _run(cap=30.0, use_cuda_ce=True)
+    assert cuda_calls == ["unsupported"] * 2
+    torch.testing.assert_close(result[:2], base[:2])
+    assert list(result[2]) == list(base[2])
+    for name, record in result[2].items():
+        torch.testing.assert_close(record.value, base[2][name].value)
+        assert record.sum_count == base[2][name].sum_count
+
+
+def test_compact_head_metrics_preserve_wide_loss_totals():
+    metric = MetricConfig(
+        name="zero_ratio",
+        pipeline=[StatOpConfig(op="zero_ratio")],
+        reduce=ReduceConfig(group="loss", op="mean"),
+    )
+    source = ModellingSource(ModellingSource.Config(metrics=[metric]))
+    source.active = True
+    hook = HeadModellingHook(source, "lm_head", source._head_stats_plan())
+    logits = torch.empty((2, 4096, 2, 4097), device="meta", dtype=torch.bfloat16)
+    raw_stats = torch.zeros(len(_HEAD_STATS), dtype=torch.float64)
+    zeros = 2**25 + 1
+    raw_stats[9] = zeros
+
+    hook.emit(logits, raw_stats, None)
+    source.batch_end(snapshot())
+
+    (record,) = source.drain()
+    assert record.sum_count
+    torch.testing.assert_close(
+        record.value,
+        torch.tensor([zeros, logits.numel()], dtype=torch.float64),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_reduce_first_head_metric_keeps_native_plan(cuda_calls):
     mean = ReduceStageConfig(group=None, op="mean")
     metric = MetricConfig(
         name="amean",
         reduce=ReduceConfig(group="loss"),
         steps=[
-            MetricStepConfig(kind="reduce", stat=StatOpConfig(op="abs"), reduce=mean),
+            MetricStepConfig(kind="reduce", reduce=mean),
             MetricStepConfig(kind="stat", stat=StatOpConfig(op="mean")),
             MetricStepConfig(kind="reduce", reduce=ReduceStageConfig(group="loss")),
         ],

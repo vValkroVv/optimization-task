@@ -112,18 +112,18 @@ class HeadObservation:
             return None
         losses, ids, output, grad_output = result
         for hook in self.hooks[0]:
-            if hook is self.modelling and (self.output_stats or self.grad_stats):
+            if self.modelling is not None and hook is self.modelling:
                 self.modelling.emit(logits, output, grad_output)
-            elif hook is self.topk:
+            elif self.topk is not None and hook is self.topk:
                 assert ids is not None
                 self.topk.emit(ids)
         return losses
 
     def capture_reference(self, logits: torch.Tensor) -> None:
         for hook in self.hooks[0]:
-            if hook is self.modelling:
+            if self.modelling is not None and hook is self.modelling:
                 self.modelling.capture_output(self.head, logits)
-            elif hook is self.topk:
+            elif self.topk is not None and hook is self.topk:
                 self.topk.capture_output(logits)
 
 
