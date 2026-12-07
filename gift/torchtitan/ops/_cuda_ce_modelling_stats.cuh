@@ -198,8 +198,9 @@ __global__ void compute_stats_totals(StatsCount* histogram, StatsTotals* partial
     if (threadIdx.x == 0) partials[blockIdx.y * stats_blocks + blockIdx.x] = total;
 }
 
+template <typename Result>
 __global__ void finish_stats_totals(
-    const StatsTotals* partials, double* centers, float* results, int64_t elements
+    const StatsTotals* partials, double* centers, Result* results, int64_t elements
 ) {
     static_assert(stats_blocks == threads);
     using Reduce = cub::BlockReduce<StatsTotals, threads>;
@@ -213,12 +214,20 @@ __global__ void finish_stats_totals(
     out[0] = total.minimum;
     out[1] = total.maximum;
     out[2] = isnan(total.minimum) ? CUDART_NAN : fmax(fabs(total.minimum), fabs(total.maximum));
-    out[3] = centers[2 * tensor];
-    out[4] = centers[2 * tensor + 1];
     out[5] = sqrt(total.squares / elements);
-    out[9] = static_cast<double>(total.zeros) / elements;
-    out[10] = static_cast<double>(total.finite) / elements;
-    out[11] = static_cast<double>(total.absolute_hits) / elements;
+    if constexpr (std::is_same_v<Result, double>) {
+        out[3] = total.sum;
+        out[4] = total.abs_sum;
+        out[9] = total.zeros;
+        out[10] = total.finite;
+        out[11] = total.absolute_hits;
+    } else {
+        out[3] = centers[2 * tensor];
+        out[4] = centers[2 * tensor + 1];
+        out[9] = static_cast<double>(total.zeros) / elements;
+        out[10] = static_cast<double>(total.finite) / elements;
+        out[11] = static_cast<double>(total.absolute_hits) / elements;
+    }
 }
 
 struct StatsCentered {
@@ -270,8 +279,9 @@ __global__ void compute_stats_centered(
     if (threadIdx.x == 0) partials[tensor * stats_blocks + blockIdx.x] = total;
 }
 
+template <typename Result>
 __global__ void finish_stats_centered(
-    const StatsCentered* partials, float* results, int64_t rows, int64_t elements
+    const StatsCentered* partials, Result* results, int64_t rows, int64_t elements
 ) {
     using Reduce = cub::BlockReduce<StatsCentered, threads>;
     __shared__ typename Reduce::TempStorage reduce;
@@ -281,10 +291,15 @@ __global__ void finish_stats_centered(
     auto* out = results + tensor * stats_width;
     const double variance = total.second / elements;
     const double square = variance * variance;
-    out[6] = total.row_norms / rows;
-    out[7] = elements == 1 ? 0.0 : sqrt(variance);
+    out[7] = sqrt(variance);
     out[8] = (total.fourth / elements) / (square < 1e-24 ? 1e-24 : square);
-    out[12] = static_cast<double>(total.relative_hits) / elements;
+    if constexpr (std::is_same_v<Result, double>) {
+        out[6] = total.row_norms;
+        out[12] = total.relative_hits;
+    } else {
+        out[6] = total.row_norms / rows;
+        out[12] = static_cast<double>(total.relative_hits) / elements;
+    }
 }
 
 struct ModellingStatsScratch {
@@ -331,13 +346,15 @@ struct ModellingStatsScratch {
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
-    at::Tensor finish(cudaStream_t stream, int64_t width) {
+    at::Tensor finish(cudaStream_t stream, int64_t width, bool raw_stats) {
         static_assert(sizeof(StatsTotals) % sizeof(double) == 0);
         static_assert(sizeof(StatsCentered) % sizeof(double) == 0);
         const int64_t tensors = histogram.size(0);
         const int64_t rows = row_squares.size(1);
         const int64_t parts = row_squares.size(2);
-        auto results = at::empty({tensors, stats_width}, histogram.options().dtype(at::kFloat));
+        auto results = at::empty(
+            {tensors, stats_width}, histogram.options().dtype(raw_stats ? at::kDouble : at::kFloat)
+        );
         auto centers = at::empty({tensors, 2}, row_squares.options());
         auto partials = at::empty(
             {tensors, stats_blocks, sizeof(StatsTotals) / sizeof(double)}, row_squares.options()
@@ -345,14 +362,17 @@ struct ModellingStatsScratch {
         auto* totals = reinterpret_cast<StatsTotals*>(partials.data_ptr<double>());
         auto* centered = reinterpret_cast<StatsCentered*>(partials.data_ptr<double>());
         auto* means = centers.data_ptr<double>();
-        auto* out = results.data_ptr<float>();
         const dim3 grid(stats_blocks, tensors);
         compute_stats_totals<<<grid, threads, 0, stream>>>(counts(), totals);
-        finish_stats_totals<<<tensors, threads, 0, stream>>>(totals, means, out, rows * width);
-        compute_stats_centered<<<grid, threads, 0, stream>>>(
-            counts(), row_squares.data_ptr<double>(), means, centered, rows, parts
-        );
-        finish_stats_centered<<<tensors, threads, 0, stream>>>(centered, out, rows, rows * width);
+        const auto finish = [&](auto* out) {
+            finish_stats_totals<<<tensors, threads, 0, stream>>>(totals, means, out, rows * width);
+            compute_stats_centered<<<grid, threads, 0, stream>>>(
+                counts(), row_squares.data_ptr<double>(), means, centered, rows, parts
+            );
+            finish_stats_centered<<<tensors, threads, 0, stream>>>(centered, out, rows, rows * width);
+        };
+        if (raw_stats) finish(results.data_ptr<double>());
+        else finish(results.data_ptr<float>());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return results;
     }

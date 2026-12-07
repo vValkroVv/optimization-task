@@ -28,6 +28,12 @@ constexpr int cluster_ctas = 8;
 constexpr int threads = 256;
 constexpr int64_t ignore_index = -100;
 
+__device__ __forceinline__ float token_scale(
+    const float* scales, int64_t row, int64_t legacy_row_width
+) {
+    return scales[legacy_row_width == 0 ? row : row / legacy_row_width];
+}
+
 __device__ __forceinline__ float centered_exp(float input) {
     float output;
     const float base2 = input * 0x1.715476p+0f;
@@ -98,7 +104,7 @@ __device__ __forceinline__ float transform_logit(
 template <bool softcap, bool reciprocal, bool save_dy>
 __global__ __launch_bounds__(threads) void generic_cross_entropy(
     __nv_bfloat16* logits, const int64_t* target, float* loss, const float* scales,
-    int64_t chunk_tokens, int64_t vocab, float cap, float inv_cap, __nv_bfloat16* public_gradient
+    int64_t legacy_row_width, int64_t vocab, float cap, float inv_cap, __nv_bfloat16* public_gradient
 ) {
     const int64_t row = blockIdx.x;
     auto* row_logits = logits + row * vocab;
@@ -133,7 +139,7 @@ __global__ __launch_bounds__(threads) void generic_cross_entropy(
         sum += centered_exp(value - maximum);
     }
     const float logsum = logf(block_reduce<false>(sum, warp_sums));
-    const float scale = scales[row / chunk_tokens];
+    const float scale = token_scale(scales, row, legacy_row_width);
     for (int64_t col = threadIdx.x; col < vocab; col += threads) {
         float value = __bfloat162float(row_logits[col]);
         float tangent;
@@ -169,6 +175,26 @@ auto dispatch_softcap(double softcap, Launch launch) {
     return launch(std::true_type{}, std::false_type{}, 0.0f);
 }
 
+int64_t ce_head_count(const at::Tensor& logits) {
+    return logits.dim() == 4 ? logits.size(2) : 1;
+}
+
+int64_t check_ce_targets(
+    const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& scales
+) {
+    const auto token_shape = logits.sizes().slice(0, logits.dim() - 1);
+    TORCH_CHECK(labels.device() == logits.device() && labels.scalar_type() == at::kLong &&
+        labels.sizes() == token_shape && labels.is_contiguous(),
+        "CUDA CE expects contiguous int64 labels matching the logits token layout");
+    const bool legacy_scales = labels.dim() == 2 && scales.dim() == 1 &&
+        scales.size(0) == labels.size(0);
+    TORCH_CHECK(scales.device() == logits.device() && scales.scalar_type() == at::kFloat &&
+        (scales.sizes() == token_shape || legacy_scales) && scales.is_contiguous() &&
+        !scales.requires_grad(), "CUDA CE expects detached contiguous FP32 gradient scales "
+        "matching the labels or legacy per-batch-row scales");
+    return legacy_scales ? labels.size(1) : 0;
+}
+
 #include "_cuda_ce_sharded.cuh"
 
 struct CEChunk {
@@ -177,7 +203,7 @@ struct CEChunk {
     float* losses;
     const float* scales;
     double softcap;
-    int64_t rows, tokens, vocab;
+    int64_t rows, tokens, heads, vocab, legacy_row_width;
     cudaStream_t stream;
 
     bool supports_ordered() const {
@@ -213,9 +239,9 @@ struct CEChunk {
                     cluster_ctas, threads, cap, reciprocal, topk, output_stats, grad_stats, save_dy && cap
                 >;
                 return cudaLaunchKernelEx(
-                    &config, kernel, logits, labels, losses, scales, tokens,
+                    &config, kernel, logits, labels, losses, scales, legacy_row_width,
                     static_cast<float>(softcap), inverse,
-                    lut, candidates, capture_tokens, observation, public_gradient
+                    lut, candidates, capture_tokens * heads, heads, observation, public_gradient
                 );
             }
         });
@@ -249,7 +275,7 @@ struct CEChunk {
             constexpr bool cap = decltype(capped)::value;
             constexpr bool reciprocal = decltype(use_reciprocal)::value;
             generic_cross_entropy<cap, reciprocal, save_dy && cap><<<rows, threads, 0, stream>>>(
-                logits, labels, losses, scales, tokens, vocab,
+                logits, labels, losses, scales, legacy_row_width, vocab,
                 static_cast<float>(softcap), inverse, public_gradient
             );
         });
@@ -263,23 +289,15 @@ template <bool observed>
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
     const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
     double softcap, int64_t main_rows = 0, bool output_stats = false, bool grad_stats = false,
-    const OptionalTensor& softcap_lut = std::nullopt
+    const OptionalTensor& softcap_lut = std::nullopt, bool raw_stats = false
 ) {
-    TORCH_CHECK(logits.is_cuda() && labels.device() == logits.device() &&
-        gradient_scales.device() == logits.device(), "CUDA CE requires the same CUDA device");
-    TORCH_CHECK(logits.scalar_type() == at::kBFloat16 && labels.scalar_type() == at::kLong &&
-        gradient_scales.scalar_type() == at::kFloat, "CUDA CE requires BF16 logits, "
-        "int64 labels, and FP32 gradient scales");
-    TORCH_CHECK(logits.dim() == 3 && labels.dim() == 2 && gradient_scales.dim() == 1 &&
-        labels.size(0) == logits.size(0) && labels.size(1) == logits.size(1) &&
-        gradient_scales.size(0) == logits.size(0), "CUDA CE expects logits [batch, tokens, "
-        "vocab], labels [batch, tokens], and one gradient scale per batch row");
-    TORCH_CHECK(logits.is_contiguous() && labels.is_contiguous() &&
-        gradient_scales.is_contiguous(), "CUDA CE expects contiguous inputs");
-    TORCH_CHECK(!logits.requires_grad() && !gradient_scales.requires_grad(),
-        "CUDA CE consumes detached logits and gradient scales");
-    TORCH_CHECK(logits.size(2) > 0 && labels.numel() <= INT_MAX, "CUDA CE requires a "
-        "non-empty vocabulary and a token count within the CUDA grid limit");
+    TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kBFloat16 &&
+        (logits.dim() == 3 || logits.dim() == 4) && logits.is_contiguous() &&
+        !logits.requires_grad(), "CUDA CE expects detached contiguous CUDA BF16 logits "
+        "[batch, tokens, (heads), vocab]");
+    const auto legacy_row_width = check_ce_targets(logits, labels, gradient_scales);
+    TORCH_CHECK(logits.size(-1) > 0 && ce_head_count(logits) > 0 && labels.numel() <= INT_MAX,
+        "CUDA CE requires a nonempty vocabulary and head axis and a token count within the CUDA grid limit");
     const float cap = static_cast<float>(softcap);
     TORCH_CHECK(softcap >= 0.0 && std::isfinite(cap) && (softcap == 0.0 || cap > 0.0f),
         "CUDA CE softcap must be zero or a finite positive FP32 value");
@@ -293,7 +311,8 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
     const CEChunk chunk{
         reinterpret_cast<__nv_bfloat16*>(logits.data_ptr<c10::BFloat16>()),
         labels.data_ptr<int64_t>(), losses.data_ptr<float>(), gradient_scales.data_ptr<float>(),
-        softcap, labels.numel(), labels.size(1), logits.size(2),
+        softcap, labels.numel(), labels.size(1), ce_head_count(logits), logits.size(-1),
+        legacy_row_width,
         c10::cuda::getCurrentCUDAStream(logits.get_device()).stream()
     };
     const bool ordered = chunk.supports_ordered();
@@ -357,7 +376,7 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
                 );
                 if (launched) bump_version();
             }
-            if (launched && scratch) values = scratch->finish(chunk.stream, chunk.vocab);
+            if (launched && scratch) values = scratch->finish(chunk.stream, chunk.vocab, raw_stats);
         }
         // Native top-k needs the original storage, so let Python select it first.
         if (!launched && main_rows > 0) return {};
@@ -379,7 +398,7 @@ std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
             }
             bump_version();
             if (grad_stats) scratch.collect(chunk.stream, static_cast<int>(output_stats), dy ? *dy : logits);
-            values = scratch.finish(chunk.stream, chunk.vocab);
+            values = scratch.finish(chunk.stream, chunk.vocab, raw_stats);
         }
     }
     return {losses, ids, values};
@@ -394,14 +413,16 @@ at::Tensor cuda_ce_consume(
 
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_observed(
     const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
-    double softcap, int64_t main_rows, bool output_stats, bool grad_stats, const OptionalTensor& softcap_lut
+    double softcap, int64_t main_rows, bool output_stats, bool grad_stats,
+    const OptionalTensor& softcap_lut, bool raw_stats
 ) {
     return cuda_ce_consume_impl<true>(
-        logits, labels, gradient_scales, softcap, main_rows, output_stats, grad_stats, softcap_lut
+        logits, labels, gradient_scales, softcap, main_rows, output_stats, grad_stats, softcap_lut,
+        raw_stats
     );
 }
 
-at::Tensor bf16_modelling_stats(const at::Tensor& tensor) {
+at::Tensor bf16_modelling_stats(const at::Tensor& tensor, bool raw_stats) {
     TORCH_CHECK(tensor.is_cuda() && tensor.scalar_type() == at::kBFloat16 &&
         tensor.is_contiguous() && tensor.dim() > 0 && tensor.numel() > 0,
         "Modelling statistics require a nonempty contiguous CUDA BF16 tensor with a row axis");
@@ -416,7 +437,7 @@ at::Tensor bf16_modelling_stats(const at::Tensor& tensor) {
     const auto stream = c10::cuda::getCurrentCUDAStream(tensor.get_device()).stream();
     ModellingStatsScratch scratch(tensor, 1, rows, parts);
     scratch.collect(stream, 0, tensor);
-    return scratch.finish(stream, width).select(0, 0);
+    return scratch.finish(stream, width, raw_stats).select(0, 0);
 }
 
 } // namespace
@@ -425,12 +446,13 @@ TORCH_LIBRARY_FRAGMENT(torchtitan, m) {
     m.def("cuda_ce_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
           "float cap) -> Tensor");
     m.def("cuda_ce_consume_observed(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
-          "float cap, int main_rows, bool output_stats, bool grad_stats, Tensor? softcap_lut) "
+          "float cap, int main_rows, bool output_stats, bool grad_stats, Tensor? softcap_lut, "
+          "bool raw_stats=False) "
           "-> (Tensor?, Tensor?, Tensor?)");
-    m.def("cuda_ce_tp_row_stat(Tensor logits, Tensor? maxima, float cap) -> Tensor");
+    m.def("cuda_ce_tp_row_stat(Tensor logits, Tensor? maxima, float cap, int head=0) -> Tensor");
     m.def("cuda_ce_tp_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
-          "Tensor maxima, Tensor sumexp, float cap, int vocab_start, int global_vocab) -> Tensor");
-    m.def("bf16_modelling_stats(Tensor tensor) -> Tensor");
+          "Tensor maxima, Tensor sumexp, float cap, int vocab_start, int global_vocab, int head=0) -> Tensor");
+    m.def("bf16_modelling_stats(Tensor tensor, bool raw_stats=False) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(torchtitan, CUDA, m) {

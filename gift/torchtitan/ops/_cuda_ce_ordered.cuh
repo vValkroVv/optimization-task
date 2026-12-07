@@ -108,8 +108,8 @@ template <
 >
 __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     __nv_bfloat16* logits, const int64_t* target, float* loss,
-    const float* scales, int64_t chunk_tokens, float cap, float inv_cap,
-    const uint16_t* softcap_lut, uint64_t* candidates, int64_t capture_tokens,
+    const float* scales, int64_t legacy_row_width, float cap, float inv_cap,
+    const uint16_t* softcap_lut, uint64_t* candidates, int64_t capture_rows, int64_t heads,
     CEStats observation, __nv_bfloat16* public_gradient
 ) {
     constexpr int tiles = tiles_per_row / ctas;
@@ -133,7 +133,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
     auto* vectors = reinterpret_cast<uint4*>(logits) + vector_offset;
     const int64_t source_label = target[row];
     const bool ignored = source_label == ignore_index;
-    const bool capture = topk && row < capture_tokens;
+    const bool capture = topk && row < capture_rows && row % heads == 0;
     if (ignored && !capture && !output_stats) {
         write_ignored_ordered_row<part, threads, ctas, softcap, reciprocal, grad_stats, save_dy>(
             vectors, vectors, loss + row, base, cap, inv_cap, observation,
@@ -210,7 +210,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         if (capture) {
             emit_topk_candidates<part, threads, softcap>(
                 staged, metric_raw_tile_max, base, tiles, softcap_lut,
-                candidates + row * topk_candidate_slots, cluster
+                candidates + (row / heads) * topk_candidate_slots, cluster
             );
         }
     }
@@ -333,7 +333,7 @@ __global__ __launch_bounds__(threads) void ordered_cross_entropy(
         }
         loss[row] = -((chosen - maximum) - logsum);
     }
-    const float scale = scales[row / chunk_tokens];
+    const float scale = token_scale(scales, row, legacy_row_width);
     #pragma unroll (stats ? 1 : part / (threads * vector_width))
     for (int i = 0; i < part / (threads * vector_width); ++i) {
         const int vector = threadIdx.x + i * threads;

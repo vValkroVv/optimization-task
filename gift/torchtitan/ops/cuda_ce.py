@@ -13,7 +13,11 @@ _loaded = False
 _TOPK_TORCH_REVISION = "8b353065ce260336c5fdfa74d754e8bd9b91b062"
 
 
-def cuda_ce_supported(logits: torch.Tensor, labels: torch.Tensor) -> bool:
+def cuda_ce_supported(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    gradient_scales: torch.Tensor | None = None,
+) -> bool:
     """Check local device, dtype and layout without reading device values."""
     return (
         logits.is_cuda
@@ -22,12 +26,27 @@ def cuda_ce_supported(logits: torch.Tensor, labels: torch.Tensor) -> bool:
         and logits.device == labels.device
         and logits.dtype == torch.bfloat16
         and labels.dtype == torch.int64
-        and logits.ndim == 3
-        and labels.shape == logits.shape[:2]
+        and logits.ndim in (3, 4)
+        and labels.shape == logits.shape[:-1]
         and logits.shape[-1] > 0
+        and (logits.ndim == 3 or logits.shape[2] > 0)
         and labels.numel() <= 2**31 - 1
         and logits.is_contiguous()
         and labels.is_contiguous()
+        and (
+            gradient_scales is None
+            or (
+                not isinstance(gradient_scales, DTensor)
+                and gradient_scales.device == logits.device
+                and gradient_scales.dtype == torch.float32
+                and (
+                    gradient_scales.shape == labels.shape
+                    or (labels.ndim == 2 and gradient_scales.shape == labels.shape[:1])
+                )
+                and gradient_scales.is_contiguous()
+                and not gradient_scales.requires_grad
+            )
+        )
         and torch.cuda.get_device_capability(logits.device)[0] >= 9
     )
 
@@ -45,6 +64,7 @@ def _fake_cuda_ce_observed(
     output_stats,
     grad_stats,
     softcap_lut,
+    raw_stats=False,
 ):
     num_directions = int(output_stats) + int(grad_stats)
     return (
@@ -52,14 +72,18 @@ def _fake_cuda_ce_observed(
         logits.new_empty((main_rows, labels.shape[1], 20), dtype=torch.int64)
         if main_rows
         else None,
-        logits.new_empty((num_directions, 13), dtype=torch.float32)
+        logits.new_empty(
+            (num_directions, 13), dtype=torch.float64 if raw_stats else torch.float32
+        )
         if num_directions
         else None,
     )
 
 
-def _fake_bf16_modelling_stats(tensor):
-    return tensor.new_empty((13,), dtype=torch.float32)
+def _fake_bf16_modelling_stats(tensor, raw_stats=False):
+    return tensor.new_empty(
+        (13,), dtype=torch.float64 if raw_stats else torch.float32
+    )
 
 
 def _fake_cuda_ce_tp_payload(logits, *args, **kwargs):
@@ -113,9 +137,11 @@ def cuda_ce(
 ) -> torch.Tensor:
     """Return FP32 per-token CE and replace detached logits with BF16 dLogits.
 
-    Each `gradient_scales` element scales every token in its batch row. A
-    positive `cap` applies softcap and its VJP with the BF16 cast at the CE
-    boundary. The caller owns the logits allocation and its autograd use.
+    Layouts are [B, S, V] and [B, S, H, V]. The labels and FP32 scales
+    match the leading dimensions. Legacy [B] scales broadcast over S
+    for [B, S, V] logits. A positive cap applies softcap and its VJP
+    with the BF16 cast at the CE boundary. The caller owns the allocation
+    and its autograd use.
     """
     prepare_cuda_ce()
     return torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
@@ -142,23 +168,40 @@ def cuda_ce_tp(
     global_vocab: int,
     group: tuple[DeviceMesh, int],
 ) -> torch.Tensor:
-    """Consume one head's detached local BF16 logits and return replicated FP32 losses.
+    """Consume detached local BF16 logits and return replicated FP32 losses.
 
     The labels and scales are replicated over the vocabulary-sharding mesh axis.
-    The input allocation holds local BF16 dLogits on return. Each collective
-    carries one FP32 value per token in the order used by DTensor loss parallel.
+    The input allocation holds local BF16 dLogits on return. Each head issues
+    MAX, sumexp SUM and target-loss SUM in DTensor loss-parallel order, with
+    one FP32 value per token per collective.
     """
     prepare_cuda_ce()
     ops = torch.ops.torchtitan
-    maxima = ops.cuda_ce_tp_row_stat(logits, None, cap)
-    if logits.numel() > 0:
-        maxima = _reduce_tp_rows(maxima, "MAX", group)
-    sumexp = ops.cuda_ce_tp_row_stat(logits, maxima, cap)
-    sumexp = _reduce_tp_rows(sumexp, "SUM", group)
-    partial_loss = ops.cuda_ce_tp_consume(
-        logits, labels, gradient_scales, maxima, sumexp, cap, vocab_start, global_vocab
-    )
-    return _reduce_tp_rows(partial_loss, "SUM", group).view(labels.shape)
+    if logits.ndim == 4 and logits.shape[2] == 0:
+        raise ValueError("TP CUDA CE expects at least one head")
+    head_count = logits.shape[2] if logits.ndim == 4 else 1
+    head_losses = []
+    for head in range(head_count):
+        maxima = ops.cuda_ce_tp_row_stat(logits, None, cap, head)
+        if logits.numel() > 0:
+            maxima = _reduce_tp_rows(maxima, "MAX", group)
+        sumexp = ops.cuda_ce_tp_row_stat(logits, maxima, cap, head)
+        sumexp = _reduce_tp_rows(sumexp, "SUM", group)
+        partial_loss = ops.cuda_ce_tp_consume(
+            logits,
+            labels,
+            gradient_scales,
+            maxima,
+            sumexp,
+            cap,
+            vocab_start,
+            global_vocab,
+            head,
+        )
+        head_losses.append(
+            _reduce_tp_rows(partial_loss, "SUM", group).view(labels.shape[:2])
+        )
+    return head_losses[0] if logits.ndim == 3 else torch.stack(head_losses, dim=-1)
 
 
 def _stats_grid_fits(tensor: torch.Tensor) -> bool:
@@ -173,11 +216,12 @@ def cuda_ce_observed(
     gradient_scales: torch.Tensor,
     cap: float,
     *,
-    main_rows: int = 0,
+    main_rows: int | None = None,
     topk: int = 0,
     stats: bool = False,
     grad_stats: bool | None = None,
     softcap_cache: dict[tuple[float, torch.device], torch.Tensor] | None = None,
+    raw_stats: bool = False,
 ) -> (
     tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
     | None
@@ -186,20 +230,23 @@ def cuda_ce_observed(
 
     `stats` requests output statistics, and `grad_stats` requests the BF16
     gradient statistics before the softcap VJP. Omit `grad_stats` to use
-    `stats` for both. Statistics include all folded rows, and IDs include only
-    the leading main rows. The caller may reuse the eager softcap table among
-    chunks of one loss call on one stream.
+    `stats` for both. Statistics include all rows and heads. IDs select head
+    zero for leading batch rows, or all batch rows when `main_rows` is omitted.
+    The caller may reuse the eager softcap table among chunks of one loss call
+    on one stream. See `bf16_modelling_stats` for the raw statistics layout.
     Return None without changing logits when the input layout is unsupported.
     """
     if grad_stats is None:
         grad_stats = stats
     capture_stats = stats or grad_stats
     if (
-        not cuda_ce_supported(logits, labels)
+        not cuda_ce_supported(logits, labels, gradient_scales)
         or labels.numel() == 0
         or (capture_stats and not _stats_grid_fits(logits))
     ):
         return None
+    if main_rows is None:
+        main_rows = labels.shape[0]
     if not 0 <= main_rows <= labels.shape[0] or not 0 <= topk <= logits.shape[-1]:
         raise ValueError("Invalid main row count or top-k for CUDA CE observation")
 
@@ -233,16 +280,19 @@ def cuda_ce_observed(
     losses = ids = values = None
     if fused_topk:
         losses, ids, values = observe(
-            logits, labels, gradient_scales, cap, main_rows, stats, grad_stats, lut
+            logits, labels, gradient_scales, cap, main_rows, stats, grad_stats, lut,
+            raw_stats,
         )
     if losses is None:
         if capture_ids:
-            scores = apply_softcap(logits, cap)
+            main_logits = logits.select(-2, 0) if logits.ndim == 4 else logits
+            scores = apply_softcap(main_logits, cap)
             ids = scores.topk(topk, dim=-1).indices[:main_rows]
             del scores
         if capture_stats:
             losses, _, values = observe(
-                logits, labels, gradient_scales, cap, 0, stats, grad_stats, lut
+                logits, labels, gradient_scales, cap, 0, stats, grad_stats, lut,
+                raw_stats,
             )
         else:
             losses = torch.ops.torchtitan.cuda_ce_consume(
@@ -271,11 +321,17 @@ def bf16_modelling_stats_supported(tensor: torch.Tensor) -> bool:
     )
 
 
-def bf16_modelling_stats(tensor: torch.Tensor) -> torch.Tensor:
-    """Reduce a BF16 tensor to the 13 FP32 modelling scalars on its device.
+def bf16_modelling_stats(
+    tensor: torch.Tensor, *, raw_stats: bool = False
+) -> torch.Tensor:
+    """Reduce a BF16 tensor to 13 modelling scalars on its device.
 
     Order: min, max, abs_max, mean, abs_mean, RMS, mean row L2, std, kurtosis,
     zero_ratio, finite_ratio, actabs_gt_1000, actrel_gt_100.
+
+    With `raw_stats`, return FP64 and replace the mean, abs_mean, mean row L2
+    and four ratio slots with their unnormalized sums or hit counts. The
+    caller can pool them over chunks with the corresponding denominators.
     """
     prepare_cuda_ce()
-    return torch.ops.torchtitan.bf16_modelling_stats(tensor.detach())
+    return torch.ops.torchtitan.bf16_modelling_stats(tensor.detach(), raw_stats)
