@@ -1,5 +1,9 @@
 import math
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from functools import partial
+from itertools import takewhile
+from operator import attrgetter
 
 import torch
 import torch.distributed as dist
@@ -12,9 +16,46 @@ try:  # torch >= 2.13: StridedShard is public and no longer subclasses Shard
 except ImportError:  # older torch: _StridedShard is a Shard subclass
     from torch.distributed.tensor.placement_types import _StridedShard as StridedShard
 
-from torchtitan.callbacks.metrics.reducers import ParallelReducer
-from torchtitan.callbacks.metrics.sample import MetricRecord, MetricValue
+from torchtitan.callbacks.metrics.cp_stats.capture_layout import CPCapture
+from torchtitan.callbacks.metrics.order_histogram import (
+    build_order_histogram,
+    PreparedOrder,
+    sequence_histogram_stats,
+)
+from torchtitan.callbacks.metrics.reducers import LOSS_SUM, ParallelReducer
+from torchtitan.callbacks.metrics.sample import (
+    CPShard,
+    MetricRecord,
+    MetricValue,
+    Sample,
+)
+from torchtitan.callbacks.metrics.stat_ops import (
+    _ACC_DTYPE,
+    _broadcast_token_mask,
+    _count,
+    _COUNT_MASKS,
+    _dim_numel,
+    _entropy,
+    _EPS,
+    _EXTREMA_REDUCE_OPS,
+    _max_min,
+    _max_vio,
+    _moment_stat,
+    _MOMENT_STATS,
+    _norm,
+    _normalized_dims,
+    _ratio_mask,
+    _RATIO_STATS,
+    _raw_entropy_norm,
+    _rms,
+    _stat_numerator,
+    _SUM_COUNT_STATS,
+    _threshold_hits,
+    ResolvedDims,
+    StatReduction,
+)
 from torchtitan.config.schema.callbacks.metrics.sample import (
+    ORDER_STAT_OPS,
     DTensorMode,
     MetricStepKind,
     ReduceMode,
@@ -25,7 +66,6 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
     ReduceStageConfig,
     StatOpConfig,
     StatOpName,
-    ThresholdCmp,
 )
 from torchtitan.protocols.sharding_backend import ShardStats
 from torchtitan.tools.logging import logger
@@ -35,10 +75,21 @@ from torchtitan.ops.float8.fp8_tensor import (
     InputLayoutType,
 )
 
+_ORDER_STAT_LIMIT = 2**24
+
+
 # Every placement type that shards a tensor dimension. isinstance(p, Shard)
 # alone is NOT enough: FSDP2 x TP produces strided shards, and their class
 # stopped subclassing Shard in torch 2.13.
 SHARD_PLACEMENTS = (Shard, StridedShard)
+
+# Composite groups can include shard axes under a different mesh name.
+_GROUP_SHARD_AXES = {
+    "batch": ("dp_replicate", "dp_shard", "fsdp", "efsdp"),
+    "loss": ("dp_replicate", "dp_shard", "cp", "fsdp", "efsdp"),
+    "fsdp": ("dp_shard", "cp", "fsdp", "efsdp"),
+    "cp": ("cp", "fsdp"),
+}
 
 
 def _is_shard_placement(placement: object, stats: ShardStats | None = None) -> bool:
@@ -46,13 +97,6 @@ def _is_shard_placement(placement: object, stats: ShardStats | None = None) -> b
     if isinstance(placement, SHARD_PLACEMENTS):
         return True
     return stats is not None and isinstance(placement, stats.placement_types)
-
-
-# Resolved (positional) reduction axes, as produced by AxisSpec.resolve.
-ResolvedDims = int | tuple[int, ...]
-
-_EPS = 1e-12
-_ACC_DTYPE = torch.float64
 
 
 def _replicate_partials(value: DTensor | torch.Tensor) -> DTensor | torch.Tensor:
@@ -167,13 +211,6 @@ def _local_tensor(
     return value
 
 
-def plain_float_tensor(tensor: torch.Tensor | None) -> torch.Tensor | None:
-    """The full logical tensor as detached fp32, passing None through."""
-    if tensor is None:
-        return None
-    return _local_tensor(tensor, full_tensor=True, dtype=torch.float32)
-
-
 def _dtensor_reduce_groups(
     value: DTensor | torch.Tensor, shard_stats: ShardStats | None = None
 ) -> tuple[str, ...] | None:
@@ -189,12 +226,6 @@ def _dtensor_reduce_groups(
     return tuple(groups)
 
 
-def _normalized_dims(dim: ResolvedDims, ndim: int) -> tuple[int, ...]:
-    """Axes as non-negative indices."""
-    dims = (dim,) if isinstance(dim, int) else tuple(dim)
-    return tuple(d if d >= 0 else ndim + d for d in dims)
-
-
 def _remaining_axes(axis: AxisSpec, dim: ResolvedDims | None) -> AxisSpec:
     if dim is None:
         return AxisSpec()
@@ -204,20 +235,8 @@ def _remaining_axes(axis: AxisSpec, dim: ResolvedDims | None) -> AxisSpec:
     )
 
 
-def _dim_numel(value: torch.Tensor, dim: ResolvedDims | None) -> int:
-    """Number of elements a reduction over ``dim`` collapses per output element."""
-    if dim is None:
-        return value.numel()
-    dims = (dim,) if isinstance(dim, int) else dim
-    return math.prod(value.shape[d] for d in dims)
-
-
 def _amin(value: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
     return value.min() if dim is None else value.amin(dim=dim)
-
-
-def _amax(value: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
-    return value.max() if dim is None else value.amax(dim=dim)
 
 
 def histogram(
@@ -238,77 +257,30 @@ def histogram(
     return out.scatter_add_(0, flat, weights)
 
 
-def _mask_fraction(mask: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
-    """Fraction of True in ``mask``, reduced over ``dim``, without a copy."""
-    # fp64: an fp32 counter stops being exact past 2**24, and one activation of
-    # a 3B model is ~67M elements.
-    total = mask.sum(dim=dim, dtype=_ACC_DTYPE)
-    return total / max(1, _dim_numel(mask, dim))
-
-
-def _assert_order_stat_size(op: str, numel: int, metric_name: str) -> None:
-    if op in ("quantile", "min_median_ratio"):
-        assert numel <= 2**24, (
-            f"Metric '{metric_name}' has {numel} elements, exceeding "
-            "torch.quantile's 2**24-element limit. Quantile and median cannot "
-            "process this input, and gathering sharded weights first may waste memory."
-        )
-    if op == "gini":
-        assert numel <= 2**24, (
-            f"Metric '{metric_name}' has {numel} elements (> 2**24). "
-            "This Gini implementation sorts the full input and is not optimized "
-            "for large tensors, so it may cause CUDA OOM."
+def _check_order_stat_size(stat: StatOpConfig, numel: int) -> None:
+    if (
+        stat.op in ORDER_STAT_OPS
+        and not stat.uses_order_histogram
+        and numel > _ORDER_STAT_LIMIT
+    ):
+        raise ValueError(
+            f"{stat.op} received {numel} elements; the exact sort-based monitoring "
+            f"limit is {_ORDER_STAT_LIMIT} (2**24). Select a smaller capture or "
+            "set use_allgather=false with dim=None or dim='sequence'."
         )
 
 
 def _quantile(value: torch.Tensor, q: float, dim: ResolvedDims | None) -> torch.Tensor:
-    _assert_order_stat_size("quantile", value.numel(), "quantile")
     if value.dtype not in (torch.float32, torch.float64):
         value = value.float()
+    if not value.numel() and isinstance(dim, int) and value.size(dim):
+        # An empty outer dimension produces no quantiles on this shard.
+        return value.select(dim, 0)
     return torch.quantile(value, q, dim=dim)
-
-
-def _centered_residual(value: torch.Tensor, mean: torch.Tensor) -> torch.Tensor:
-    """``value - mean`` as a fresh fp32 tensor, without mutating ``value``."""
-    mean32 = mean.to(torch.float32)
-    if value.dtype == torch.float32:
-        return value - mean32
-    centered = value.to(torch.float32)
-    centered.sub_(mean32)
-    return centered
-
-
-def _central_moments(
-    value: torch.Tensor, dim: ResolvedDims | None, orders: tuple[int, ...]
-) -> tuple[torch.Tensor, ...]:
-    """``E[(x - mean) ** k]`` for every k in ``orders``, from ONE residual."""
-    mean = value.mean(dim=dim, keepdim=dim is not None, dtype=_ACC_DTYPE)
-    centered = _centered_residual(value, mean)
-    count = max(1, _dim_numel(value, dim))
-    return tuple(
-        torch.linalg.vector_norm(centered, ord=order, dim=dim, dtype=_ACC_DTYPE)
-        .pow(order)
-        .div(count)
-        for order in orders
-    )
-
-
-def _safe_std(tensor: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
-    if tensor.numel() <= 1:
-        return torch.zeros((), device=tensor.device, dtype=_ACC_DTYPE)
-    return _central_moments(tensor, dim, (2,))[0].sqrt()
-
-
-def _coefficient_of_variation(
-    tensor: torch.Tensor, dim: ResolvedDims | None
-) -> torch.Tensor:
-    mean = tensor.mean(dim=dim)
-    return _safe_std(tensor, dim) / mean.abs().clamp_min(_EPS)
 
 
 def _gini(tensor: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
     """Gini coefficient over one axis, or over the flattened tensor for None."""
-    _assert_order_stat_size("gini", tensor.numel(), "gini")
     if dim is None:
         moved = tensor.flatten()
     elif isinstance(dim, int):
@@ -325,129 +297,105 @@ def _gini(tensor: torch.Tensor, dim: ResolvedDims | None) -> torch.Tensor:
         return torch.zeros(moved.shape[:-1], device=tensor.device, dtype=torch.float32)
 
     sorted_values = moved.sort(dim=-1).values
-    weights = torch.arange(1, n + 1, device=tensor.device, dtype=torch.float32)
-    denom = n * sorted_values.sum(dim=-1).abs().clamp_min(_EPS)
-    return (2 * (sorted_values * weights).sum(dim=-1) / denom) - (n + 1) / n
+    dtype = torch.promote_types(tensor.dtype, torch.float32)
+    weights = torch.arange(1, n + 1, device=tensor.device, dtype=dtype)
+    # In half precision even n * sum(ones(1024)) overflows.
+    denom = n * sorted_values.sum(dim=-1, dtype=dtype).abs().clamp_min(_EPS)
+    return 2 * (sorted_values * weights).sum(dim=-1) / denom - (n + 1) / n
 
 
-def _threshold_hits(
-    abs_values: torch.Tensor, bar: torch.Tensor, cmp: ThresholdCmp
-) -> torch.Tensor:
-    """Count of |x| beyond ``bar`` in fp64; 0 for an empty local shard."""
-    if abs_values.numel() == 0:
-        return torch.zeros((), device=abs_values.device, dtype=torch.float64)
-    mask = abs_values.gt(bar) if cmp == ThresholdCmp.gt else abs_values.lt(bar)
-    return mask.sum(dtype=torch.float64)
-
-
-def apply_stat_op(
-    value: torch.Tensor, axis: AxisSpec, op: StatOpConfig
-) -> torch.Tensor:
-    """Evaluate one statistic on a plain (rank-local or full) tensor."""
+def _resolve_stat_dims(
+    axis: AxisSpec, op: StatOpConfig, ndim: int
+) -> ResolvedDims | None:
     named = isinstance(op.dim, str) or (
         isinstance(op.dim, (list, tuple))
         and any(isinstance(entry, str) for entry in op.dim)
     )
-    if named and len(axis.names) != value.ndim:
+    if named and len(axis.names) != ndim:
         raise ValueError(
             f"Stat '{op.op}' selects dim {op.dim!r} by axis name, but the "
-            f"tensor is {value.ndim}-D while the configured axes name "
+            f"tensor is {ndim}-D while the configured axes name "
             f"{len(axis.names)} dims ({axis.names}) — a name would land on "
             "the wrong dimension. Fix the source's `axes`, capture fewer "
             "tensor shapes, or use an integer dim."
         )
-    dim = axis.resolve(op.dim)
+    return axis.resolve(op.dim)
+
+
+def _local_reduction(value: torch.Tensor, dim: ResolvedDims | None) -> StatReduction:
+    return StatReduction((value,), dim)
+
+
+def apply_stat_op(
+    value: torch.Tensor,
+    axis: AxisSpec,
+    op: StatOpConfig,
+    *,
+    build_reduction: Callable[[torch.Tensor, ResolvedDims | None], StatReduction]
+    | None = None,
+) -> torch.Tensor:
+    """Evaluate a statistic using reductions over the capture's logical values."""
+    dim = _resolve_stat_dims(axis, op, value.ndim)
     name = op.op
 
+    _check_order_stat_size(op, value.numel())
     if name == StatOpName.ABS:
         return value.abs()
+    if op.uses_order_histogram:
+        if isinstance(dim, int):
+            (result,) = sequence_histogram_stats(value, dim, (op,))
+            return result
+        return build_order_histogram(value).compute(op)
     if name == StatOpName.MEAN:
-        return value.mean(dim=dim, dtype=_ACC_DTYPE)
+        if build_reduction is None:
+            return value.mean(dim=dim, dtype=_ACC_DTYPE)
+        return build_reduction(value, dim).mean()
+
+    reduce = _local_reduction if build_reduction is None else build_reduction
+
+    if name in _RATIO_STATS:
+        mask = _ratio_mask(
+            value, op, mean_absolute=lambda magnitudes: reduce(magnitudes, None).mean()
+        )
+        return reduce(mask, dim).mean(zero_if_empty=True)
+    if name in _COUNT_MASKS:
+        return reduce(_COUNT_MASKS[name](value), dim).sum()
+
+    reduction = reduce(value, dim)
     if name == StatOpName.SUM:
-        return value.sum(dim=dim, dtype=_ACC_DTYPE)
-    if name == StatOpName.MIN:
-        return _amin(value, dim)
-    if name == StatOpName.MAX:
-        return _amax(value, dim)
-    if name == StatOpName.STD:
-        return _safe_std(value, dim)
-    if name == StatOpName.VAR:
-        return _central_moments(value, dim, (2,))[0]
-    if name == StatOpName.ABS_MAX:
-        return _amax(value.abs(), dim)
+        return reduction.sum()
+    if name in _EXTREMA_REDUCE_OPS:
+        (result,) = reduction.extrema(
+            _EXTREMA_REDUCE_OPS[name], absolute=name == StatOpName.ABS_MAX
+        )
+        return result
     if name == StatOpName.RMS:
-        total = torch.linalg.vector_norm(value, ord=2, dim=dim, dtype=_ACC_DTYPE)
-        return (total.square() / max(1, _dim_numel(value, dim))).sqrt()
+        return _rms(reduction)
     if name == StatOpName.NORM:
-        p = 2.0 if op.p is None else op.p
-        return torch.linalg.vector_norm(value, ord=p, dim=dim, dtype=_ACC_DTYPE)
+        return _norm(reduction, p=2.0 if op.p is None else op.p)
     if name == StatOpName.COUNT:
-        count = _dim_numel(value, dim)
-        if dim is None:
-            return torch.tensor(count, device=value.device, dtype=_ACC_DTYPE)
-        dims = _normalized_dims(dim, value.ndim)
-        shape = [s for i, s in enumerate(value.shape) if i not in dims]
-        return torch.full(shape, count, device=value.device, dtype=_ACC_DTYPE)
-    if name == StatOpName.NONZERO_COUNT:
-        return (value != 0).sum(dim=dim, dtype=_ACC_DTYPE)
-    if name == StatOpName.ZERO_RATIO:
-        return _mask_fraction(value == 0, dim)
-    if name == StatOpName.FINITE_RATIO:
-        return _mask_fraction(torch.isfinite(value), dim)
-    if name == StatOpName.NAN_COUNT:
-        return torch.isnan(value).sum(dim=dim, dtype=_ACC_DTYPE)
-    if name == StatOpName.INF_COUNT:
-        return torch.isinf(value).sum(dim=dim, dtype=_ACC_DTYPE)
+        return reduction.combine(_count(row, dim) for row in reduction.rows)
+    if name in _MOMENT_STATS:
+        return _moment_stat(value, reduction, name)
+    if name == StatOpName.ENTROPY:
+        return _entropy(value, reduction)
+    if name == StatOpName.RAW_ENTROPY_NORM:
+        return _raw_entropy_norm(value, reduction)
+    if name == StatOpName.MAX_VIO:
+        return _max_vio(value, reduction)
+    if name in (StatOpName.MAX_MIN, StatOpName.MAX_MIN_RATIO):
+        return _max_min(reduction, ratio=name == StatOpName.MAX_MIN_RATIO)
+
+    if reduction.all_reduce is not None:
+        raise ValueError(
+            f"Stat '{name}' requires an explicit strategy for sharded inputs"
+        )
     if name == StatOpName.QUANTILE:
         return _quantile(value, 0.5 if op.q is None else op.q, dim)
-    if name == StatOpName.KURTOSIS:
-        var, m4 = _central_moments(value, dim, (2, 4))
-        return m4 / var.square().clamp_min(_EPS**2)
-    if name == StatOpName.ACTABS:
-        # Fraction of |x| beyond an absolute threshold (massive activations).
-        if op.threshold is None:
-            raise ValueError("actabs requires a threshold")
-        abs_value = value.abs()
-        mask = (
-            abs_value.gt(op.threshold)
-            if op.cmp == ThresholdCmp.gt
-            else abs_value.lt(op.threshold)
-        )
-        return _mask_fraction(mask, dim)
-    if name == StatOpName.ACTREL:
-        # Fraction of |x| beyond threshold * mean(|x|): outliers relative to
-        # the tensor's own scale. One abs serves both the bar and the
-        # comparison.
-        if op.threshold is None:
-            raise ValueError("actrel requires a threshold")
-        abs_value = value.abs()
-        bar = op.threshold * abs_value.mean(dtype=_ACC_DTYPE)
-        mask = abs_value.gt(bar) if op.cmp == ThresholdCmp.gt else abs_value.lt(bar)
-        return _mask_fraction(mask, dim)
-    if name == StatOpName.ENTROPY:
-        probs = value / value.sum(dim=dim, keepdim=True).clamp_min(_EPS)
-        return -(probs * probs.clamp_min(_EPS).log()).sum(dim=dim)
-    if name == StatOpName.RAW_ENTROPY_NORM:
-        count = _dim_numel(value, dim)
-        entropy = -(value * value.clamp_min(_EPS).log()).sum(dim=dim)
-        return entropy / math.log(count) if count > 1 else entropy
-    if name == StatOpName.MAX_MIN:
-        return _amax(value, dim) - _amin(value, dim)
-    if name == StatOpName.MAX_VIO:
-        mean = value.mean(dim=dim)
-        return (_amax(value, dim) - mean) / mean.clamp_min(1.0)
-    if name == StatOpName.MAX_MIN_RATIO:
-        low = _amin(value, dim)
-        high = _amax(value, dim)
-        return torch.where(low > 0, high / low, torch.full_like(high, float("inf")))
     if name == StatOpName.MIN_MEDIAN_RATIO:
         low = _amin(value, dim)
         median = _quantile(value, 0.5, dim)
         return torch.where(median > 0, low / median, torch.full_like(low, float("inf")))
-    if name == StatOpName.POSITIVE_RATIO:
-        return _mask_fraction(value > 0, dim)
-    if name == StatOpName.CV:
-        return _coefficient_of_variation(value, dim)
     if name == StatOpName.GINI:
         return _gini(value, dim)
     if name == StatOpName.BINCOUNT:
@@ -456,6 +404,114 @@ def apply_stat_op(
         return torch.bincount(value.to(torch.long).flatten()).to(torch.float32)
 
     raise ValueError(f"Unknown monitoring stat op: {name}")
+
+
+def _masked_extrema_input(
+    value: torch.Tensor, token_mask: torch.Tensor, batch_dim: int, op: StatOpName
+) -> torch.Tensor:
+    if not value.numel():
+        return value
+    features = tuple(
+        d for d in range(value.ndim) if d not in (batch_dim, batch_dim + 1)
+    )
+    if features:
+        if op == StatOpName.ABS_MAX:
+            value = torch.linalg.vector_norm(
+                value, ord=math.inf, dim=features, keepdim=True
+            )
+        elif op == StatOpName.MIN:
+            value = value.amin(dim=features, keepdim=True)
+        else:
+            value = value.amax(dim=features, keepdim=True)
+    identity = {
+        StatOpName.MIN: math.inf,
+        StatOpName.MAX: -math.inf,
+        StatOpName.ABS_MAX: 0,
+    }[op]
+    return value.masked_fill(
+        ~_broadcast_token_mask(token_mask, batch_dim, value.ndim), identity
+    )
+
+
+def _masked_sequence_order(
+    value: torch.Tensor, mask: torch.Tensor, batch_dim: int, stat: StatOpConfig
+) -> torch.Tensor:
+    _check_order_stat_size(stat, value.numel())
+    rows = value.movedim((batch_dim, batch_dim + 1), (0, 1))
+    row_stat = replace(stat, dim=0)
+    empty = {StatOpName.GINI: 0.0, StatOpName.MIN_MEDIAN_RATIO: math.inf}.get(
+        StatOpName(stat.op), math.nan
+    )
+    dtype = torch.promote_types(value.dtype, torch.float32)
+    parts = []
+    for row, valid in zip(rows.unbind(), mask.unbind(), strict=True):
+        tokens = row[valid]
+        parts.append(
+            apply_stat_op(tokens, AxisSpec(), row_stat)
+            if tokens.size(0)
+            else row.new_full(row.shape[1:], empty, dtype=dtype)
+        )
+    if not parts:
+        return value.new_empty(
+            value.shape[: batch_dim + 1] + value.shape[batch_dim + 2 :],
+            dtype=dtype,
+        )
+    return torch.stack(parts).movedim(0, batch_dim)
+
+
+def _elements_per_token(shape: tuple[int, ...], batch_dim: int) -> int:
+    return math.prod(shape[:batch_dim] + shape[batch_dim + 2 :])
+
+
+def _empty_stat_value(value: torch.Tensor, op: ReduceOp | None) -> torch.Tensor:
+    identity = {ReduceOp.min: math.inf, ReduceOp.max: -math.inf}.get(op, 0.0)
+    return value.new_full((), identity, dtype=torch.float32)
+
+
+def _token_geometry(
+    axes: AxisSpec,
+    shape: tuple[int, ...],
+    steps: tuple[MetricStepConfig, ...],
+    batch_dim: int | None = None,
+) -> tuple[AxisSpec, tuple[int, ...], tuple[int, ...]]:
+    """Track axes that still index input tokens, independent of local padding."""
+    tokens: tuple[int, ...] = () if batch_dim is None else (batch_dim, batch_dim + 1)
+    for step in steps:
+        stat = step.stat
+        if stat is None or stat.op == StatOpName.ABS:
+            continue
+        if stat.op == StatOpName.BINCOUNT:
+            axes, shape, tokens = AxisSpec(), (stat.minlength or -1,), ()
+        elif stat.dim is None:
+            axes, shape, tokens = AxisSpec(), (), ()
+        else:
+            dim = _resolve_stat_dims(axes, stat, len(shape))
+            assert dim is not None
+            dims = _normalized_dims(dim, len(shape))
+            tokens = tuple(
+                t - sum(d < t for d in dims) for t in tokens if t not in dims
+            )
+            axes = _remaining_axes(axes, dim)
+            shape = tuple(size for d, size in enumerate(shape) if d not in dims)
+    return axes, shape, tokens
+
+
+def is_loss_mean(stage: ReduceStageConfig) -> bool:
+    return stage.group in ("loss", ("loss",)) and stage.op == ReduceOp.mean
+
+
+def _compute_local_stats(
+    value: MetricValue, axes: AxisSpec, steps: tuple[MetricStepConfig, ...]
+) -> torch.Tensor:
+    value = _local_tensor(value)
+    for step in steps:
+        stat = step.stat
+        if stat is None:
+            raise ValueError("Metric step kind='stat' requires a stat config")
+        value = apply_stat_op(value, axes, stat)
+        if stat.dim is not None:
+            axes = _remaining_axes(axes, axes.resolve(stat.dim))
+    return value.float()
 
 
 def _partial_stat_op(
@@ -526,102 +582,20 @@ def _partial_stat_op(
         count = value.numel()
         return entropy / math.log(count) if count > 1 else entropy
 
-    count = torch.tensor(local.numel(), device=local.device, dtype=_ACC_DTYPE)
-
-    if name == StatOpName.COUNT:
-        return reducer.reduce_over_groups(count, groups, ReduceOp.sum)
-    if name in (StatOpName.SUM, StatOpName.MEAN, StatOpName.RMS):
-        total = (
-            torch.linalg.vector_norm(local, ord=2, dtype=_ACC_DTYPE).square()
-            if name == StatOpName.RMS
-            else local.sum(dtype=_ACC_DTYPE)
-        )
-        packed = reducer.reduce_over_groups(
-            torch.stack((total, count)), groups, ReduceOp.sum
-        )
-        global_total, global_count = packed[0], packed[1].clamp_min(1.0)
-        if name == StatOpName.SUM:
-            return global_total.float()
-        if name == StatOpName.MEAN:
-            return (global_total / global_count).float()
-        return (global_total / global_count).sqrt().float()
-    if name in (StatOpName.STD, StatOpName.VAR, StatOpName.KURTOSIS, StatOpName.CV):
-        # Two collectives, not one, and deliberately so. The raw-moment form
-        # (var = Sx2/n - mean**2, and the four-term expansion for the fourth
-        # moment) has every term O(mean**k) while the answer is O(std**k), so a
-        # mean much larger than the spread cancels the result away: measured,
-        # kurtosis flips sign at mean/std ~ 1e4 and std loses 2% at ~1e7, even
-        # accumulating in fp64. Centering fixes it, and centering needs the
-        # GLOBAL mean before the residuals can be summed.
-        packed = reducer.reduce_over_groups(
-            torch.stack((local.sum(dtype=_ACC_DTYPE), count)), groups, ReduceOp.sum
-        )
-        global_count = packed[1].clamp_min(1.0)
-        mean = packed[0] / global_count
-        centered = _centered_residual(local, mean)
-        orders = (2, 4) if name == StatOpName.KURTOSIS else (2,)
-        moments = reducer.reduce_over_groups(
-            torch.stack(
-                [
-                    torch.linalg.vector_norm(centered, ord=k, dtype=_ACC_DTYPE).pow(k)
-                    for k in orders
-                ]
-            ),
+    if name in _SUM_COUNT_STATS:
+        numerator = _stat_numerator(local, op)
+        total, count = reducer.reduce_over_groups(
+            torch.stack((numerator, numerator.new_full((), local.numel()))),
             groups,
             ReduceOp.sum,
-        )
-        var = (moments[0] / global_count).clamp_min(0.0)
-        if name == StatOpName.VAR:
-            return var.float()
-        if name == StatOpName.STD:
-            return var.sqrt().float()
-        if name == StatOpName.CV:
-            return (var.sqrt() / mean.abs().clamp_min(_EPS)).float()
-        m4 = moments[1] / global_count
-        return (m4 / var.square().clamp_min(_EPS**2)).float()
-    if name == StatOpName.NORM:
-        p = 2.0 if op.p is None else float(op.p)
-        if p == 0:
-            local_count = torch.count_nonzero(local).to(_ACC_DTYPE)
-            return reducer.reduce_over_groups(local_count, groups, ReduceOp.sum)
-        if p == float("inf"):
-            # Uneven sharding can leave a rank with an empty local shard.
-            local_value = (
-                local.abs().amax().to(_ACC_DTYPE)
-                if local.numel()
-                else torch.zeros((), device=local.device, dtype=_ACC_DTYPE)
-            )
-            return reducer.reduce_over_groups(local_value, groups, ReduceOp.max)
-        if p == float("-inf"):
-            # min |x|; an empty shard contributes the identity of min.
-            local_value = (
-                local.abs().amin().to(_ACC_DTYPE)
-                if local.numel()
-                else torch.full((), float("inf"), device=local.device, dtype=_ACC_DTYPE)
-            )
-            return reducer.reduce_over_groups(local_value, groups, ReduceOp.min)
-        if p < 0:
-            # vector_norm rejects an empty tensor for a negative order; the
-            # power sum has an identity (0), and |x| == 0 gives inf, as it should.
-            local_power = local.abs().to(_ACC_DTYPE).pow(p).sum()
-        else:
-            local_power = torch.linalg.vector_norm(local, ord=p, dtype=_ACC_DTYPE).pow(
-                p
-            )
-        global_power = reducer.reduce_over_groups(local_power, groups, ReduceOp.sum)
-        return global_power.clamp_min(0.0).pow(1.0 / p)
-    if name in (StatOpName.MIN, StatOpName.MAX, StatOpName.ABS_MAX):
-        if local.numel() == 0:
-            fill = {"min": float("inf"), "max": float("-inf"), "abs_max": 0.0}[name]
-            local_value = torch.full((), fill, device=local.device, dtype=_ACC_DTYPE)
-        else:
-            local_value = apply_stat_op(local, axis, op).to(_ACC_DTYPE)
-        reduce_op = (
-            ReduceOp.max
-            if name in (StatOpName.MAX, StatOpName.ABS_MAX)
-            else ReduceOp.min
-        )
-        return reducer.reduce_over_groups(local_value, groups, reduce_op)
+        ).unbind()
+        if name == StatOpName.SUM:
+            return total.float()
+        mean = total / count.clamp_min(1.0)
+        if name == StatOpName.RMS:
+            return mean.sqrt().float()
+        return mean.float() if name == StatOpName.MEAN else mean
+
     if name in (StatOpName.MAX_MIN, StatOpName.MAX_MIN_RATIO, StatOpName.MAX_VIO):
         local_max = (
             local.max().to(_ACC_DTYPE)
@@ -630,6 +604,7 @@ def _partial_stat_op(
         )
         global_max = reducer.reduce_over_groups(local_max, groups, ReduceOp.max)
         if name == StatOpName.MAX_VIO:
+            count = torch.tensor(local.numel(), device=local.device, dtype=_ACC_DTYPE)
             packed = reducer.reduce_over_groups(
                 torch.stack((local.sum(dtype=_ACC_DTYPE), count)),
                 groups,
@@ -650,17 +625,53 @@ def _partial_stat_op(
             global_max / global_min,
             torch.full_like(global_max, float("inf")),
         ).float()
-    if name in (StatOpName.NAN_COUNT, StatOpName.INF_COUNT, StatOpName.NONZERO_COUNT):
+
+    if name == StatOpName.NORM or name in _MOMENT_STATS:
+        reduction = StatReduction(
+            (local,),
+            None,
+            lambda part, op: reducer.reduce_over_groups(part, groups, op),
+            logical_count=value.numel(),
+        )
+        if name in _MOMENT_STATS:
+            return _moment_stat(local, reduction, name, cv_use_center=True).float()
+        p = 2.0 if op.p is None else float(op.p)
+        if p == float("inf"):
+            # Uneven sharding can leave a rank with an empty local shard.
+            local_value = (
+                local.abs().amax().to(_ACC_DTYPE)
+                if local.numel()
+                else torch.zeros((), device=local.device, dtype=_ACC_DTYPE)
+            )
+            return reducer.reduce_over_groups(local_value, groups, ReduceOp.max)
+        if p == float("-inf"):
+            # min |x|; an empty shard contributes the identity of min.
+            local_value = (
+                local.abs().amin().to(_ACC_DTYPE)
+                if local.numel()
+                else torch.full((), float("inf"), device=local.device, dtype=_ACC_DTYPE)
+            )
+            return reducer.reduce_over_groups(local_value, groups, ReduceOp.min)
+        return _norm(reduction, p=p)
+    if name in (StatOpName.MIN, StatOpName.MAX, StatOpName.ABS_MAX):
+        if local.numel() == 0:
+            fill = {"min": float("inf"), "max": float("-inf"), "abs_max": 0.0}[name]
+            local_value = torch.full((), fill, device=local.device, dtype=_ACC_DTYPE)
+        else:
+            local_value = apply_stat_op(local, axis, op).to(_ACC_DTYPE)
+        reduce_op = (
+            ReduceOp.max
+            if name in (StatOpName.MAX, StatOpName.ABS_MAX)
+            else ReduceOp.min
+        )
+        return reducer.reduce_over_groups(local_value, groups, reduce_op)
+    if name in _COUNT_MASKS:
         return reducer.reduce_over_groups(
             apply_stat_op(local, axis, op), groups, ReduceOp.sum
         )
-    if name == StatOpName.POSITIVE_RATIO:
-        packed = reducer.reduce_over_groups(
-            torch.stack(((local > 0).sum(dtype=_ACC_DTYPE), count)),
-            groups,
-            ReduceOp.sum,
-        )
-        return packed[0] / packed[1].clamp_min(1.0)
+    count = torch.tensor(local.numel(), device=local.device, dtype=_ACC_DTYPE)
+    if name == StatOpName.COUNT:
+        return reducer.reduce_over_groups(count, groups, ReduceOp.sum)
     if name in (StatOpName.ACTABS, StatOpName.ACTREL):
         if op.threshold is None:
             raise ValueError(f"{name} requires a threshold")
@@ -682,17 +693,6 @@ def _partial_stat_op(
             torch.stack((count, hits)), groups, ReduceOp.sum
         )
         return (packed[1] / packed[0].clamp_min(1.0)).float()
-    if name in (StatOpName.FINITE_RATIO, StatOpName.ZERO_RATIO):
-        # An empty local shard has ratio NaN (0/0); its contribution is 0.
-        local_num = (
-            apply_stat_op(local, axis, StatOpConfig(op=name)) * count
-            if local.numel()
-            else torch.zeros((), device=local.device, dtype=_ACC_DTYPE)
-        )
-        packed = reducer.reduce_over_groups(
-            torch.stack((local_num, count)), groups, ReduceOp.sum
-        )
-        return packed[0] / packed[1].clamp_min(1.0)
 
     return None
 
@@ -708,16 +708,9 @@ def apply_post_stats(records: list[MetricRecord]) -> list[MetricRecord]:
     for index, record in enumerate(records):
         if not record.post_stats or record.pending_stages:
             continue
-        value = _local_tensor(record.value)
-        axes = record.post_axes
-        for step in record.post_stats:
-            if step.stat is None:
-                raise ValueError("Metric step kind='stat' requires a stat config")
-            value = apply_stat_op(value, axes, step.stat)
-            if step.stat.dim is not None:
-                axes = _remaining_axes(axes, axes.resolve(step.stat.dim))
+        value = _compute_local_stats(record.value, record.post_axes, record.post_stats)
         records[index] = replace(
-            record, value=value.to(torch.float32), post_stats=(), post_axes=AxisSpec()
+            record, value=value, post_stats=(), post_axes=AxisSpec()
         )
     return records
 
@@ -744,8 +737,7 @@ def _warn_full_tensor_fallback(
     logger.warning(
         "Monitoring metric '%s': stat '%s' (dim=%s) has no shard-local path for "
         "a %s with placements %s, so every capture gathers the full tensor "
-        "(%d elements) on each rank. Drop the metric for sharded tensors, or set "
-        "dtensor_mode='full_tensor' on it to accept the gather explicitly.",
+        "(%d elements) on each rank.",
         metric.name,
         op.op,
         op.dim,
@@ -765,23 +757,404 @@ def _validate_reduce_mode(metric: MetricConfig) -> None:
         )
 
 
+_TERMINAL_REDUCTIONS = _EXTREMA_REDUCE_OPS | dict.fromkeys(
+    (StatOpName.COUNT, *_COUNT_MASKS), ReduceOp.sum
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CPContribution:
+    """A local numerator awaiting a CP sum and optional finalization."""
+
+    # None normalizes by capture weight, which can already include earlier captures.
+    divisor: int | None = 1
+    finish: Callable[[torch.Tensor], torch.Tensor] | None = None
+    # Keep eligible numerators in accumulator precision through the loss reduction.
+    fuse_loss_mean: bool = False
+
+
+@dataclass(slots=True)
+class MetricStats:
+    value: torch.Tensor
+    pending: tuple[ReduceStageConfig, ...] = ()
+    post: tuple[MetricStepConfig, ...] = ()
+    cp_contribution: CPContribution | None = None
+    replica_ranks: frozenset[int] | None = None
+    sum_count: bool = False
+    post_axes: AxisSpec | None = None
+
+
 @dataclass(slots=True)
 class MetricPipeline:
     """Runs one metric's stat steps and distributed reductions over a value."""
 
     metric: MetricConfig
     reducer: ParallelReducer
+    cp_capture: "CPCapture | None" = None
+    source_replica_group: str | None = None
+    token_batch_dim: int | None = None
+    token_mask: torch.Tensor | None = None
+    num_valid_tokens: int | None = None
+    _sequence_prefix: tuple[int, torch.Tensor] | None = field(
+        default=None, init=False, repr=False
+    )
+    _replica_stages: Mapping[ReduceStageConfig, ReduceStageConfig] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        replica_group = (
+            "cp" if self.cp_capture is not None else self.source_replica_group
+        )
+        if replica_group is not None:
+            self._replica_stages = self.reducer.replica_reductions(
+                self.metric.effective_plan().reductions,
+                replica_group=replica_group,
+            )
+
+    def _masked_cp_stat_input(
+        self,
+        value: torch.Tensor,
+        capture: CPCapture,
+        placement: CPShard,
+        batch_dim: int,
+        stat: StatOpConfig,
+    ) -> tuple[torch.Tensor, CPCapture, CPShard]:
+        assert self.token_mask is not None and self.num_valid_tokens is not None
+        count = self.num_valid_tokens * _elements_per_token(
+            placement.logical_shape or value.shape, batch_dim
+        )
+        if stat.op == StatOpName.SUM:
+            total, _ = self._sum_count(value, batch_dim)
+            return total, capture, CPShard(0, logical_shape=(count,))
+        if stat.op in _EXTREMA_REDUCE_OPS and value.is_floating_point():
+            values = (
+                _masked_extrema_input(value, self.token_mask, batch_dim, stat.op)
+                if count
+                else value.new_empty((0,))
+            )
+            return values, capture, CPShard(0, logical_shape=(count,))
+        mask = _broadcast_token_mask(self.token_mask, batch_dim, value.ndim)
+        values, compact = capture.masked_values(value, mask, numel=count)
+        return values, compact, compact.placement
+
+    def _token_loss_stats(
+        self, value: torch.Tensor, axes: AxisSpec, replica_ranks: frozenset[int] | None
+    ) -> MetricStats | None:
+        """Preserve token counts through a loss mean, then apply its consumers."""
+        plan = self.metric.effective_plan()
+        if (
+            not plan.stat_prefix
+            or len(plan.reductions) != 1
+            or not is_loss_mean(plan.reductions[0])
+        ):
+            return None
+        prefix = plan.stat_prefix[:-1]
+        stat = plan.stat_prefix[-1].stat
+        assert stat is not None and self.token_batch_dim is not None
+        post = plan.steps[len(plan.stat_prefix) + 1 :]
+        additive = stat.op == StatOpName.MEAN or stat.op in _RATIO_STATS
+        if not additive and (
+            not post or stat.op in (StatOpName.ABS, StatOpName.BINCOUNT)
+        ):
+            return None
+        dims = None
+        post_axes = AxisSpec()
+        if stat.dim is not None:
+            input_axes, shape, tokens = _token_geometry(
+                axes, value.shape, prefix, self.token_batch_dim
+            )
+            ndim = len(shape)
+            dim = _resolve_stat_dims(input_axes, stat, ndim)
+            assert dim is not None
+            selected = _normalized_dims(dim, ndim)
+            if tuple(sorted(selected)) != tuple(range(ndim)):
+                if len(tokens) != 2 or not set(tokens).issubset(selected):
+                    return None
+                dims = selected
+                post_axes = _remaining_axes(input_axes, dim)
+        _validate_reduce_mode(self.metric)
+        capture = self.cp_capture
+        placement = capture.placement if capture else None
+        mask_dim = self.token_batch_dim if self.token_mask is not None else None
+        if not additive:
+            prefix = plan.stat_prefix
+        first = prefix[0].stat if len(prefix) == 1 else None
+        numerator = None
+        if not additive and dims is None and self.num_valid_tokens == 0:
+            value, placement = value.new_zeros(()), None
+        elif (
+            capture is not None
+            and mask_dim is None
+            and dims is None
+            and stat.op == StatOpName.MEAN
+            and first is not None
+            and first.op == StatOpName.ABS
+            and first.dim is None
+        ):
+            numerator = torch.linalg.vector_norm(value, ord=1, dtype=_ACC_DTYPE)
+        elif prefix:
+            result = self._run_steps(
+                value,
+                axes,
+                steps=prefix,
+                placement=placement,
+                mask_batch_dim=mask_dim,
+                defer_full_tensor=False,
+                copies=replica_ranks,
+                has_following_stat=True,
+            )
+            assert result is not None
+            current, _, placement, mask_dim = result
+            assert isinstance(current, torch.Tensor)
+            value = current
+        if not additive:
+            if placement is not None:
+                assert capture is not None
+                value = capture.materialize(value, placement)
+            pending = self._active_reductions(plan.reductions)
+            self._check_cp_post_shape(value, post_axes, post)
+            return MetricStats(
+                value.float(),
+                pending,
+                post=post,
+                post_axes=post_axes,
+                replica_ranks=self.reducer.cp_result_replicas(pending)
+                if capture
+                else replica_ranks,
+            )
+        if stat.op in _RATIO_STATS:
+            value = _ratio_mask(
+                value,
+                stat,
+                mean_absolute=partial(
+                    self._mean_magnitude, mask_dim, placement is not None
+                ),
+            )
+        total, count = self._sum_count(
+            value,
+            mask_dim,
+            dims=dims,
+            sharded=placement is not None,
+            numerator=numerator,
+        )
+        if dims is not None and placement is not None and placement.dim not in dims:
+            assert capture is not None
+            total = capture.materialize(total, placement.after_reduction(dims))
+            placement = None
+        if capture is not None and placement is None:
+            replica_ranks = self.reducer.group_ranks("cp")
+        parts = torch.stack((total, count.expand_as(total)), dim=-1)
+        if self.num_valid_tokens == 0 or (
+            replica_ranks
+            and len(replica_ranks) > 1
+            and dist.get_rank() != min(replica_ranks)
+        ):
+            parts.zero_()
+        self._check_cp_post_shape(total, post_axes, post)
+        return MetricStats(
+            parts, (LOSS_SUM,), post=post, post_axes=post_axes, sum_count=True
+        )
+
+    def _check_cp_post_shape(
+        self, value: torch.Tensor, axes: AxisSpec, post: tuple[MetricStepConfig, ...]
+    ) -> None:
+        if self.cp_capture is not None and (value.ndim or post):
+            _, shape, _ = _token_geometry(axes, value.shape, post)
+            if math.prod(shape) != 1:
+                raise ValueError(
+                    f"Metric '{self.metric.name}' must reduce CP activations to a scalar."
+                )
+
+    def _sum_count(
+        self,
+        value: torch.Tensor,
+        batch_dim: int | None,
+        *,
+        dims: tuple[int, ...] | None = None,
+        sharded: bool = False,
+        numerator: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if batch_dim is None:
+            total = (
+                value.sum(dim=dims, dtype=_ACC_DTYPE)
+                if numerator is None
+                else numerator
+            )
+            return total, total.new_full((), _dim_numel(value, dims))
+
+        mask = self.token_mask
+        assert mask is not None
+        feature_dims = tuple(
+            d
+            for d in (range(value.ndim) if dims is None else dims)
+            if d not in (batch_dim, batch_dim + 1)
+        )
+        per_token = (
+            value.sum(dim=feature_dims, keepdim=True, dtype=_ACC_DTYPE)
+            if feature_dims
+            else value
+        )
+        total = per_token.masked_fill(
+            ~_broadcast_token_mask(mask, batch_dim, value.ndim), 0
+        ).sum(dim=dims, dtype=_ACC_DTYPE)
+        elements = _dim_numel(value, feature_dims)
+        # The prepared count spans CP. For a shard we need its local contribution.
+        if sharded or self.num_valid_tokens is None:
+            return total, mask.sum(dtype=_ACC_DTYPE) * elements
+        return total, total.new_full((), self.num_valid_tokens * elements)
+
+    def _mean_magnitude(
+        self, batch_dim: int | None, sharded: bool, magnitudes: torch.Tensor
+    ) -> torch.Tensor:
+        total, count = self._sum_count(magnitudes, batch_dim, sharded=sharded)
+        if sharded:
+            assert self.cp_capture is not None
+            total, count = self.cp_capture.reduce_cp(
+                torch.stack((total, count)), ReduceOp.sum
+            ).unbind()
+        return total / count.clamp_min(1)
+
+    def _reduce_masked_token_axes(
+        self,
+        value: torch.Tensor,
+        axes: AxisSpec,
+        stat: StatOpConfig,
+        placement: CPShard | None,
+        batch_dim: int,
+        *,
+        dim: ResolvedDims,
+        drop_empty: bool,
+        computed: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, AxisSpec, CPShard | None]:
+        """Reduce a token axis while retaining each logical row or column."""
+        from torchtitan.callbacks.metrics.cp_stats.steps import apply_cp_stat
+
+        assert self.token_mask is not None
+        dims = _normalized_dims(dim, value.ndim)
+        mask_fill: dict[str, float] = {
+            StatOpName.SUM: 0,
+            StatOpName.MEAN: 0,
+            StatOpName.NORM: math.inf if stat.p is not None and stat.p < 0 else 0,
+            StatOpName.MAX: -math.inf,
+            StatOpName.ABS_MAX: 0,
+            StatOpName.MIN: math.inf,
+        }
+        sequence_order = stat.op in ORDER_STAT_OPS and dims == (batch_dim + 1,)
+        if not sequence_order and stat.op not in mask_fill:
+            raise ValueError(
+                f"Metric '{self.metric.name}': {stat.op} with dim={stat.dim!r} "
+                "does not support reducing a masked batch or sequence axis"
+            )
+        mask = _broadcast_token_mask(self.token_mask, batch_dim, value.ndim)
+        sum_stat = StatOpConfig(op=StatOpName.SUM, dim=dim)
+
+        def reduce_axis(tensor: torch.Tensor, op: StatOpConfig):
+            if placement is None:
+                return apply_stat_op(tensor, axes, op), _remaining_axes(axes, dim), None
+            assert self.cp_capture is not None
+            return apply_cp_stat(
+                tensor, axes, op, self.cp_capture, placement, following_stages=()
+            )
+
+        mean = stat.op == StatOpName.MEAN
+        if computed is not None:
+            result, axes_out, placement_out = computed, _remaining_axes(axes, dim), None
+        elif sequence_order and stat.uses_order_histogram:
+            if placement is not None:
+                assert self.cp_capture is not None
+                result, axes_out, placement_out = apply_cp_stat(
+                    value,
+                    axes,
+                    stat,
+                    self.cp_capture,
+                    placement,
+                    following_stages=(),
+                    token_mask=self.token_mask,
+                    token_batch_dim=batch_dim,
+                )
+            else:
+                (result,) = sequence_histogram_stats(
+                    value, batch_dim + 1, (stat,), token_mask=mask
+                )
+                axes_out, placement_out = _remaining_axes(axes, dim), None
+        elif sequence_order:
+            values, valid = value, self.token_mask
+            placement_out = (
+                placement.after_reduction(dims) if placement is not None else None
+            )
+            if placement is not None and placement.dim in dims:
+                assert self.cp_capture is not None
+                _check_order_stat_size(
+                    stat, self.cp_capture.logical_numel(placement, local_value=value)
+                )
+                values = self.cp_capture.materialize(value, placement)
+                full_mask = self.cp_capture.materialize(mask, placement)
+                valid = full_mask.movedim((batch_dim, batch_dim + 1), (0, 1)).reshape(
+                    values.size(batch_dim), values.size(batch_dim + 1)
+                )
+                placement_out = None
+            result = _masked_sequence_order(values, valid, batch_dim, stat)
+            axes_out = _remaining_axes(axes, dim)
+        else:
+            result, axes_out, placement_out = reduce_axis(
+                value.masked_fill(~mask, mask_fill[stat.op]),
+                sum_stat if mean else replace(stat, dim=dim),
+            )
+        surviving_axes = [
+            axis for axis in (batch_dim, batch_dim + 1) if axis not in dims
+        ]
+        if not mean and not (drop_empty and surviving_axes):
+            return result, axes_out, placement_out
+        feature_dims = tuple(d for d in dims if d not in (batch_dim, batch_dim + 1))
+        shape = value.shape if placement is None else placement.logical_shape
+        # The prepared count spans CP and gives one denominator for both token axes.
+        if (
+            not surviving_axes
+            and self.num_valid_tokens is not None
+            and shape is not None
+        ):
+            count = self.num_valid_tokens * math.prod(shape[d] for d in feature_dims)
+            return result / count, axes_out, placement_out
+
+        # Count in token space. Features broadcast after the reduction.
+        features = math.prod(value.size(d) for d in feature_dims)
+        count, _, _ = reduce_axis(mask if features == 1 else mask * features, sum_stat)
+        if mean:
+            result = result / count
+        # A later statistic must exclude an entirely padded row (or column).
+        if drop_empty and surviving_axes:
+            (axis,) = surviving_axes
+            surviving = axis - sum(d < axis for d in dims)
+            valid = count.reshape(-1).nonzero().flatten()
+            result = result.index_select(surviving, valid)
+            if placement_out is not None and placement_out.logical_shape is not None:
+                shape = list(placement_out.logical_shape)
+                shape[surviving] = valid.numel()
+                placement_out = replace(placement_out, logical_shape=tuple(shape))
+        return result, axes_out, placement_out
+
+    def _reductions_in(
+        self, steps: Iterable[MetricStepConfig]
+    ) -> tuple[ReduceStageConfig, ...]:
+        return self._active_reductions(
+            step.reduce for step in steps if step.reduce is not None
+        )
+
+    def _active_reductions(
+        self, stages: Iterable[ReduceStageConfig]
+    ) -> tuple[ReduceStageConfig, ...]:
+        resolved = self._replica_stages
+        if resolved is None:
+            return tuple(stages)
+        return tuple(
+            active for stage in stages if (active := resolved.get(stage)) is not None
+        )
 
     def collect_leading_reductions(self) -> tuple[ReduceStageConfig, ...]:
-        """Return the reduction stages before the first statistic, if any."""
-        stages = []
-        for step in self.metric.effective_steps():
-            if step.kind != MetricStepKind.reduce:
-                break
-            if step.reduce is None:
-                raise ValueError("Metric step kind='reduce' requires a reduce config")
-            stages.append(step.reduce)
-        return tuple(stages)
+        """Return the rank reductions before the first statistic, if any."""
+        plan = self.metric.effective_plan()
+        return self._active_reductions(plan.reductions[: plan.num_leading_reductions])
 
     def compute_after_reductions(
         self,
@@ -791,9 +1164,8 @@ class MetricPipeline:
         copies: frozenset[int] | None = None,
     ) -> torch.Tensor:
         """Finish a reduce-first metric after its shared leading stages."""
-        remaining = self.metric.effective_steps()[
-            len(self.collect_leading_reductions()) :
-        ]
+        plan = self.metric.effective_plan()
+        remaining = plan.steps[plan.num_leading_reductions :]
         result = self._compute(
             value, axes, defer_full_tensor=False, steps=remaining, copies=copies
         )
@@ -802,6 +1174,8 @@ class MetricPipeline:
 
     def compute(self, value: MetricValue, axes: AxisSpec) -> torch.Tensor:
         """Run every step inline, collectives included."""
+        pending = self._active_reductions(self.metric.effective_plan().reductions)
+        self._guard_double_reduction(value, pending)
         result = self._compute(value, axes, defer_full_tensor=False)
         assert result is not None
         return result
@@ -815,45 +1189,20 @@ class MetricPipeline:
         steps: tuple[MetricStepConfig, ...] | None = None,
         copies: frozenset[int] | None = None,
     ) -> torch.Tensor | None:
-        steps = self.metric.effective_steps() if steps is None else steps
-        self._guard_double_reduction(
-            value, tuple(step.reduce for step in steps if step.reduce is not None)
+        result = self._run_steps(
+            value,
+            axes,
+            defer_full_tensor=defer_full_tensor,
+            steps=self.metric.effective_steps() if steps is None else steps,
+            copies=copies,
+            mask_batch_dim=self.token_batch_dim
+            if self.token_mask is not None
+            else None,
         )
-        current: MetricValue = value
-        current_axes = axes
-        for step in steps:
-            if step.kind == MetricStepKind.stat:
-                stat_result = self._apply_stat_step(
-                    current, current_axes, step, defer_full_tensor=defer_full_tensor
-                )
-                if stat_result is None:
-                    return None
-                current, current_axes = stat_result
-            elif step.kind == MetricStepKind.reduce:
-                if step.reduce is None:
-                    raise ValueError(
-                        "Metric step kind='reduce' requires a reduce config"
-                    )
-                if defer_full_tensor and isinstance(
-                    current, self.reducer.ragged_tensor_types
-                ):
-                    return None
-                local = _local_tensor(
-                    current,
-                    dtype=torch.float32,
-                    shard_stats=self.reducer.shard_stats,
-                )
-                if copies is None:
-                    current = self.reducer.reduce_stage(local, step.reduce)
-                else:
-                    current, copies = self.reducer.reduce_counting_copies(
-                        local, (step.reduce,), copies
-                    )
-            else:
-                raise ValueError(f"Unknown metric pipeline step kind: {step.kind}")
-        # full_tensor when a DTensor survived the pipeline: nothing reduced it,
-        # so to_local() would publish one shard under a whole-tensor tag. A
-        # surviving ragged shard tensor is gathered for the same reason.
+        if result is None:
+            return None
+        current, _, _, _ = result
+        # A surviving sharded value represents a whole-tensor metric.
         if defer_full_tensor and isinstance(current, self.reducer.ragged_tensor_types):
             return None
         return _local_tensor(
@@ -863,6 +1212,359 @@ class MetricPipeline:
             shard_stats=self.reducer.shard_stats,
         )
 
+    def _run_steps(
+        self,
+        value: MetricValue,
+        axes: AxisSpec,
+        *,
+        defer_full_tensor: bool,
+        steps: tuple[MetricStepConfig, ...],
+        copies: frozenset[int] | None,
+        placement: CPShard | None = None,
+        mask_batch_dim: int | None = None,
+        has_following_stat: bool = False,
+    ) -> tuple[MetricValue, AxisSpec, CPShard | None, int | None] | None:
+        capture = self.cp_capture if placement is not None else None
+        current, current_axes = value, axes
+        index = 0
+        if self._sequence_prefix is not None:
+            length, result = self._sequence_prefix
+            prefix = self.metric.effective_plan().stat_prefix[:length]
+            if steps[:length] == prefix:
+                stat = prefix[-1].stat
+                assert stat is not None and isinstance(value, torch.Tensor)
+                dim = _resolve_stat_dims(axes, stat, value.ndim)
+                assert isinstance(dim, int)
+                if mask_batch_dim is None:
+                    current, current_axes = result, _remaining_axes(axes, dim)
+                else:
+                    current, current_axes, placement = self._reduce_masked_token_axes(
+                        value,
+                        axes,
+                        stat,
+                        placement,
+                        mask_batch_dim,
+                        dim=dim,
+                        drop_empty=has_following_stat or length < len(steps),
+                        computed=result,
+                    )
+                    mask_batch_dim = None
+                index = length
+        while index < len(steps):
+            step = steps[index]
+            index += 1
+            if step.kind == MetricStepKind.stat:
+                stat = step.stat
+                assert stat is not None
+                if (
+                    capture is not None
+                    and index == 1
+                    and stat.op == StatOpName.ABS
+                    and stat.dim is None
+                ):
+                    assert isinstance(current, torch.Tensor)
+                    current = capture.absolute_values(current, self.metric)
+                    continue
+                whole_tensor_mask_dim = None
+                if stat.dim is None:
+                    if stat.op != StatOpName.ABS:
+                        whole_tensor_mask_dim, mask_batch_dim = mask_batch_dim, None
+                elif mask_batch_dim is not None and stat.op != StatOpName.ABS:
+                    assert isinstance(current, torch.Tensor)
+                    dim = _resolve_stat_dims(current_axes, stat, current.ndim)
+                    assert dim is not None
+                    batch_dim = mask_batch_dim
+                    if stat.op in _RATIO_STATS:
+                        mean_absolute = partial(
+                            self._mean_magnitude, batch_dim, placement is not None
+                        )
+                        current = _ratio_mask(
+                            current, stat, mean_absolute=mean_absolute
+                        )
+                        stat = StatOpConfig(op=StatOpName.MEAN, dim=dim)
+                    dims = _normalized_dims(dim, current.ndim)
+                    if batch_dim in dims or batch_dim + 1 in dims:
+                        current, current_axes, placement = (
+                            self._reduce_masked_token_axes(
+                                current,
+                                current_axes,
+                                stat,
+                                placement,
+                                batch_dim,
+                                dim=dim,
+                                drop_empty=has_following_stat or index < len(steps),
+                            )
+                        )
+                        mask_batch_dim = None
+                        continue
+                    mask_batch_dim = batch_dim - sum(d < batch_dim for d in dims)
+                if placement is None:
+                    result = self._apply_stat(
+                        current,
+                        current_axes,
+                        stat,
+                        defer_full_tensor=defer_full_tensor,
+                        mask_batch_dim=whole_tensor_mask_dim,
+                    )
+                    if result is None:
+                        return None
+                    current = result
+                    if stat.dim is not None and stat.op != StatOpName.ABS:
+                        current_axes = _remaining_axes(
+                            current_axes, current_axes.resolve(stat.dim)
+                        )
+                    continue
+
+                from torchtitan.callbacks.metrics.cp_stats.steps import (
+                    apply_cp_stat,
+                    resolve_cp_stat,
+                )
+
+                assert capture is not None
+                assert isinstance(current, torch.Tensor)
+                if whole_tensor_mask_dim is not None and not stat.uses_order_histogram:
+                    current, capture, placement = self._masked_cp_stat_input(
+                        current, capture, placement, whole_tensor_mask_dim, stat
+                    )
+                following_stages = ()
+                if stat.op == StatOpName.BINCOUNT and not stat.minlength:
+                    following_stages = self._reductions_in(
+                        takewhile(attrgetter("reduce"), steps[index:])
+                    )
+                stat = resolve_cp_stat(
+                    stat, value=current, axes=current_axes, placement=placement
+                )
+                current, current_axes, placement = apply_cp_stat(
+                    current,
+                    current_axes,
+                    stat,
+                    capture,
+                    placement,
+                    following_stages=following_stages,
+                    token_mask=self.token_mask
+                    if whole_tensor_mask_dim is not None
+                    else None,
+                    token_batch_dim=whole_tensor_mask_dim,
+                )
+            elif step.kind == MetricStepKind.reduce:
+                start = index - 1
+                while index < len(steps) and steps[index].kind == MetricStepKind.reduce:
+                    index += 1
+                stages = self._reductions_in(steps[start:index])
+                if (
+                    self.token_batch_dim is not None
+                    and isinstance(value, torch.Tensor)
+                    and isinstance(current, torch.Tensor)
+                    and current.ndim
+                ):
+                    _, _, token_axes = _token_geometry(
+                        axes, value.shape, steps[:start], self.token_batch_dim
+                    )
+                    replicas = (
+                        self.reducer.group_ranks("cp")
+                        if capture is not None
+                        else copies
+                    )
+                    checks = tuple(
+                        replace(stage, op=ReduceOp.max)
+                        for stage in stages
+                        if (group := self.reducer._resolve_stage(stage)) is not None
+                        and (replicas is None or not group.ranks <= replicas)
+                    )
+                    if not checks and token_axes:
+                        continue
+                    if checks and token_axes:
+                        padded = current.new_tensor(
+                            self.token_mask is not None, dtype=torch.int32
+                        )
+                        if self.reducer.reduce_stages(padded, checks).item():
+                            raise ValueError(
+                                f"Metric '{self.metric.name}': reduce padded batch and sequence axes before a rank reduction"
+                            )
+                if defer_full_tensor and isinstance(
+                    current, self.reducer.ragged_tensor_types
+                ):
+                    return None
+                if placement is not None:
+                    from torchtitan.callbacks.metrics.cp_stats.steps import (
+                        prepare_cp_reduction,
+                    )
+
+                    assert capture is not None and isinstance(current, torch.Tensor)
+                    prepared = prepare_cp_reduction(
+                        current, placement, capture=capture, stages=stages
+                    )
+                    if prepared is None:
+                        current = current.float()
+                        continue
+                    current, placement = prepared
+                mask_batch_dim = None
+                local = _local_tensor(
+                    current,
+                    dtype=torch.float32,
+                    shard_stats=self.reducer.shard_stats,
+                )
+                replica_group = self.source_replica_group
+                if capture is not None:
+                    replica_group = "cp" if placement is None else None
+                if copies is None or replica_group is not None:
+                    current = self.reducer.reduce_stages(
+                        local, stages, replica_group=replica_group
+                    )
+                else:
+                    current, copies = self.reducer.reduce_counting_copies(
+                        local, stages, copies
+                    )
+            else:
+                raise ValueError(f"Unknown metric pipeline step kind: {step.kind}")
+        return current, current_axes, placement, mask_batch_dim
+
+    def _compute_cp_stats(
+        self,
+        value: torch.Tensor,
+        axes: AxisSpec,
+        *,
+        accumulate: bool,
+    ) -> MetricStats:
+        """Execute CP steps and complete or defer the terminal statistic."""
+        from torchtitan.callbacks.metrics.cp_stats.accumulation import defer_cp_stat
+        from torchtitan.callbacks.metrics.cp_stats.steps import (
+            apply_cp_stat,
+            resolve_cp_stat,
+        )
+
+        capture = self.cp_capture
+        assert capture is not None
+        _validate_reduce_mode(self.metric)
+
+        plan = self.metric.effective_plan()
+        configured = plan.reductions
+        reductions = self._active_reductions(configured)
+        pending = () if plan.interleaved else reductions
+        capture_mean = accumulate and plan.capture_op == ReduceOp.mean
+        if capture_mean and capture.logical_weight is None:
+            raise ValueError(f"CP capture {capture.name!r} requires a logical shape")
+        stat_prefix = plan.stat_prefix
+        stat = stat_prefix[-1].stat if stat_prefix and not plan.interleaved else None
+        placement = capture.placement
+        intermediate = plan.steps if plan.interleaved else stat_prefix[:-1]
+        mask_batch_dim = self.token_batch_dim if self.token_mask is not None else None
+        if mask_batch_dim is not None and stat is not None and stat.dim is not None:
+            intermediate, stat = stat_prefix, None
+        numerator = None
+        if (
+            mask_batch_dim is None
+            and accumulate
+            and stat is not None
+            and len(intermediate) == 1
+        ):
+            first = intermediate[0].stat
+            assert first is not None
+            if (
+                first.op == StatOpName.ABS
+                and first.dim is None
+                and stat.op == StatOpName.MEAN
+                and stat.dim is None
+                and value.is_floating_point()
+            ):
+                # The L1 norm sums magnitudes without materializing the abs output.
+                numerator = torch.linalg.vector_norm(value, ord=1, dtype=_ACC_DTYPE)
+                intermediate = ()
+
+        if intermediate:
+            result = self._run_steps(
+                value,
+                axes,
+                defer_full_tensor=False,
+                steps=intermediate,
+                copies=None,
+                placement=placement,
+                mask_batch_dim=mask_batch_dim,
+                has_following_stat=stat is not None,
+            )
+            assert result is not None
+            current, axes, placement, mask_batch_dim = result
+            assert isinstance(current, torch.Tensor)
+            value = current
+
+        if stat is not None:
+            if placement is not None:
+                stat = resolve_cp_stat(
+                    stat, value=value, axes=axes, placement=placement
+                )
+            if (
+                placement is not None
+                and mask_batch_dim is not None
+                and not stat.uses_order_histogram
+            ):
+                assert self.token_mask is not None and self.num_valid_tokens is not None
+                if stat.op == StatOpName.MEAN and accumulate:
+                    numerator, _ = self._sum_count(value, mask_batch_dim)
+                    count = self.num_valid_tokens * _elements_per_token(
+                        placement.logical_shape or value.shape, mask_batch_dim
+                    )
+                    placement = CPShard(0, logical_shape=(count,))
+                else:
+                    value, capture, placement = self._masked_cp_stat_input(
+                        value, capture, placement, mask_batch_dim, stat
+                    )
+            loss_stage = None
+            if accumulate and stat.dim is None and len(configured) == len(pending) == 1:
+                (configured_stage,) = configured
+                (active_stage,) = pending
+                # A composite group can also resolve to loss, so check the configured group.
+                uses_loss_group = configured_stage.group in ("loss", ("loss",))
+                if uses_loss_group and active_stage.op == _TERMINAL_REDUCTIONS.get(
+                    stat.op
+                ):
+                    loss_stage = active_stage
+            if placement is not None and accumulate:
+                # Capture weights refer to the input, even after a feature reduction.
+                assert self.cp_capture is not None
+                deferred = defer_cp_stat(
+                    value,
+                    stat,
+                    self.cp_capture,
+                    placement,
+                    pending=pending,
+                    loss=loss_stage,
+                    capture_mean=capture_mean,
+                    numerator=numerator,
+                )
+                if deferred is not None:
+                    return deferred
+            if capture.empty_tokens and stat.dim is None:
+                value = _empty_stat_value(value, plan.capture_op)
+                placement = None
+            elif placement is None:
+                result = self._apply_stat(
+                    value, axes, stat, mask_batch_dim=mask_batch_dim
+                )
+                assert result is not None
+                value = result
+            else:
+                value, _, placement = apply_cp_stat(
+                    value,
+                    axes,
+                    stat,
+                    capture,
+                    placement,
+                    following_stages=pending,
+                    token_mask=self.token_mask if mask_batch_dim is not None else None,
+                    token_batch_dim=mask_batch_dim,
+                )
+
+        if placement is not None or value.numel() != 1:
+            raise ValueError(
+                f"Metric '{self.metric.name}' must reduce CP activations to a "
+                "scalar. Add a statistic that reduces the remaining axes."
+            )
+        return MetricStats(
+            value.float(),
+            pending,
+            replica_ranks=self.reducer.cp_result_replicas(pending),
+        )
+
     def compute_stats(
         self,
         value: MetricValue,
@@ -870,14 +1572,10 @@ class MetricPipeline:
         *,
         full_value: torch.Tensor | None = None,
         defer_full_tensor: bool = False,
-    ) -> (
-        tuple[
-            torch.Tensor,
-            tuple[ReduceStageConfig, ...],
-            tuple[MetricStepConfig, ...],
-        ]
-        | None
-    ):
+        replica_ranks: frozenset[int] | None = None,
+        accumulate: bool = False,
+        local_histograms: dict[bool, PreparedOrder] | None = None,
+    ) -> MetricStats | None:
         """Run what can run now; return the deferred remainder of the chain.
 
         With ``defer_full_tensor``, return None if a ragged input needs the
@@ -890,28 +1588,129 @@ class MetricPipeline:
           the trailing reductions come back as pending stages. They act on
           the computed scalar, so ``finalize_pending_reductions`` fuses them
           across records — one collective per (group, op) chain.
-        - ``[reduce..., stat...]``: ordinary tensors defer the reductions
-          and post-stats until batch_end, allowing reductions from different
-          records to fuse. Sharded tensors return None.
+        - ``[reduce..., stat...]``: ordinary tensors run the chain at capture
+          time when accumulating, so each capture contributes its final stat.
+          Otherwise the chain is deferred to batch_end to fuse reductions
+          across records. Sharded tensors return None.
         - anything else (a reduce between stats): the fully inline
           ``compute``, nothing deferred.
         """
-        steps = self.metric.effective_steps()
-        numel = value.numel() if isinstance(value, torch.Tensor) else 1
-        for step in steps:
-            if step.stat is None or step.stat.op not in (
-                StatOpName.ABS,
-                StatOpName.QUANTILE,
-                StatOpName.MIN_MEDIAN_RATIO,
-                StatOpName.GINI,
+        plan = self.metric.effective_plan()
+        first = plan.first_stat
+        if (
+            first is not None
+            and first.op in ORDER_STAT_OPS
+            and isinstance(value, torch.Tensor)
+        ):
+            shape = value.shape
+            if self.cp_capture is not None:
+                shape = self.cp_capture.placement.logical_shape
+            if shape is not None:
+                numel = math.prod(shape)
+                if (
+                    self.num_valid_tokens is not None
+                    and self.token_batch_dim is not None
+                    and first.dim is None
+                ):
+                    numel = self.num_valid_tokens * _elements_per_token(
+                        shape, self.token_batch_dim
+                    )
+                _check_order_stat_size(first, numel)
+        if (
+            self.token_batch_dim is not None
+            and type(value) is torch.Tensor
+            and full_value is None
+        ):
+            pooled = self._token_loss_stats(value, axes, replica_ranks)
+            if pooled is not None:
+                return pooled
+        if (
+            self.cp_capture is not None
+            and full_value is None
+            and isinstance(value, torch.Tensor)
+        ):
+            return self._compute_cp_stats(value, axes, accumulate=accumulate)
+
+        steps = plan.steps
+        pending = self._active_reductions(plan.reductions)
+        current_value = full_value if full_value is not None else value
+        if (
+            type(value) is torch.Tensor
+            and full_value is None
+            and not plan.interleaved
+            and not isinstance(value, self.reducer.ragged_tensor_types)
+        ):
+            _validate_reduce_mode(self.metric)
+            stat = plan.stat_prefix[-1].stat if plan.stat_prefix else None
+            order = plan.order_stat
+            if (
+                local_histograms is not None
+                and order is not None
+                and len(plan.stat_prefix) == (2 if plan.order_uses_abs else 1)
+                and order.dim is None
             ):
-                break
-            if step.stat.op != StatOpName.ABS:
-                _assert_order_stat_size(step.stat.op, numel, self.metric.name)
-                break
-        self._guard_double_reduction(
-            value, tuple(step.reduce for step in steps if step.reduce is not None)
-        )
+                if self.token_mask is not None and self.num_valid_tokens == 0:
+                    return MetricStats(
+                        _empty_stat_value(value, plan.capture_op), pending
+                    )
+                absolute = plan.order_uses_abs
+                histogram = local_histograms.get(absolute)
+                if histogram is None:
+                    mask = None
+                    if self.token_mask is not None:
+                        assert self.token_batch_dim is not None
+                        mask = _broadcast_token_mask(
+                            self.token_mask, self.token_batch_dim, value.ndim
+                        )
+                    histogram = build_order_histogram(
+                        value.abs() if absolute else value,
+                        token_mask=mask,
+                    )
+                    local_histograms[absolute] = histogram
+                return MetricStats(histogram.compute(order).float(), pending)
+            if stat is not None and self.token_mask is not None:
+                scalar_stat = stat.dim is None and stat.op != StatOpName.ABS
+                prefix = self._run_steps(
+                    value,
+                    axes,
+                    defer_full_tensor=False,
+                    steps=plan.stat_prefix[:-1] if scalar_stat else plan.stat_prefix,
+                    copies=None,
+                    mask_batch_dim=self.token_batch_dim
+                    if self.token_mask is not None
+                    else None,
+                    has_following_stat=scalar_stat,
+                )
+                assert prefix is not None
+                value, axes, _, mask_batch_dim = prefix
+                assert isinstance(value, torch.Tensor)
+                if not scalar_stat:
+                    return MetricStats(value.float(), pending)
+                if self.num_valid_tokens == 0:
+                    return MetricStats(
+                        _empty_stat_value(value, plan.capture_op), pending
+                    )
+                result = self._apply_stat(
+                    value, axes, stat, mask_batch_dim=mask_batch_dim
+                )
+                assert result is not None
+                return MetricStats(result.float(), pending)
+            if self._sequence_prefix is not None:
+                output = self._run_steps(
+                    current_value,
+                    axes,
+                    steps=plan.stat_prefix,
+                    copies=None,
+                    defer_full_tensor=False,
+                )
+                assert output is not None and isinstance(output[0], torch.Tensor)
+                return MetricStats(output[0].float(), pending)
+            return MetricStats(
+                _compute_local_stats(current_value, axes, plan.stat_prefix), pending
+            )
+
+        sharded = isinstance(value, self.reducer.sharded_tensor_types)
+        self._guard_double_reduction(value, pending)
         if (
             len(steps) == 2
             and isinstance(value, self.reducer.ragged_tensor_types)
@@ -925,13 +1724,9 @@ class MetricPipeline:
         ):
             norms = _partial_stat_op(value, axes, steps[0].stat, self.reducer)
             if norms is not None:
-                return norms.mean(dtype=torch.float32), (), ()
+                return MetricStats(norms.mean(dtype=torch.float32))
 
-        if (
-            steps
-            and steps[0].kind == MetricStepKind.reduce
-            and isinstance(value, self.reducer.sharded_tensor_types)
-        ):
+        if steps and steps[0].kind == MetricStepKind.reduce and sharded:
             if self.metric.reduce.mode != ReduceMode.online:
                 raise ValueError(
                     f"Metric '{self.metric.name}' requests reduce mode "
@@ -941,116 +1736,62 @@ class MetricPipeline:
             assert full_value is None
             return None
 
-        current_value = full_value if full_value is not None else value
-        pending_from = next(
-            (
-                index
-                for index, step in enumerate(steps)
-                if step.kind == MetricStepKind.reduce
-            ),
-            len(steps),
-        )
-        if any(step.kind != MetricStepKind.reduce for step in steps[pending_from:]):
+        if plan.interleaved:
             if self.metric.reduce.mode != ReduceMode.online:
                 raise ValueError(
                     f"Metric '{self.metric.name}' interleaves a stat after a "
                     "reduce; that requires the online collective and cannot "
                     f"run with reduce mode '{self.metric.reduce.mode}'."
                 )
-            prefix = next(
-                (
-                    i
-                    for i, step in enumerate(steps)
-                    if step.kind != MetricStepKind.reduce
-                ),
-                len(steps),
-            )
-            if all(step.kind == MetricStepKind.stat for step in steps[prefix:]):
+            prefix = plan.num_leading_reductions
+            if (
+                not accumulate
+                and prefix == len(plan.reductions)
+                and self.token_batch_dim is None
+            ):
                 # Sharded tensors are routed away above: the copies of their
                 # gathered value must be counted once, which these fused
                 # deferred collectives cannot do.
-                return (
+                return MetricStats(
                     _local_tensor(
                         value,
-                        full_tensor=isinstance(
-                            value, self.reducer.sharded_tensor_types
-                        ),
+                        full_tensor=sharded,
                         dtype=torch.float32,
                         shard_stats=self.reducer.shard_stats,
                     ),
-                    tuple(
-                        step.reduce
-                        for step in steps[:prefix]
-                        if step.reduce is not None
-                    ),
+                    pending,
                     tuple(steps[prefix:]),
                 )
             result = self._compute(
-                current_value, axes, defer_full_tensor=defer_full_tensor
+                current_value,
+                axes,
+                defer_full_tensor=defer_full_tensor,
+                copies=replica_ranks,
             )
-            return (result, (), ()) if result is not None else None
-
-        current: MetricValue = current_value
-        current_axes = axes
-        for step in steps[:pending_from]:
-            stat_result = self._apply_stat_step(
-                current, current_axes, step, defer_full_tensor=defer_full_tensor
-            )
-            if stat_result is None:
-                return None
-            current, current_axes = stat_result
+            return MetricStats(result) if result is not None else None
 
         _validate_reduce_mode(self.metric)
-
-        pending = tuple(
-            step.reduce for step in steps[pending_from:] if step.reduce is not None
+        result = self._compute(
+            current_value,
+            axes,
+            steps=plan.stat_prefix,
+            defer_full_tensor=defer_full_tensor,
+            copies=replica_ranks,
         )
-        if defer_full_tensor and isinstance(current, self.reducer.ragged_tensor_types):
+        if result is None:
             return None
-        return (
-            _local_tensor(
-                current,
-                full_tensor=isinstance(current, self.reducer.sharded_tensor_types),
-                dtype=torch.float32,
-                shard_stats=self.reducer.shard_stats,
-            ),
-            pending,
-            (),
-        )
-
-    # Aliased reduce groups expanded to the mesh axes they span; ``None``
-    # means "every axis" (world). Single mesh axes expand to themselves.
-    # This fork's world mesh names its shard axes "fsdp"/"efsdp" (dp_shard,
-    # cp and tp/ep folded in), so groups spanning data-parallel ranks list
-    # them alongside the upstream names.
-    _GROUP_SHARD_AXES = {
-        "batch": frozenset({"dp_replicate", "dp_shard", "fsdp", "efsdp"}),
-        "dp": frozenset({"dp_replicate", "dp_shard", "fsdp", "efsdp"}),
-        "data": frozenset({"dp_replicate", "dp_shard", "fsdp", "efsdp"}),
-        "loss": frozenset({"dp_replicate", "dp_shard", "cp", "fsdp", "efsdp"}),
-        "fsdp": frozenset({"dp_shard", "cp", "fsdp", "efsdp"}),
-        "sp": frozenset({"tp"}),
-        "sequence": frozenset({"tp"}),
-        "world": None,
-        "global": None,
-    }
+        return MetricStats(result, pending)
 
     def _guard_double_reduction(
         self, value: MetricValue, pending: tuple[ReduceStageConfig, ...]
     ) -> None:
-        """Refuse a sum stage over axes ``partial_stats`` already summed.
-
-        ``partial_stats`` reduces over every shard axis of the DTensor's mesh;
-        a configured ``sum`` stage over an overlapping group would multiply
-        the result by that group's size. mean/max/min over the already-global
-        value are numerically no-ops and stay allowed.
-        """
-        if not pending or not isinstance(value, self.reducer.sharded_tensor_types):
-            return
-        if self.metric.dtensor_mode != DTensorMode.partial_stats:
-            return
-        steps = self.metric.effective_steps()
-        if bool(steps) and steps[0].kind == MetricStepKind.reduce:
+        """Refuse a sum over shard axes already combined by partial_stats."""
+        if (
+            not pending
+            or self.metric.dtensor_mode != DTensorMode.partial_stats
+            or not isinstance(value, self.reducer.sharded_tensor_types)
+            or self.metric.effective_steps()[0].reduce is not None
+        ):
             return
         shard_axes = set(_dtensor_reduce_groups(value, self.reducer.shard_stats) or ())
         if not shard_axes:
@@ -1058,40 +1799,17 @@ class MetricPipeline:
         for stage in pending:
             if stage.op != ReduceOp.sum:
                 continue
-            groups = stage.group if isinstance(stage.group, tuple) else (stage.group,)
-            for group in groups:
-                axes = self._GROUP_SHARD_AXES.get(
-                    group, None if group is None else frozenset({group})
+            group = self.reducer._resolve_stage(stage)
+            if group is not None and any(
+                axis == "world"
+                or shard_axes.intersection(_GROUP_SHARD_AXES.get(axis, (axis,)))
+                for axis in group.axes
+            ):
+                raise ValueError(
+                    f"Metric '{self.metric.name}': partial_stats already combined "
+                    f"shard axes {sorted(shard_axes)}, and sum over group "
+                    f"{stage.group!r} would count the result again."
                 )
-                if axes is None or axes & shard_axes:
-                    raise ValueError(
-                        f"Metric '{self.metric.name}': dtensor_mode="
-                        f"partial_stats already summed over the shard axes "
-                        f"{sorted(shard_axes)}, and the reduce stage over "
-                        f"group {stage.group!r} would sum them again, "
-                        "multiplying the result by the group size. Drop the "
-                        "stage or use dtensor_mode=full_tensor."
-                    )
-
-    def _apply_stat_step(
-        self,
-        value: MetricValue,
-        axes: AxisSpec,
-        step: MetricStepConfig,
-        *,
-        defer_full_tensor: bool = False,
-    ) -> tuple[torch.Tensor, AxisSpec] | None:
-        """Apply one stat step and drop the reduced axes from the spec."""
-        if step.stat is None:
-            raise ValueError("Metric step kind='stat' requires a stat config")
-        result = self._apply_stat(
-            value, axes, step.stat, defer_full_tensor=defer_full_tensor
-        )
-        if result is None:
-            return None
-        if step.stat.dim is None:
-            return result, axes
-        return result, _remaining_axes(axes, axes.resolve(step.stat.dim))
 
     def _apply_stat(
         self,
@@ -1100,17 +1818,12 @@ class MetricPipeline:
         op: StatOpConfig,
         *,
         defer_full_tensor: bool = False,
+        mask_batch_dim: int | None = None,
     ) -> torch.Tensor | None:
-        if not isinstance(value, self.reducer.sharded_tensor_types):
-            return apply_stat_op(_local_tensor(value), axes, op)
-        mode = self.metric.dtensor_mode
-        if (
-            defer_full_tensor
-            and mode == DTensorMode.full_tensor
-            and isinstance(value, self.reducer.ragged_tensor_types)
+        full_tensor = False
+        if self.metric.dtensor_mode == DTensorMode.partial_stats and isinstance(
+            value, self.reducer.sharded_tensor_types
         ):
-            return None
-        if mode == DTensorMode.partial_stats:
             result = _partial_stat_op(value, axes, op, self.reducer)
             if result is not None:
                 return result
@@ -1119,16 +1832,198 @@ class MetricPipeline:
                 value, self.reducer.ragged_tensor_types
             ):
                 return None
-            # Ops the partial path cannot handle (e.g. axis-wise norms) fall
-            # back to the exact full tensor instead of silently reporting
-            # shard-local values under a global tag.
-            mode = DTensorMode.full_tensor
-        return apply_stat_op(
-            _local_tensor(
-                value,
-                full_tensor=mode == DTensorMode.full_tensor,
-                shard_stats=self.reducer.shard_stats,
-            ),
-            axes,
-            op,
+            full_tensor = True
+        local = _local_tensor(
+            value,
+            full_tensor=full_tensor,
+            shard_stats=self.reducer.shard_stats,
         )
+        if mask_batch_dim is not None:
+            assert self.token_mask is not None
+            if op.op in (StatOpName.MEAN, StatOpName.SUM):
+                total, count = self._sum_count(local, mask_batch_dim)
+                return total / count if op.op == StatOpName.MEAN else total
+            if (
+                self.num_valid_tokens
+                and op.op in _EXTREMA_REDUCE_OPS
+                and local.is_floating_point()
+            ):
+                local = _masked_extrema_input(
+                    local, self.token_mask, mask_batch_dim, op.op
+                )
+                return apply_stat_op(local, axes, op)
+            mask = _broadcast_token_mask(self.token_mask, mask_batch_dim, local.ndim)
+            if op.uses_order_histogram:
+                return build_order_histogram(local, token_mask=mask).compute(op)
+            local = local.masked_select(mask)
+        return apply_stat_op(local, axes, op)
+
+
+def _share_local_sequence_stats(
+    value: torch.Tensor,
+    axes: AxisSpec,
+    pipelines: list[MetricPipeline],
+    token_mask: torch.Tensor | None,
+    batch_dim: int | None,
+) -> None:
+    groups: dict[bool, dict[StatOpConfig, list[MetricPipeline]]] = {}
+    for pipeline in pipelines:
+        plan = pipeline.metric.effective_plan()
+        stat = plan.order_stat
+        if stat is not None and stat.dim == "sequence":
+            groups.setdefault(plan.order_uses_abs, {}).setdefault(stat, []).append(
+                pipeline
+            )
+
+    for absolute, compatible in groups.items():
+        if sum(map(len, compatible.values())) < 2:
+            continue
+        dim = _resolve_stat_dims(axes, next(iter(compatible)), value.ndim)
+        assert isinstance(dim, int)
+        mask = None
+        if token_mask is not None:
+            assert batch_dim is not None
+            if dim != batch_dim + 1:
+                continue
+            mask = _broadcast_token_mask(token_mask, batch_dim, value.ndim)
+        results = sequence_histogram_stats(
+            value.abs() if absolute else value, dim, tuple(compatible), token_mask=mask
+        )
+        for consumers, result in zip(compatible.values(), results, strict=True):
+            for pipeline in consumers:
+                pipeline._sequence_prefix = (1 + int(absolute), result)
+
+
+def compute_sample_stats(
+    sample: Sample,
+    *,
+    reducer: ParallelReducer,
+    accumulate: bool,
+) -> tuple[dict[int, MetricStats], float, frozenset[int] | None]:
+    """Evaluate the sample's metrics with shared fallback materialization."""
+    value = sample.value
+    cp_capture = None
+    weight = 1.0
+    token_mask, batch_dim, num_valid_tokens = (
+        sample.token_mask,
+        sample.token_batch_dim,
+        sample.num_valid_tokens,
+    )
+    if isinstance(value, torch.Tensor):
+        if isinstance(value, Float8BlockwiseQTensor):
+            value = _local_tensor(value)
+        value = value.detach()
+        if not value.is_floating_point():
+            value = value.float()
+        if sample.cp_shard is not None:
+            value, cp_capture = CPCapture.from_sample(sample, value, reducer=reducer)
+        weight = float(value.numel())
+        shape: tuple[int, ...] = value.shape
+        if cp_capture is not None:
+            shape = cp_capture.placement.logical_shape or shape
+            if cp_capture.logical_weight is not None:
+                weight = cp_capture.logical_weight
+        if token_mask is not None:
+            assert batch_dim is not None and num_valid_tokens is not None
+            weight = num_valid_tokens * _elements_per_token(shape, batch_dim)
+            if cp_capture is not None:
+                if cp_capture.placement.batch_dim is not None:
+                    token_mask = token_mask[:, : value.size(batch_dim + 1)]
+                cp_capture.logical_weight = weight
+                cp_capture.empty_tokens = weight == 0
+    replica_ranks = None
+    if sample.replica_group is not None:
+        replica_ranks = reducer.group_ranks(sample.replica_group)
+    stats = reducer.shard_stats
+    ragged = isinstance(value, reducer.ragged_tensor_types)
+    source_replica_group = (
+        sample.replica_group
+        if replica_ranks is not None
+        and not isinstance(value, reducer.sharded_tensor_types)
+        else None
+    )
+    pipelines = [
+        MetricPipeline(
+            metric,
+            reducer,
+            cp_capture=cp_capture,
+            source_replica_group=source_replica_group,
+            token_batch_dim=batch_dim,
+            token_mask=token_mask,
+            num_valid_tokens=num_valid_tokens,
+        )
+        for metric in sample.metrics
+    ]
+
+    if (
+        type(value) is torch.Tensor
+        and cp_capture is None
+        and len(pipelines) > 1
+        and "sequence" in sample.axes.names
+    ):
+        _share_local_sequence_stats(
+            value, sample.axes, pipelines, token_mask, batch_dim
+        )
+
+    results: dict[int, MetricStats] = {}
+    # All pipelines below see the same local tensor and token mask.
+    local_histograms: dict[bool, PreparedOrder] = {}
+    deferred = []
+    for index, pipeline in enumerate(pipelines):
+        result = pipeline.compute_stats(
+            value,
+            sample.axes,
+            defer_full_tensor=ragged,
+            replica_ranks=replica_ranks,
+            accumulate=accumulate,
+            local_histograms=local_histograms,
+        )
+        if result is None:
+            deferred.append(index)
+        else:
+            results[index] = result
+    if deferred:
+        assert isinstance(value, torch.Tensor)
+        reduce_first: dict[tuple[ReduceStageConfig, ...], list[int]] = {}
+        other_deferred = []
+        for index in deferred:
+            prefix = pipelines[index].collect_leading_reductions()
+            if prefix:
+                reduce_first.setdefault(prefix, []).append(index)
+            else:
+                other_deferred.append(index)
+        full_value = _local_tensor(
+            value, full_tensor=True, dtype=torch.float32, shard_stats=stats
+        )
+        try:
+            for index in other_deferred:
+                pipeline = pipelines[index]
+                result = pipeline.compute_stats(
+                    value,
+                    sample.axes,
+                    full_value=full_value,
+                    replica_ranks=replica_ranks,
+                    accumulate=accumulate,
+                )
+                assert result is not None
+                results[index] = result
+            # Share each leading reduction within this sample, then
+            # release its full-sized result before the next prefix.
+            copies = reducer.ranks_of(value.device_mesh)
+            if replica_ranks is not None:
+                copies = copies | replica_ranks
+            for prefix, indices in reduce_first.items():
+                reduced, reduced_copies = reducer.reduce_counting_copies(
+                    full_value, prefix, copies
+                )
+                for index in indices:
+                    pipeline = pipelines[index]
+                    results[index] = MetricStats(
+                        pipeline.compute_after_reductions(
+                            reduced, sample.axes, copies=reduced_copies
+                        ),
+                    )
+                del reduced
+        finally:
+            del full_value
+    return results, weight, replica_ranks

@@ -37,6 +37,17 @@ Note the default only triggers on runs with a large scalar volume (e.g. the
 monitoring callbacks with per-layer and per-expert series); a plain run writes
 a few hundred bytes per log call and stays in its first file.
 
+## Activation monitoring under context parallelism
+
+With MLA `a2a_ag`, the KV projection declares the CP layouts for its input,
+output and activation gradients. Monitoring captures the input gradient after
+the latent gather's backward reduction and uses the forward's token geometry
+to exclude CP padding from both forward and backward captures.
+
+MLA and GDN adapters also declare which attention inputs and QKV outputs
+are head-sharded. The monitoring source describes the MTP lookahead window,
+the leading head axis, replicated RoPE caches, and additive expert counts.
+
 ## CUDA cache before optimizer monitoring
 
 On CUDA monitoring steps, unused PyTorch cache is released before optimizer

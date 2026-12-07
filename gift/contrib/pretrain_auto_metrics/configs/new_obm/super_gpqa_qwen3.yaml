@@ -1,0 +1,46 @@
+---
+run_name: super_gpqa_qwen3
+exp_name: super_gpqa_qwen3
+user: user
+
+tensorboard_path: /home/jovyan/${user}/tensorboard_test/${exp_name}
+max_seq_len: 32768
+
+autometrics:
+  globals:
+    delete_converted_hf: false
+    full_metrics_recalculate: false
+
+  router:
+    host: 0.0.0.0
+
+  convertation:
+    mappers:
+      - map_gigafsdp_to_hf_safetensor
+    input_tp_size: 1
+
+  preparation:
+    skip: true
+
+  inference:
+    tp: 1
+    dp: 8
+    reasoning-parser: qwen3
+
+  obm_proxy:
+    chat-template-kwargs:
+      enable_thinking: false
+
+  model_info:
+    model_class: sft
+    size: lite
+    username: ${user}
+
+  evaluators:
+    new_obm:
+      obm_config: openai
+      n-threads: 16
+      all:
+        tasks:
+          - super_gpqa
+        n_workers: 1

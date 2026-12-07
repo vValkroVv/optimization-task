@@ -17,6 +17,8 @@ from torch.distributed.fsdp._fully_shard import _fsdp_param_group as native_para
 from torch.distributed.pipelining import schedules as pp_schedules
 from torch.distributed.tensor import DTensor, Shard
 
+from tests.utils import make_loss_metadata
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components import loss as loss_module
 from torchtitan.components.loss import ChunkedCELoss, IGNORE_INDEX, MTPLoss
 from torchtitan.config import ParallelismConfig
@@ -68,13 +70,19 @@ def _loss(
     ).build()
 
 
-def _batch_metadata(labels: torch.Tensor) -> BatchMetadata:
-    positions = torch.arange(labels.shape[1], device=labels.device)
-    # Leave valid targets at depth 10 even with a document break.
-    document_length = labels.shape[1] - 7
-    return BatchMetadata(
-        positions=positions.remainder(document_length).expand_as(labels),
-        pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1) + 1,
+def _batch_metadata(
+    labels: torch.Tensor, depth: int, *, document_aware: bool = False
+) -> BatchMetadata:
+    positions = None
+    if document_aware:
+        positions = torch.arange(labels.shape[1], device=labels.device)
+        positions = positions.remainder(labels.shape[1] - 7).expand_as(labels)
+    return make_loss_metadata(
+        labels,
+        counts=labels.ne(IGNORE_INDEX).sum(-1) + 1,
+        mtp_targets=tuple(
+            shift_mtp_labels(labels, h, positions) for h in range(1, depth + 1)
+        ),
     )
 
 
@@ -200,7 +208,7 @@ def test_native_fsdp2_cuda_ce_and_reduce_scatter_input(
     labels = torch.randint(vocab, (2, 2, seq_len), generator=generator).to(device)
     labels[..., -2:] = IGNORE_INDEX
     labels[1, 0, ::2] = IGNORE_INDEX
-    metadata = [_batch_metadata(y) if loss_weights else None for y in labels]
+    metadata = [_batch_metadata(y, len(loss_weights)) for y in labels]
     policy = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16, reduce_dtype=torch.float32
     )
@@ -280,7 +288,6 @@ def test_native_fsdp2_cuda_ce_and_reduce_scatter_input(
             inputs, tokens, labels, metadata, strict=True
         ):
             assert mb_metadata is not None
-            assert mb_metadata.pre_shift_target_counts is not None
             hidden = mb_inputs + F.embedding(mb_tokens, lookup.to(torch.bfloat16))
             targets = torch.stack(
                 [mb_labels]
@@ -290,7 +297,7 @@ def test_native_fsdp2_cuda_ce_and_reduce_scatter_input(
                 ]
             )
             counts = targets.ne(IGNORE_INDEX).sum(-1).clamp_min(1)
-            counts[0] = mb_metadata.pre_shift_target_counts
+            counts[0] = mb_labels.ne(IGNORE_INDEX).sum(-1) + 1
             mb_losses = hidden.new_zeros((num_heads,), dtype=torch.float32)
             for h, y in zip(
                 hidden.chunk(_NUM_CHUNKS, dim=2),
@@ -570,23 +577,21 @@ def _run_gfsdp_pipeline(
                 if fallback
                 else nullcontext()
             ):
-                if loss_weights:
-                    targets = list(labels.split(1))
-                    schedule.step(
-                        arg_mbs=[(x,) if 0 in indices else () for x in inputs.split(1)],
-                        kwarg_mbs=[
-                            {"batch_metadata": _batch_metadata(y)} for y in targets
-                        ],
-                        target_mbs=targets if loss_stage is not None else None,
-                        losses=losses,
-                        loss_kwargs={"document_aware_loss": True},
-                        return_outputs=False,
-                    )
-                else:
-                    args = (inputs,) if 0 in indices else ()
-                    schedule.step(
-                        *args, target=labels, losses=losses, return_outputs=False
-                    )
+                targets = list(labels.split(1))
+                schedule.step(
+                    arg_mbs=[(x,) if 0 in indices else () for x in inputs.split(1)],
+                    kwarg_mbs=[
+                        {
+                            "batch_metadata": _batch_metadata(
+                                y, len(loss_weights), document_aware=True
+                            )
+                        }
+                        for y in targets
+                    ],
+                    target_mbs=targets if loss_stage is not None else None,
+                    losses=losses,
+                    return_outputs=False,
+                )
             hidden_grads = []
             if loss_stage is not None:
                 hidden_grads = [
@@ -692,3 +697,98 @@ def test_gfsdp2_interleaved_head_accumulates_until_reduce_grad(
             torch.testing.assert_close(
                 actual.updates, expected.updates, rtol=2e-2, atol=2e-5
             )
+
+
+def test_packed_cp_mtp_weights_across_row_and_rank_boundaries(nccl_cuda):
+    from types import SimpleNamespace
+
+    from torchtitan.components.batch import prepare_decoder_batch
+    from torchtitan.config import CPConfig
+    from torchtitan.models.common.attention import AttentionMaskKind, MaskType
+
+    device, world = nccl_cuda
+    cp = init_device_mesh("cuda", (world // 2, 2), mesh_dim_names=("pair", "cp"))["cp"]
+    rows, seq, heads, vocab = 3, 11, 3, 67
+    generator = torch.Generator().manual_seed(151)
+    activations = torch.randn(heads, rows, seq, _WIDTH, generator=generator).to(
+        device, torch.bfloat16
+    )
+    labels = torch.randint(vocab, (rows, seq), generator=generator).to(device)
+    valid = torch.arange(seq)[None, :] < torch.tensor([11, 9, 7])[:, None]
+    labels.masked_fill_(~valid.to(device), IGNORE_INDEX)
+    labels[:, 1:3] = IGNORE_INDEX
+    positions = torch.arange(seq).remainder(6).repeat(rows, 1)
+    inputs = {
+        "input": torch.ones_like(labels),
+        "positions": positions,
+        "token_mask": valid,
+        "token_labels_mask": labels.ne(IGNORE_INDEX),
+        "pre_shift_target_counts": labels.ne(IGNORE_INDEX).sum(-1) + 1,
+    }
+    model = SimpleNamespace(
+        training=True,
+        _num_mtp_heads=2,
+        _needs_token_labels_mask=True,
+        _needs_mtp_horizons=True,
+        _requires_embedding_token_mask=False,
+        attention_config=SimpleNamespace(
+            mask_type=MaskType.BLOCK_CAUSAL,
+            attention_mask_kind=AttentionMaskKind.VARLEN,
+        ),
+    )
+    weight = (
+        torch.randn(vocab, _WIDTH, generator=generator).to(device, torch.bfloat16)
+        * 0.125
+    )
+
+    def run(sharded, optimized):
+        setting = CPConfig(
+            degree=2 if sharded else 1, attention_mode="a2a", load_balancer=None
+        )
+        dims = SimpleNamespace(
+            cp_enabled=sharded, cp=setting.degree, get_mesh=lambda _: cp
+        )
+        _, targets, _, kwargs = prepare_decoder_batch(
+            inputs,
+            labels,
+            [model],
+            parallel_dims=dims,
+            parallelism=ParallelismConfig(context_parallel=setting),
+            needs_hidden_z_weights=False,
+            needs_final_hidden_z_weights=False,
+            sft_mode=True,
+            pad_token_id=0,
+        )
+        metadata = kwargs["batch_metadata"]
+        hidden = activations
+        if sharded:
+            shard = metadata.sequence_shard
+            flat = F.pad(activations.flatten(1, 2), (0, 0, 0, 1))
+            hidden = flat[:, shard.offset : shard.offset + shard.length].unsqueeze(1)
+        hidden = hidden.detach().requires_grad_()
+        head = _head(vocab, 30.0).to(device, torch.bfloat16)
+        with torch.no_grad():
+            head.weight.copy_(weight)
+        criterion = MTPLoss.Config(
+            use_cuda_ce=optimized, num_chunks=3, loss_weights=[0.35, 0.12]
+        ).build()
+        criterion.set_lm_head(head)
+        loss = criterion(hidden, targets, batch_metadata=metadata)
+        loss.backward()
+        assert criterion._cuda_ce_logged is optimized
+        return loss.detach(), hidden.grad, head.weight.grad.float()
+
+    full_loss, full_hidden, full_weight = run(False, False)
+    native = run(True, False)
+    optimized = run(True, True)
+    for actual, expected in zip(optimized, native, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-4)
+    loss, hidden, grad_weight = optimized
+    dist.all_reduce(loss, group=cp.get_group())
+    dist.all_reduce(grad_weight, group=cp.get_group())
+    wanted = F.pad(full_hidden.flatten(1, 2), (0, 0, 0, 1)).chunk(2, dim=1)[
+        cp.get_local_rank()
+    ]
+    torch.testing.assert_close(hidden.squeeze(1), wanted, rtol=2e-2, atol=2e-4)
+    torch.testing.assert_close(loss, full_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(grad_weight, full_weight, rtol=2e-2, atol=2e-3)

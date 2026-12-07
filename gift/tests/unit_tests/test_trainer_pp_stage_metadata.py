@@ -54,6 +54,7 @@ def test_trainer_init_keeps_mtp_head_count_after_real_pipeline_split(
     pp_mesh = SimpleNamespace(get_local_rank=lambda: pp_rank, size=lambda: 2)
     parallel_dims = SimpleNamespace(
         dp_enabled=False,
+        cp_enabled=False,
         pp_enabled=True,
         ep_enabled=False,
         get_mesh=lambda name: pp_mesh,
@@ -74,7 +75,7 @@ def test_trainer_init_keeps_mtp_head_count_after_real_pipeline_split(
             assert len(model_parts) == 1
             part = model_parts[0]
             assert isinstance(part, Decoder)
-            assert part._num_loss_heads == 3
+            assert part._num_mtp_heads == 2
             if pp_rank == 0:
                 assert part.lm_head is None
             else:

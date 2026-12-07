@@ -64,6 +64,9 @@ class MoE(Module):
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = MoEConfig
 
+    sequence_aux_loss = staticmethod(sequence_aux_loss)
+    router_z_loss = staticmethod(router_z_loss)
+
     def __init__(self, config: Config):
         super().__init__()
 
@@ -235,12 +238,13 @@ class MoE(Module):
             out_BLD = out_BLD + shared_out_BLD
 
         if self.training and self.router_aux_loss_coef > 0.0:
-            aux = sequence_aux_loss(
+            aux = self.sequence_aux_loss(
                 scores_BLE,
-                token_mask=balance_mask,
                 top_k=self.router.top_k,
                 score_func=self.router.score_func,
                 coef=self.router_aux_loss_coef,
+                token_mask=balance_mask,
+                sequence_shape=batch_metadata.sequence_shape,
             )
             out_BLD = AddAuxiliaryLoss.apply(
                 out_BLD,
@@ -248,10 +252,11 @@ class MoE(Module):
                 *aux_loss_args(self, "router_aux_loss"),
             )
         if self.training and self.router_z_loss_coef > 0.0:
-            z = router_z_loss(
+            z = self.router_z_loss(
                 logits_BLE,
                 coef=self.router_z_loss_coef,
                 token_mask=balance_mask,
+                sequence_shape=batch_metadata.sequence_shape,
             )
             out_BLD = AddAuxiliaryLoss.apply(
                 out_BLD,

@@ -47,14 +47,15 @@ def test_mtp_first_input_norm_forward_and_backward(postnorm):
     model.config.mtp.draft_input_postnorm = postnorm
     h = torch.randn(2, 8, 64, requires_grad=True)
     embeds = torch.randn_like(h, requires_grad=True)
-    result = model._forward_mtp(h, embeds, None, batch_metadata=BatchMetadata())
+    metadata = make_batch_metadata(h, num_mtp_heads=1)
+    result = model._forward_mtp(h, embeds, None, batch_metadata=metadata)
     main = model.norm(h)
     heads = model.mtp(
         main if postnorm else h,
         embeds,
         model.freqs_cis,
         None,
-        batch_metadata=make_batch_metadata(main if postnorm else h),
+        batch_metadata=metadata,
     )
     expected = torch.cat((main.unsqueeze(0), heads))
     torch.testing.assert_close(result, expected, rtol=0, atol=0)

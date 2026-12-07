@@ -7,8 +7,8 @@ sandwich-norm block that all current decoder models build on.
 """
 
 import torch
-
 from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.models.common.regularization import hidden_z_loss_sequence
 
 from typing import TypeAlias
 
@@ -84,10 +84,6 @@ class ResidualTransformerBlock(TransformerBlock):
             self.feed_forward = config.feed_forward.build()
             self.moe = None
 
-        from torchtitan.models.common.regularization import bind_hidden_token_mask
-
-        bind_hidden_token_mask(self, own_spec=config.hidden_z_loss)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -97,29 +93,32 @@ class ResidualTransformerBlock(TransformerBlock):
         batch_metadata: BatchMetadata,
         expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        attn_out = self.attention(
-            self.attention_norm(x),
-            rope_cache,
-            attention_masks,
-            batch_metadata.positions,
-        )
-        if self.post_attn_norm is not None:
-            attn_out = self.post_attn_norm(attn_out)
-        if self.attn_residual_scale is not None:
-            attn_out = self.attn_residual_scale(attn_out)
-        x = x + attn_out
-
-        ffn_in = self.ffn_norm(x)
-        if self.moe_enabled:
-            ffn_out = self.moe(
-                ffn_in, batch_metadata=batch_metadata, expert_indices=expert_indices
+        with hidden_z_loss_sequence(batch_metadata):
+            attn_out = self.attention(
+                self.attention_norm(x),
+                rope_cache,
+                attention_masks,
+                batch_metadata.positions,
             )
-        else:
-            if expert_indices is not None:
-                raise ValueError("Cannot replay routes on a dense layer")
-            ffn_out = self.feed_forward(ffn_in)
-        if self.post_ffn_norm is not None:
-            ffn_out = self.post_ffn_norm(ffn_out)
-        if self.ffn_residual_scale is not None:
-            ffn_out = self.ffn_residual_scale(ffn_out)
-        return x + ffn_out
+            if self.post_attn_norm is not None:
+                attn_out = self.post_attn_norm(attn_out)
+            if self.attn_residual_scale is not None:
+                attn_out = self.attn_residual_scale(attn_out)
+            x = x + attn_out
+
+            ffn_in = self.ffn_norm(x)
+            if self.moe_enabled:
+                ffn_out = self.moe(
+                    ffn_in,
+                    batch_metadata=batch_metadata,
+                    expert_indices=expert_indices,
+                )
+            else:
+                if expert_indices is not None:
+                    raise ValueError("Cannot replay routes on a dense layer")
+                ffn_out = self.feed_forward(ffn_in)
+            if self.post_ffn_norm is not None:
+                ffn_out = self.post_ffn_norm(ffn_out)
+            if self.ffn_residual_scale is not None:
+                ffn_out = self.ffn_residual_scale(ffn_out)
+            return x + ffn_out

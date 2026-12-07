@@ -203,6 +203,7 @@ LMMS_EVAL_DEFAULT_VENV_PYTHON = "/home/user/lmms_eval/bin/python"
 LMMS_EVAL_DEFAULT_VERSION_FILE = "/home/user/lmms_eval_version.txt"
 LMMS_EVAL_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 50
 DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 128
+WIDESEARCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE = 8
 LM_EVAL_PROCESS_RESULTS_WORKERS_DEFAULT = 16
 LM_EVAL_PROCESS_RESULTS_WORKERS_TASKS = {
     "bigcodebench",
@@ -479,6 +480,7 @@ RouterPolicy = Literal[
     "round_robin",
     "cache_aware",
     "power_of_two",
+    "least_tokens",
     "bucket",
     "manual",
     "consistent_hashing",
@@ -745,7 +747,9 @@ class SglangInferenceConfig(InferenceConfig):
         validation_alias=AliasChoices("tokenizer-path", "tokenizer_path"),
         serialization_alias="tokenizer-path",
     )
-    gated_norm_impl: Literal["native", "torch_compile", "triton"] | None = Field(
+    gated_norm_impl: (
+        Literal["native", "torch_compile", "triton", "triton_fused"] | None
+    ) = Field(
         default=None,
         validation_alias=AliasChoices("gated-norm-impl", "gated_norm_impl"),
         serialization_alias="gated-norm-impl",
@@ -4816,6 +4820,8 @@ class WideSearchEvaluatorConfig(MetricsEvaluatorConfig):
     search_backend: Literal["gateway"] = "gateway"
     gw_base: str | None = Field(default=None, min_length=1)
     gw_api_key: str = "env:WIDESEARCH_GW_KEY"
+    gw_rps: float = Field(default=2.0, gt=0, allow_inf_nan=False)
+    gw_num_retries: int = Field(default=10, ge=1, strict=True)
     gw_verify_ssl: bool = True
     ca_bundle: str | None = Field(default=None, min_length=1, exclude=True)
     web_fetch_proxy_file: str | None = Field(default=None, min_length=1)
@@ -4868,22 +4874,16 @@ class WideSearchEvaluatorConfig(MetricsEvaluatorConfig):
         self.base_url = f"{base_url}/v1"
         if self.thread_num is None:
             self.thread_num = (
-                inference_instances * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+                inference_instances * WIDESEARCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
             )
-
-    def apply_scoring_defaults(
-        self, *, inference_instances: int, base_url: str
-    ) -> None:
-        self.judge_api_base = f"{base_url}/v1"
 
     def result_identity(self) -> dict[str, Any]:
         identity = self.model_dump(
             exclude={
-                "model": {"timeout", "num_retries", "name", "api_base", "api_key"},
-                "judge": {"timeout", "num_retries", "api_base", "api_key"},
+                "model": {"timeout", "num_retries"},
+                "judge": {"timeout", "num_retries"},
                 **dict.fromkeys(
                     (
-                        "dataset_dir",
                         "base_url",
                         "judge_api_base",
                         "thread_num",
@@ -4892,16 +4892,9 @@ class WideSearchEvaluatorConfig(MetricsEvaluatorConfig):
                         "gw_base",
                         "gw_api_key",
                         "web_fetch_proxy_file",
-                        "gw_timeout",
                         "gw_num_retries",
                         "gw_rps",
                         "gw_verify_ssl",
-                        "live_search_timeout",
-                        "fetch_timeout",
-                        "relay_timeout",
-                        "relay_num_retries",
-                        "checkpoint_path",
-                        "out_dir",
                     ),
                     True,
                 ),

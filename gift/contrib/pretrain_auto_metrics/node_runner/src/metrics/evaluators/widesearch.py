@@ -46,13 +46,6 @@ class WideSearchEvaluator(ScoringMetricsEvaluator):
     def offered_load(self) -> int:
         return self.autometric_runs_config.thread_num or 1
 
-    def apply_scoring_defaults(
-        self, *, inference_instances: int, base_url: str
-    ) -> None:
-        self.autometric_runs_config.apply_scoring_defaults(
-            inference_instances=inference_instances, base_url=base_url
-        )
-
     def setup(
         self,
         autometric_runs_config: MetricsEvaluatorConfig,

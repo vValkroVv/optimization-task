@@ -260,10 +260,10 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
                     )
                 )
             elif task == "ifbench_32":
-                headline = f"{prefix}/pass@8_prompt_level_loose_acc.all_responses"
+                headline = f"{prefix}/pass@16_prompt_level_loose_acc.all_responses"
                 groups.append(
                     SubmetricGroup(
-                        key=f"{prefix}/mean_8",
+                        key=f"{prefix}/pass@16",
                         members=[key for key in members if key != headline],
                         value=headline,
                     )
@@ -497,6 +497,19 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
         ):
             return
 
+        submetric_groups = self._submetric_groups(processed_metrics)
+        processed_metrics = dict(processed_metrics)
+        for key, value in list(processed_metrics.items()):
+            if not key.startswith("ifbench_32/"):
+                continue
+            prefix, metric = key.rsplit("/", 1)
+            if metric == "pass@8_prompt_level_loose_acc.all_responses":
+                processed_metrics[f"{prefix}/pass@8"] = value
+            elif metric == "pass@1_prompt_level_loose_acc.all_responses":
+                # Like pass@8, mean@8 averages over random eight-response subsets.
+                # Their expected fraction of successes equals c/n (pass@1).
+                processed_metrics[f"{prefix}/mean@8"] = value
+
         JD.send_evaluator_metrics(
             hf_checkpoint_path=self.hf_checkpoint_path,
             metrics_dir=self.metrics_dir,
@@ -505,5 +518,5 @@ class LmEvalEvaluator(LmEvalMetricsAggregationMixin, LmEvalMetricsFilter):
             shooter_version=JD.get_shooter_version(self.SHOOTER_VERSION_FILE),
             model_info=self.model_info,
             extra_body=self.cache_s3_paths,
-            submetric_groups=self._submetric_groups(processed_metrics),
+            submetric_groups=submetric_groups,
         )

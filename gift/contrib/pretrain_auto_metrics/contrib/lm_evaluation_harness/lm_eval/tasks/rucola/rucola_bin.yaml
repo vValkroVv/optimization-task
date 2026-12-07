@@ -11,9 +11,16 @@ doc_to_text: "Твоя задача - определить, является л�
 doc_to_choice: ['Да','Нет']
 doc_to_target: acceptable
 
+process_results: !function utils.process_results_binary
 metric_list:
   - metric: acc
     aggregation: mean
+    higher_is_better: true
+  - metric: mcc
+    aggregation: matthews_corrcoef
+    higher_is_better: true
+  - metric: auroc
+    aggregation: !function utils.auroc
     higher_is_better: true
 
 metadata:

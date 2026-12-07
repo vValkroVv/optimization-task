@@ -21,19 +21,21 @@ from torchtitan.components.dataloader import (
     build_replicated_dataloader,
 )
 from torchtitan.components.aux_loss import AuxLossTracker
-from torchtitan.components.loss import BaseLoss, ChunkedCELoss, MSELoss, MTPLoss
+from torchtitan.components.loss import BaseLoss, ChunkedCELoss, MSELoss
 from torchtitan.components.batch import (
     prepare_decoder_batch,
     prepare_pipeline_inputs,
     split_pipeline_batch,
 )
 from torchtitan.components.sft_state import preserve_sft_validation_state
+from torchtitan.models.common.decoder_blocks import Decoder
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.tokenizer import BaseTokenizer
 from torchtitan.config import Configurable, ParallelismConfig
 from torchtitan.distributed import ParallelDims, utils as dist_utils
 from torchtitan.distributed.data_world import DataWorld
 from torchtitan.observability import structured_logger as sl
+from torchtitan.protocols.batch import BatchMetadata
 from torchtitan.tools import utils
 from torchtitan.tools.logging import logger
 
@@ -125,6 +127,7 @@ class Validator(BaseValidator):
         self.tokenizer = tokenizer
         self.parallel_dims = parallel_dims
         self.loss_fn = loss_fn
+        self._batch_pad_token_id = config.dataloader.pad_token_id
         self._builtin_loss = loss_fn if isinstance(loss_fn, BaseLoss) else None
         self.dl_config = config.dataloader._copy(infinite=config.steps != -1)
         self.dp_world_size = dp_world_size
@@ -152,7 +155,9 @@ class Validator(BaseValidator):
         input_dict: dict[str, torch.Tensor],
         labels: torch.Tensor,
         model_parts: list[nn.Module],
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, Any]]:
+    ) -> tuple[
+        torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor], dict[str, Any]
+    ]:
         """
         Post-processing hook after data loading and before model forward pass.
 
@@ -184,14 +189,29 @@ class Validator(BaseValidator):
             pipeline parallelism: extra_kwargs are forwarded to all pipeline stages,
             while extra_inputs are only available to the first stage.
         """
+        if isinstance(self.loss_fn, MSELoss) and not isinstance(
+            model_parts[0], Decoder
+        ):
+            if self.parallel_dims.cp_enabled or self.parallel_dims.pp_enabled:
+                raise ValueError("Non-decoder MSE validation requires CP=1 and PP=1")
+            return input_dict["input"], labels, {}, {}
         return prepare_decoder_batch(
             input_dict,
             labels,
             model_parts,
             parallel_dims=self.parallel_dims,
             parallelism=self.parallelism,
-            device=labels.device,
+            needs_hidden_z_weights=(
+                self.aux_loss is not None and self.aux_loss.needs_hidden_z_weights
+            ),
+            needs_final_hidden_z_weights=(
+                self.aux_loss is not None and self.aux_loss.needs_final_hidden_z_weights
+            ),
+            needs_cp_full_token_mask=(
+                self.aux_loss is not None and self.aux_loss.needs_cp_full_token_mask
+            ),
             sft_mode=self.dl_config.sft_mode,
+            pad_token_id=self._batch_pad_token_id,
         )
 
     @sl.log_trace_span("eval")
@@ -238,11 +258,6 @@ class Validator(BaseValidator):
         accumulated_samples = []
         mse_validation = isinstance(self.loss_fn, MSELoss)
         sft_mode = self.dl_config.sft_mode
-        loss_kwargs = (
-            {"document_aware_loss": sft_mode}
-            if isinstance(self.loss_fn, MTPLoss)
-            else {}
-        )
         device_type = utils.device_type
         num_steps = 0
 
@@ -269,6 +284,9 @@ class Validator(BaseValidator):
                 parallel_dims=parallel_dims,
                 device=torch.device(device_type),
                 owner_only_keys=("input",),
+                host_keys=("positions", "token_mask")
+                if isinstance(model_parts[0], Decoder)
+                else (),
             )
             if self._reuse_validation_dataloader:
                 self._validation_dataloader = validation_dataloader
@@ -279,7 +297,10 @@ class Validator(BaseValidator):
                 break
 
             for k, v in input_dict.items():
-                if isinstance(v, torch.Tensor):
+                if isinstance(v, torch.Tensor) and (
+                    k not in ("positions", "token_mask")
+                    or not isinstance(model_parts[0], Decoder)
+                ):
                     input_dict[k] = v.to(device_type)
             labels = labels.to(device_type)
             self.loss_fn.execution_scale = 1.0
@@ -331,13 +352,9 @@ class Validator(BaseValidator):
                     )
                 )
             inputs, labels, extra_inputs, extra_kwargs = prepared[0]
-            loss_metadata = extra_kwargs["batch_metadata"]
-            if (
-                parallel_dims.cp_enabled
-                and self.aux_loss is not None
-                and self.aux_loss.needs_target_counts
-            ):
-                self.aux_loss.set_target_counts(input_dict["pre_shift_target_counts"])
+            loss_metadata = (
+                BatchMetadata() if mse_validation else extra_kwargs["batch_metadata"]
+            )
             targets_prepared = [target for _, target, _, _ in prepared]
             targets = targets_prepared[0]
 
@@ -359,7 +376,6 @@ class Validator(BaseValidator):
                         kwarg_mbs=kwarg_mbs,
                         target_mbs=targets,
                         losses=losses,
-                        loss_kwargs=loss_kwargs,
                         return_outputs=False,
                     )
 
@@ -371,7 +387,7 @@ class Validator(BaseValidator):
                     if mse_validation:
                         loss_sum = torch.sum(torch.stack(losses)).to(device_type)
                     else:
-                        row_counts = [target.shape[0] for _, target, _, _ in prepared]
+                        row_counts = [target.shape[0] for _, target in batches]
                         loss_sum = (
                             torch.stack(
                                 [
@@ -393,12 +409,16 @@ class Validator(BaseValidator):
                     loss_sum = self.loss_fn(
                         predictions,
                         targets,
-                        **loss_kwargs,
                         batch_metadata=loss_metadata,
                     )
 
             if not parallel_dims.pp_enabled and not mse_validation:
-                loss_sum = loss_sum * labels.shape[0]
+                num_rows = (
+                    loss_metadata.sequence_shape[0]
+                    if loss_metadata.sequence_shape is not None
+                    else labels.shape[0]
+                )
+                loss_sum = loss_sum * num_rows
             accumulated_losses.append(loss_sum.detach())
             num_steps += 1
 

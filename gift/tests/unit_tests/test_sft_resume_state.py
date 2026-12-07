@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch import nn
 
+from tests.utils import make_loss_metadata
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.components.loss import ChunkedCELoss, CrossEntropyLoss
 from torchtitan.components.sft_state import preserve_sft_validation_state
@@ -58,6 +59,7 @@ def test_validation_restores_nonzero_counters_flags_and_loss_objects(fails):
     output = loss(
         torch.tensor([[[1.0, 2.0]]]),
         torch.tensor([[1]]),
+        batch_metadata=make_loss_metadata(torch.tensor([[1]])),
     )
     calls, outputs, committed = loss._calls, loss._call_outputs, loss._committed_calls
     with (
@@ -77,6 +79,7 @@ def test_validation_restores_nonzero_counters_flags_and_loss_objects(fails):
             loss(
                 torch.tensor([[[3.0, 2.0]]]),
                 torch.tensor([[0]]),
+                batch_metadata=make_loss_metadata(torch.tensor([[0]])),
             )
             if fails:
                 raise RuntimeError("validation failure")
@@ -121,8 +124,6 @@ def test_validation_restores_aux_wiring_trunk_and_loss_bindings(fails, lazy_trac
         for name, value in vars(trunk).items()
         if name.startswith("aux_loss_scale")
     }
-    tracker.set_target_counts(torch.tensor([2, 3]))
-    counts = trunk.pre_shift_target_counts
     pending = torch.tensor(0.75, requires_grad=True)
     trunk.final_hidden_z_loss_value = pending
     provider = loss._final_hidden_z_loss_provider
@@ -146,7 +147,6 @@ def test_validation_restores_aux_wiring_trunk_and_loss_bindings(fails, lazy_trac
             validator.aux_loss = AuxLossTracker(
                 [model], parallel_dims=_dims(), device=torch.device("cpu"), loss_fn=loss
             )
-            validator.aux_loss.set_target_counts(torch.tensor([9]))
             trunk.final_hidden_z_loss_value = None
             trunk.router_z_loss_mask = torch.ones(1, dtype=torch.bool)
             loss.set_lm_head(nn.Identity())
@@ -154,10 +154,7 @@ def test_validation_restores_aux_wiring_trunk_and_loss_bindings(fails, lazy_trac
             if fails:
                 raise RuntimeError("validation failure")
     assert validator.aux_loss is (None if lazy_tracker else tracker)
-    assert (
-        trunk.pre_shift_target_counts is counts
-        and trunk.final_hidden_z_loss_value is pending
-    )
+    assert trunk.final_hidden_z_loss_value is pending
     assert not hasattr(trunk, "router_z_loss_mask")
     assert trunk.aux_loss_totals is totals
     assert totals.keys() == total_bindings.keys()

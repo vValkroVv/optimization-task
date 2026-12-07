@@ -36,6 +36,8 @@ class _MetadataDecoder(Decoder):
             attention_mask_kind=AttentionMaskKind.VARLEN,
         )
         self._num_mtp_heads = 2
+        self._needs_token_labels_mask = True
+        self._needs_mtp_horizons = True
 
 
 def _prepare_sft(
@@ -56,7 +58,8 @@ def _prepare_sft(
         [_MetadataDecoder()],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=True,
         sft_mode=True,
     )
     return inputs, labels, prepared_labels, kwargs["batch_metadata"]
@@ -82,7 +85,9 @@ def test_warmup_mtp_targets_counts_and_vocabulary_z_gradients(
     assert aligned.tolist() == [[2, 3, 4]]
     assert inputs["pre_shift_target_counts"].dtype == torch.int64
     assert inputs["pre_shift_target_counts"].tolist() == [expected_raw]
-    assert metadata.pre_shift_target_counts.tolist() == [expected_raw]
+    torch.testing.assert_close(
+        metadata.ce_weights, torch.full((1, 3), 1 / expected_raw)
+    )
     assert metadata.token_labels_mask.tolist() == expected_token_labels_mask
     assert metadata.mtp_heads[0].input_horizon_mask.tolist() == [[True, True, False]]
     assert metadata.mtp_heads[1].input_horizon_mask.tolist() == [[True, False, False]]
@@ -103,7 +108,7 @@ def test_warmup_mtp_targets_counts_and_vocabulary_z_gradients(
         num_chunks=2, z_loss_eps=0.03, loss_weights=[0.2, 0.3]
     ).build()
     loss.set_lm_head(head)
-    actual = loss(hidden, targets, batch_metadata=metadata, document_aware_loss=True)
+    actual = loss(hidden, targets, batch_metadata=metadata)
     actual.backward()
 
     expected = torch.zeros(())
@@ -149,13 +154,14 @@ def test_repeated_warmup_crop_recounts_retained_source_supervision(
     warmup = SeqLengthWarmup(SeqLengthWarmup.Config(min_seq_len=3))
     inputs, labels = warmup.truncate(3, inputs, labels)
     inputs, labels = warmup.truncate(2, inputs, labels)
-    _, targets, _, kwargs = prepare_decoder_batch(
+    _, _, _, kwargs = prepare_decoder_batch(
         inputs,
         labels,
         [_MetadataDecoder()],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
         sft_mode=True,
     )
 
@@ -164,8 +170,9 @@ def test_repeated_warmup_crop_recounts_retained_source_supervision(
     assert kwargs["batch_metadata"].token_labels_mask.tolist() == [
         [not first_source_ignored, True]
     ]
-    assert MTPLoss._shift_labels(targets, 1).tolist() == [[3, IGNORE_INDEX]]
-    assert MTPLoss._shift_labels(targets, 2).tolist() == [[IGNORE_INDEX, IGNORE_INDEX]]
+    targets = kwargs["batch_metadata"].mtp_loss.targets
+    assert targets[..., 1].tolist() == [[3, IGNORE_INDEX]]
+    assert targets[..., 2].tolist() == [[IGNORE_INDEX, IGNORE_INDEX]]
 
 
 def test_crop_one_keeps_known_main_target_with_zero_raw_count_and_empty_heads():
@@ -180,10 +187,7 @@ def test_crop_one_keeps_known_main_target_with_zero_raw_count_and_empty_heads():
     assert metadata.token_labels_mask.tolist() == [[False]]
     for head in metadata.mtp_heads:
         assert head.input_horizon_mask.tolist() == [[False]]
-    for head in (1, 2, 3):
-        shifted = MTPLoss._shift_labels(targets, head, metadata.positions)
-        assert shifted.shape == targets.shape
-        assert shifted.tolist() == [[IGNORE_INDEX]]
+    assert metadata.mtp_loss.targets.tolist() == [[[1, IGNORE_INDEX, IGNORE_INDEX]]]
 
 
 def test_physical_padding_stays_out_of_mtp_input_horizons():
@@ -219,12 +223,8 @@ def test_packed_seam_isolated_but_known_tail_inside_document_is_kept():
     assert inputs["pre_shift_target_counts"].tolist() == [3]
     assert inputs["positions"].tolist() == [[0, 1, 2, 0, 1, 2]]
     torch.testing.assert_close(targets, torch.tensor([[-100, -100, -100, 6, 7, 8]]))
-    torch.testing.assert_close(
-        MTPLoss._shift_labels(targets, 1, metadata.positions), expected_head1
-    )
-    torch.testing.assert_close(
-        MTPLoss._shift_labels(targets, 2, metadata.positions), expected_head2
-    )
+    torch.testing.assert_close(metadata.mtp_loss.targets[..., 1], expected_head1)
+    torch.testing.assert_close(metadata.mtp_loss.targets[..., 2], expected_head2)
     assert metadata.mtp_heads[0].input_horizon_mask.tolist() == [
         [True, True, False, True, True, False]
     ]

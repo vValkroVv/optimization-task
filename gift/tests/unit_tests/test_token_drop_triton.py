@@ -109,7 +109,7 @@ def test_selector_launches_triton_without_reading_device_scalars(monkeypatch):
     from unittest.mock import Mock
     from torch.utils._python_dispatch import TorchDispatchMode
     from torchtitan.config.moe import TokenDropConfig
-    from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+    from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
     import torchtitan.ops.token_drop as native
 
     class NoScalarReads(TorchDispatchMode):
@@ -128,7 +128,7 @@ def test_selector_launches_triton_without_reading_device_scalars(monkeypatch):
     launch = Mock(wraps=native.capacity_mask)
     monkeypatch.setattr(native, "capacity_mask", launch)
     with NoScalarReads():
-        actual = select_capacity_routes(scores, ids, num_experts=7, policy=policy)
+        actual = local_capacity_keep_mask(scores, ids, num_experts=7, policy=policy)
     launch.assert_called_once()
     weights = scores.reshape(-1)
     buckets = ids.reshape(-1)
@@ -148,7 +148,7 @@ def test_cuda_fallback_preserves_unsupported_shapes_and_dtypes(
 ):
     from unittest.mock import Mock
     from torchtitan.config.moe import TokenDropConfig
-    from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+    from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
     import torchtitan.ops.token_drop as native
 
     launch = Mock(
@@ -162,7 +162,7 @@ def test_cuda_fallback_preserves_unsupported_shapes_and_dtypes(
         expert_capacity_tokens=17,
         branchless_capacity_drop=True,
     )
-    actual = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+    actual = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
     expected = (torch.arange(num_tokens, device=DEVICE) < 17).reshape(-1, 1)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     launch.assert_not_called()

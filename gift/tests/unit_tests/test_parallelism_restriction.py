@@ -24,12 +24,23 @@ FULL_DTENSOR_ERROR = (
 )
 
 
-@pytest.mark.parametrize("field", ["tensor_parallel_degree", "context_parallel_degree"])
-def test_non_sft_config_and_pre_submit_accept_parallel_degrees(field):
-    assert getattr(ParallelismConfig(**{field: 2}), field) == 2
+_NON_SFT_PARALLELISM = (
+    ("llama3_debug.yaml", (("parallelism.tensor_parallel_degree", "2"),)),
+    (
+        "llama3_debug_varlen_attn.yaml",
+        (
+            ("parallelism.context_parallel.degree", "2"),
+            ("parallelism.context_parallel.attention_mode", "a2a"),
+        ),
+    ),
+)
+
+
+@pytest.mark.parametrize("experiment,overrides", _NON_SFT_PARALLELISM)
+def test_non_sft_config_and_pre_submit_accept_parallel_degrees(experiment, overrides):
     result = run_pre_submit(
-        "configs/experiments/llama3_debug.yaml",
-        [("parallelism." + field, "2")],
+        "configs/experiments/" + experiment,
+        list(overrides),
         world_size=2,
     )
     assert result.ok, result.report.errors
@@ -47,7 +58,11 @@ def test_shared_geometry_resolves_non_sft_degree(axis):
     "field,value,expected",
     [
         ("tensor_parallel_degree", "2", "tensor_parallel_degree=1"),
-        ("context_parallel_degree", "2", "context_parallel_degree=1"),
+        (
+            "context_parallel.degree",
+            "2",
+            "SFT CP requires padding_multiple divisible by 2",
+        ),
         ("full_dtensor", "true", "full_dtensor=True is unsupported"),
     ],
 )
@@ -57,6 +72,7 @@ def test_sft_training_and_validation_reject_unsupported_topology(
     overrides = [
         (producer, "{type: streaming_text, sft_mode: true}"),
         (producer + ".dataset", "{}"),
+        (producer + ".padding_multiple", "1"),
         ("validator.enable", "true"),
         ("model.config.tok_embeddings.zero_padded_inputs", "true"),
     ]
@@ -75,11 +91,10 @@ def test_sft_training_and_validation_reject_unsupported_topology(
         [*overrides, ("parallelism." + field, value)],
     )
     assert not rejected.ok
-    expected_detail = (
-        FULL_DTENSOR_ERROR
-        if field == "full_dtensor"
-        else f"SFT data requires {expected}"
-    )
+    expected_detail = {
+        "full_dtensor": FULL_DTENSOR_ERROR,
+        "context_parallel.degree": expected,
+    }.get(field, f"SFT data requires {expected}")
     # TrainerConfig.__post_init__ rejects this during decode; pre-submit keeps
     # its top-level type prefix as an empty-path issue message.
     expected_message = f"TrainerConfig: {expected_detail}"
@@ -93,7 +108,7 @@ def test_sft_training_and_validation_reject_unsupported_topology(
     "field,value",
     [
         ("tensor_parallel_degree", 2),
-        ("context_parallel_degree", 2),
+        ("context_parallel.degree", 2),
         ("full_dtensor", True),
     ],
 )
@@ -103,17 +118,22 @@ def test_validation_rechecks_sft_topology_after_mutation(producer, field, value)
         [
             (producer, "{type: streaming_text, sft_mode: true}"),
             (producer + ".dataset", "{}"),
+            (producer + ".padding_multiple", "1"),
             ("validator.enable", "true"),
             ("model.config.tok_embeddings.zero_padded_inputs", "true"),
         ],
     )
     config = build_trainer_config(document, with_model_spec=False)
-    setattr(config.parallelism, field, value)
-    expected = (
-        FULL_DTENSOR_ERROR
-        if field == "full_dtensor"
-        else f"SFT data requires {field}=1"
-    )
+    if field == "context_parallel.degree":
+        config.parallelism.context_parallel.degree = value
+        expected = "SFT CP requires padding_multiple divisible by 2"
+    else:
+        setattr(config.parallelism, field, value)
+        expected = (
+            FULL_DTENSOR_ERROR
+            if field == "full_dtensor"
+            else f"SFT data requires {field}=1"
+        )
     with pytest.raises(ValueError, match=expected):
         config.validate_parallelism()
     report = validate_config_tree(config, ValidationContext(stage="pre_submit"))
@@ -175,18 +195,14 @@ def test_trainer_rejects_mutated_pretraining_full_dtensor_before_device_setup(
         Trainer(config)
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [("tensor_parallel_degree", "2"), ("context_parallel_degree", "2")],
-)
-def test_config_check_cli_accepts_non_sft_topology(field, value):
+@pytest.mark.parametrize("experiment,overrides", _NON_SFT_PARALLELISM)
+def test_config_check_cli_accepts_non_sft_topology(experiment, overrides):
     result = subprocess.run(
         [
             sys.executable,
             "scripts/config_check.py",
-            "configs/experiments/llama3_debug.yaml",
-            "--parallelism." + field,
-            value,
+            "configs/experiments/" + experiment,
+            *[arg for path, value in overrides for arg in (f"--{path}", value)],
             "--parallelism.full_dtensor",
             "false",
         ],
@@ -214,13 +230,15 @@ def test_config_check_cli_rejects_pretraining_full_dtensor_true():
     assert FULL_DTENSOR_ERROR in result.stdout + result.stderr
 
 
-def test_features_builder_keeps_flex_attention_for_cp_without_full_dtensor():
+def test_features_builder_selects_varlen_a2a_for_cp():
     rows = build_features_test_list()
     context_parallel_variants = [
         variant
         for row in rows
         for variant in row.override_args
-        if any("context_parallel_degree" in arg for arg in variant)
+        if any(
+            arg.startswith("--parallelism.context_parallel.degree") for arg in variant
+        )
     ]
 
     assert context_parallel_variants
@@ -230,9 +248,31 @@ def test_features_builder_keeps_flex_attention_for_cp_without_full_dtensor():
         for variant in row.override_args
     )
     assert all(
-        variant[0] == "--config-file configs/experiments/llama3_debug_flex_attn.yaml"
+        variant[0] == "--config-file configs/experiments/llama3_debug_varlen_attn.yaml"
+        and "--parallelism.context_parallel.attention_mode a2a" in variant
         for variant in context_parallel_variants
     )
+
+
+def test_cp_training_and_validation_accept_aligned_sft_padding():
+    result = run_pre_submit(
+        "configs/experiments/llama3_debug_varlen_attn.yaml",
+        [
+            ("parallelism.context_parallel.degree", "2"),
+            ("parallelism.context_parallel.attention_mode", "a2a"),
+            ("model.config.tok_embeddings.zero_padded_inputs", "true"),
+            ("validator.enable", "true"),
+            *[
+                (
+                    section,
+                    "{type: streaming_text, sft_mode: true, padding_multiple: 2, dataset: {}}",
+                )
+                for section in ("dataloader", "validator.dataloader")
+            ],
+        ],
+        world_size=2,
+    )
+    assert result.ok, result.report.errors
 
 
 def test_h100_symmetric_memory_builder_keeps_symmetric_memory_override():

@@ -7,8 +7,9 @@ states (not logits); the shared ``lm_head`` is applied per head in ``MTPLoss``.
 """
 
 import torch
-
 from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.models.common.regularization import hidden_z_loss_sequence
+from torchtitan.protocols.mtp import MTPBatch
 
 from typing import TypeAlias
 
@@ -16,6 +17,7 @@ from torchtitan.config.schema.models.common.decoder_blocks.mtp import (
     MTPBlockConfig,
     MTPConfig,
 )
+from torchtitan.distributed.mtp_sequence import shift_sequence
 from torchtitan.models.common.attention import AttentionMasksType
 from torchtitan.protocols.blocks import Block
 from torchtitan.protocols.module import Module, ModuleDict
@@ -48,9 +50,6 @@ class MTPBlock(Block):
         self.input_proj = config.input_proj.build()
         self.block = config.block.build()
         self.final_norm = config.final_norm.build()
-        from torchtitan.models.common.regularization import bind_hidden_token_mask
-
-        bind_hidden_token_mask(self, own_spec=config.hidden_z_loss)
 
     def forward(
         self,
@@ -63,17 +62,18 @@ class MTPBlock(Block):
     ) -> torch.Tensor:
         # Concat order [hidden, embedding]; the state-dict adapter
         # assumes this column layout for ``input_proj``.
-        proj_in = torch.cat(
-            [self.hidden_norm(prev_hidden), self.token_norm(token_emb)], dim=-1
-        )
-        h = self.input_proj(proj_in)
-        h = self.block(
-            h,
-            rope_cache,
-            attention_masks,
-            batch_metadata=batch_metadata,
-        )
-        return self.final_norm(h)
+        with hidden_z_loss_sequence(batch_metadata):
+            proj_in = torch.cat(
+                [self.hidden_norm(prev_hidden), self.token_norm(token_emb)], dim=-1
+            )
+            h = self.input_proj(proj_in)
+            h = self.block(
+                h,
+                rope_cache,
+                attention_masks,
+                batch_metadata=batch_metadata,
+            )
+            return self.final_norm(h)
 
 
 class MTP(Module):
@@ -81,10 +81,39 @@ class MTP(Module):
 
     ``forward`` takes the main trunk hidden state (taken *before* the main
     final norm) and the shared input-token embeddings, and returns stacked
-    hidden states ``[D, B, S, dim]`` (one per head). Head ``k`` predicts token
-    ``t+1+k``: its embedding input is the input embeddings rolled left by
-    ``k+1`` (tail zeroed), and its hidden input chains from head ``k-1``.
+    hidden states ``[D, B, S, dim]`` (one per head). Head ``k``, counting from one,
+    consumes the embedding at ``t+k`` and predicts token ``t+k+1``. Hidden states
+    chain from the trunk or the previous head at ``t``. Each head shifts its
+    embeddings left once, or selects a slice from the extended lookahead window.
     """
+
+    @staticmethod
+    def slice_inputs(
+        input_embeds: torch.Tensor,
+        mtp_offset: int,
+        batch: MTPBatch,
+        *,
+        lookahead_tail: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Select the masked head window from dense embeddings or a separate CP tail."""
+        length = batch.non_mtp_seq_length
+        current = batch.positions[:, :length]
+        future = batch.positions[:, mtp_offset : mtp_offset + length]
+        same_document = (current >= 0) & (future == current + mtp_offset)
+        if lookahead_tail is not None:
+            # A horizon can start in the received tail when a CP shard is short.
+            tail_start = max(0, mtp_offset - length)
+            window = torch.cat(
+                (
+                    input_embeds[:, mtp_offset:],
+                    lookahead_tail[:, tail_start:mtp_offset],
+                ),
+                dim=1,
+            )
+            return window.masked_fill_(~same_document.unsqueeze(-1), 0)
+        return input_embeds[:, mtp_offset : mtp_offset + length].masked_fill(
+            ~same_document.unsqueeze(-1), 0
+        )
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = MTPConfig
@@ -96,9 +125,6 @@ class MTP(Module):
         self.layers = ModuleDict()
         for i, module_config in enumerate(config.placed_layers()):
             self.layers[str(i)] = module_config.build()
-        from torchtitan.models.common.regularization import bind_hidden_token_mask
-
-        bind_hidden_token_mask(self, own_spec=getattr(config, "hidden_z_loss", None))
 
     def forward(
         self,
@@ -106,41 +132,40 @@ class MTP(Module):
         input_embeds: torch.Tensor,
         rope_cache: torch.Tensor,
         attention_masks: AttentionMasksType | None = None,
+        lookahead_tail: torch.Tensor | None = None,
         *,
         batch_metadata: BatchMetadata,
+        mtp_batch: MTPBatch | None = None,
     ) -> torch.Tensor:
-        positions = batch_metadata.positions
-        outputs = []
-        prev_hidden = trunk_hidden
-        emb = input_embeds
-        valid_shift = None
-        if positions is not None:
-            adjacent = positions[:, 1:] == positions[:, :-1] + 1
-            valid_shift = torch.cat(
-                [adjacent, torch.zeros_like(positions[:, :1], dtype=torch.bool)],
-                dim=1,
-            )
-        for head_index, module in enumerate(self.layers.values()):
-            head_metadata = batch_metadata
-            if batch_metadata.mtp_heads:
-                if len(batch_metadata.mtp_heads) != len(self.layers):
-                    raise ValueError(
-                        "BatchMetadata MTP head count does not match model heads"
+        with hidden_z_loss_sequence(batch_metadata):
+            positions = batch_metadata.positions
+            outputs = []
+            prev_hidden = trunk_hidden
+            emb = input_embeds
+            if len(batch_metadata.mtp_heads) != len(self.layers):
+                raise ValueError(
+                    "BatchMetadata MTP head count does not match model heads"
+                )
+            for mtp_offset, module in enumerate(self.layers.values(), start=1):
+                head_metadata = batch_metadata.mtp_heads[mtp_offset - 1]
+                if mtp_batch is None:
+                    emb = shift_sequence(emb, 1, positions=positions)
+                else:
+                    emb = self.slice_inputs(
+                        input_embeds,
+                        mtp_offset,
+                        mtp_batch,
+                        lookahead_tail=lookahead_tail,
                     )
-                head_metadata = batch_metadata.mtp_heads[head_index]
-            # Shift left by one, zero-filling the tail: head k sees the embeddings
-            # shifted by k+1, whose last k+1 positions have no future token. Built
-            # with ``cat`` rather than ``roll`` + an in-place zero of the wrapped
-            # tail because ``fill_`` has no DTensor sharding rule, which breaks TP.
-            emb = torch.cat([emb[:, 1:], torch.zeros_like(emb[:, :1])], dim=1)
-            if valid_shift is not None:
-                emb = emb.masked_fill(~valid_shift.unsqueeze(-1), 0)
-            prev_hidden = module(
-                prev_hidden,
-                emb,
-                rope_cache,
-                attention_masks,
-                batch_metadata=head_metadata,
-            )
-            outputs.append(prev_hidden)
-        return torch.stack(outputs, dim=0)
+                with hidden_z_loss_sequence(head_metadata):
+                    prev_hidden = module(
+                        prev_hidden,
+                        emb,
+                        rope_cache,
+                        attention_masks,
+                        batch_metadata=head_metadata,
+                    )
+                outputs.append(prev_hidden)
+            if len(outputs) == 1:
+                return outputs[0].unsqueeze(0)
+            return torch.stack(outputs, dim=0)

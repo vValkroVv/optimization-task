@@ -58,6 +58,10 @@ def _get_save_ops() -> set:
         (torch.ops, "torchtitan.gdn_chunk.default"),
         (torch.ops, "torchtitan.kda_chunk.default"),
         (torch.ops, "torchtitan.qkv_conv1d_unpack.default"),
+        # CP variants communicate; their opaque backward owns the replay.
+        (torch.ops, "torchtitan.qkv_conv1d_cp.default"),
+        (torch.ops, "torchtitan.gdn_chunk_cp.default"),
+        (torch.ops, "torchtitan.gdn_chunk_cp_with_h0.default"),
         # flash-attn forward ops (custom ops); save the output instead of
         # recomputing under selective AC, like SDPA/flex.
         # FA2 (flash_attn): dense + varlen.
@@ -76,10 +80,13 @@ def _get_save_ops() -> set:
 
     # Communication ops whose outputs should be saved to avoid re-communication.
     comm_ops = [
+        (torch.ops, "torchtitan.gdn_conv_history.default"),
         # Capacity group gates reduce small expert-count vectors during forward.
         torch.ops._c10d_functional.all_reduce.default,
         torch.ops._c10d_functional.reduce_scatter_tensor.default,
         torch.ops._c10d_functional.all_to_all_single.default,
+        # MLA a2a_ag gathers KV latents before the local-head projection.
+        (torch.ops, "_c10d_functional.all_gather_into_tensor_coalesced.default"),
         # DeepEP (available when deepep is installed)
         (torch.ops, "deepep.dispatch.default"),
         (torch.ops, "deepep.combine.default"),

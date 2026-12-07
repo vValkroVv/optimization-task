@@ -1,5 +1,6 @@
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 import re
 import time
 
@@ -15,11 +16,10 @@ from torchtitan.config.schema.callbacks.sources.trainer_source import (
     TrainerSourceConfig,
 )
 from torchtitan.callbacks.base import ObserverState, OptimizerGroupView
+from torchtitan.callbacks.metrics.reducers import LOSS_SUM
 from torchtitan.callbacks.metrics.sample import Sample, MetricRecord
 from torchtitan.config.schema.callbacks.metrics.sample import (
     MetricConfig,
-    ReduceStageConfig,
-    ReduceOp,
     ReduceConfig,
 )
 from torchtitan.callbacks.sources.base import (
@@ -78,6 +78,7 @@ class TrainerSource(MonitorSource):
         self._param_names_by_id: dict[int, list[str]] | None = None
         self._warned_lr_conflicts = False
         self._topk_chunks: list[torch.Tensor] = []
+        self._accuracy_labels: torch.Tensor | None = None
         # Device-side [hits_k1..hits_kn, valid_tokens] accumulator: .item()
         # per microbatch would host-sync inside the training step.
         self._counts: torch.Tensor | None = None
@@ -100,6 +101,8 @@ class TrainerSource(MonitorSource):
             return
         self.close()
         pattern = re.compile(self.config.logits_module_pattern)
+        loss_fn_type = state.loss_fn_type
+        is_mtp = loss_fn_type is not None and issubclass(loss_fn_type, MTPLoss)
         targets = [
             module
             for model_part in state.model_parts
@@ -107,15 +110,15 @@ class TrainerSource(MonitorSource):
             if module_name and pattern.search(canonical_fqn(module_name))
         ]
         self._logits_hooked = bool(targets)
-        hook: Callable[..., None] = self._logits_hook
+        logits_hook: Callable[..., None] = partial(self._logits_hook, is_mtp=is_mtp)
         if (
             type(self) is TrainerSource
             and len(targets) == 1
             and getattr(state.parallel_dims, "cp", None) == 1
         ):
-            hook = HeadTopKHook(self)
+            logits_hook = HeadTopKHook(self, is_mtp=is_mtp)
         for module in targets:
-            self._handles.append(module.register_forward_hook(hook))
+            self._handles.append(module.register_forward_hook(logits_hook))
         if not self._logits_hooked and not state.parallel_dims.pp_enabled:
             raise ValueError(
                 f"TrainerSource: topk_accuracy is configured but no module "
@@ -134,13 +137,15 @@ class TrainerSource(MonitorSource):
             self._estimate_start_step = int(state.step)
         self._batch_start_time = time.perf_counter()
         self._topk_chunks.clear()
+        self._accuracy_labels = None
         self._counts = None
 
-    def _logits_hook(self, module: nn.Module, inputs: tuple, output: object) -> None:
+    def _logits_hook(
+        self, module: nn.Module, inputs: tuple, output: object, *, is_mtp: bool
+    ) -> None:
         del module, inputs
-        if self._should_capture_topk() and isinstance(output, (torch.Tensor, DTensor)):
-            with torch.no_grad():
-                self._topk_chunks.append(self._global_topk_ids(output))
+        if self._should_capture_topk() and isinstance(output, torch.Tensor):
+            self._capture_topk(output, is_mtp=is_mtp)
 
     def _should_capture_topk(self) -> bool:
         return (
@@ -149,6 +154,13 @@ class TrainerSource(MonitorSource):
             and not torch.compiler.is_compiling()
             and not self._is_recompute()
         )
+
+    @torch.no_grad()
+    def _capture_topk(self, output: torch.Tensor, *, is_mtp: bool) -> None:
+        if is_mtp and output.ndim == 4:
+            # Head zero predicts the next-token targets for accuracy.
+            output = output.select(-2, 0)
+        self._topk_chunks.append(self._global_topk_ids(output))
 
     def _global_topk_ids(self, logits: torch.Tensor) -> torch.Tensor:
         """Top-k vocab ids per position; merges vocab shards under loss parallel."""
@@ -190,24 +202,21 @@ class TrainerSource(MonitorSource):
         top = all_values.topk(kmax, dim=-1).indices
         return all_ids.gather(-1, top)
 
-    def after_forward(self, state: ObserverState) -> None:
-        if not self.active or not self._topk_chunks or state.labels is None:
-            return
-        with torch.no_grad():
-            labels = state.labels
-            if isinstance(labels, DTensor):
-                labels = labels.to_local()
-            labels = self._cp_local_labels(state, labels)
-            is_mtp = state.loss_fn_type is not None and issubclass(
-                state.loss_fn_type, MTPLoss
+    def batch_prepared(self, state: ObserverState) -> None:
+        if self.active and self._logits_hooked:
+            labels = [part.labels for part in state.prepared_tokens]
+            self._accuracy_labels = (
+                torch.cat(labels, dim=0) if len(labels) > 1 else labels[0]
             )
-            if is_mtp:
-                if labels.dim() == 3:
-                    # positions ride beside the labels as [B, 2, S]
-                    # (MTPLoss.pack_targets); row 0 is the data labels.
-                    labels = labels[:, 0]
-            num_heads = len(state.mtp_loss_weights or ()) + 1 if is_mtp else 1
-            topk_ids = self._stitch_topk_chunks(labels, num_heads)
+
+    def after_forward(self, state: ObserverState) -> None:
+        labels = self._accuracy_labels
+        self._accuracy_labels = None
+        if not self.active or not self._topk_chunks:
+            return
+        assert labels is not None, "Token accuracy requires prepared MAIN targets"
+        with torch.no_grad():
+            topk_ids = self._stitch_topk_chunks(labels)
             if labels.shape != topk_ids.shape[:-1]:
                 raise ValueError(
                     f"TrainerSource token_accuracy: labels shape "
@@ -218,15 +227,17 @@ class TrainerSource(MonitorSource):
             valid = labels != IGNORE_INDEX
             matches = topk_ids.eq(labels.unsqueeze(-1))
             counts = torch.stack(
-                [(matches[..., :k].any(dim=-1) & valid).sum().float() for k in self._ks]
-                + [valid.sum().float()]
+                [(matches[..., :k].any(dim=-1) & valid).sum() for k in self._ks]
+                + [valid.sum()]
             )
             self._counts = counts if self._counts is None else self._counts + counts
 
-    def _stitch_topk_chunks(self, labels: torch.Tensor, num_heads: int) -> torch.Tensor:
+    def _stitch_topk_chunks(self, labels: torch.Tensor) -> torch.Tensor:
         """Reassemble per-call top-k ids into (batch, seq, k) label order."""
         chunks = self._topk_chunks
         self._topk_chunks = []
+        if len(chunks) == 1:
+            return chunks[0]
         seq_len = labels.shape[1]
         rows: list[torch.Tensor] = []
         pending: list[torch.Tensor] = []
@@ -248,39 +259,7 @@ class TrainerSource(MonitorSource):
                 f"labels {tuple(labels.shape)} — chunk sequence lengths do "
                 "not tile the label sequence; update the accuracy capture."
             )
-        # Native hooks capture folded head rows in each pipeline microbatch.
-        # Select its main rows before concatenating consecutive microbatches.
-        if (
-            num_heads > 1
-            and sum(row.shape[0] for row in rows) == labels.shape[0] * num_heads
-        ):
-            rows = [row[: row.shape[0] // num_heads] for row in rows]
         return torch.cat(rows, dim=0) if len(rows) > 1 else rows[0]
-
-    def _cp_local_labels(
-        self, state: ObserverState, labels: torch.Tensor
-    ) -> torch.Tensor:
-        """Shard full-sequence labels the way CP sharded the model inputs.
-
-        state.labels is captured before post_dataloading_process, so under CP
-        the logits cover only this rank's (load-balanced) sequence shard.
-        Reusing cp_shard with the trainer's load balancer applies the same
-        permutation, keeping positions aligned. Valid/hit counters are summed
-        over the cp mesh afterwards, so the accuracy still describes full
-        sequences.
-        """
-        cp_mesh = state.parallel_dims.get_optional_mesh("cp")
-        if cp_mesh is None or cp_mesh.size() <= 1:
-            return labels
-        from torchtitan.distributed.context_parallel import cp_shard
-
-        (labels,), _ = cp_shard(
-            cp_mesh,
-            (labels,),
-            None,
-            state.config.parallelism.context_parallel_load_balancer,
-        )
-        return labels
 
     def after_optimizer_step(self, state: ObserverState) -> None:
         """Speed series, on the former SpeedMonitor's own cadences.
@@ -464,20 +443,18 @@ class TrainerSource(MonitorSource):
     def _record_token_accuracy(self, state: ObserverState) -> None:
         assert self.reducer is not None, "MonitorSource records before fit_start"
         if self._counts is None:
-            counts = torch.zeros(len(self._ks) + 1, device=state.device)
+            counts = torch.zeros(
+                len(self._ks) + 1, dtype=torch.int64, device=state.device
+            )
         else:
             counts = self._counts
-        # Hits are rank-local; sum over the data and context parallel groups so
-        # the accuracy describes the global batch. Neither group spans pp, and
-        # the logits hook exists uniformly within a pipeline stage.
-        for group in ("dp", "cp"):
-            counts = self.reducer.reduce_stage(
-                counts, ReduceStageConfig(group=group, op=ReduceOp.sum)
-            )
-        valid = counts[-1].clamp_min(1.0)
-        if counts[-1].item() > 0:
-            for i, k in enumerate(self._ks):
-                self._record_tag(f"token_accuracy/top{k}", counts[i] / valid)
+        # The loss mesh covers this pipeline stage's DP and CP ranks.
+        counts = self.reducer.reduce_stage(counts, LOSS_SUM)
+        valid = counts[-1]
+        if valid.item() > 0:
+            accuracies = counts[:-1].float() / valid
+            for k, accuracy in zip(self._ks, accuracies, strict=True):
+                self._record_tag(f"token_accuracy/top{k}", accuracy)
 
     def _samples_per_step(self, state: ObserverState) -> int:
         parallel_dims = state.parallel_dims
@@ -516,8 +493,9 @@ class TrainerSource(MonitorSource):
 class HeadTopKHook:
     """The stock accuracy hook can take compact IDs from the consuming loss."""
 
-    def __init__(self, source: TrainerSource) -> None:
+    def __init__(self, source: TrainerSource, *, is_mtp: bool) -> None:
         self.source = source
+        self.is_mtp = is_mtp
         self.deferred = False
 
     @property
@@ -529,12 +507,10 @@ class HeadTopKHook:
 
     def __call__(self, module: nn.Module, inputs: tuple, output: object) -> None:
         if not self.deferred:
-            self.source._logits_hook(module, inputs, output)
+            self.source._logits_hook(module, inputs, output, is_mtp=self.is_mtp)
 
-    def capture_output(self, logits: torch.Tensor, main_rows: int) -> None:
-        # Native selection needs the original geometry to preserve ties.
-        with torch.no_grad():
-            self.emit(self.source._global_topk_ids(logits)[:main_rows])
+    def capture_output(self, logits: torch.Tensor) -> None:
+        self.source._capture_topk(logits, is_mtp=self.is_mtp)
 
     def emit(self, ids: torch.Tensor) -> None:
         self.source._topk_chunks.append(ids)

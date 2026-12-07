@@ -89,14 +89,30 @@ class Tau2Evaluator(ParallelInferenceEvaluator):
         for domain, save_to in self._save_to_by_domain.items():
             results_path = Path(save_to) / "results.json"
             if results_path.exists():
-                self.all_metrics.update(
-                    self._parse_mean_reward_from_results(results_path, domain)
-                )
+                try:
+                    self.all_metrics.update(
+                        self._parse_mean_reward_from_results(results_path, domain)
+                    )
+                except ValueError as error:
+                    Logger.warning(
+                        f"tau2-bench score unavailable for {domain} at {results_path}: {error}"
+                    )
             else:
                 Logger.warning(f"tau2-bench results not found at {results_path}")
 
     def get_metrics(self) -> dict[str, float]:
         return self.all_metrics
+
+    @staticmethod
+    def _simulation_reward(simulation: dict) -> float:
+        if simulation.get("termination_reason") == "infrastructure_error":
+            raise ValueError(
+                "tau2-bench simulation has infrastructure error: "
+                f"task_id={simulation.get('task_id')}, trial={simulation.get('trial')}"
+            )
+        reward_info = simulation.get("reward_info") or {}
+        reward = reward_info.get("reward")
+        return float(reward) if reward is not None else 0.0
 
     @staticmethod
     def _parse_mean_reward_from_results(
@@ -112,11 +128,7 @@ class Tau2Evaluator(ParallelInferenceEvaluator):
 
         rewards: list[float] = []
         for sim in simulations:
-            reward = 0.0
-            reward_info = sim.get("reward_info")
-            if reward_info and reward_info.get("reward") is not None:
-                reward = float(reward_info["reward"])
-            rewards.append(reward)
+            rewards.append(Tau2Evaluator._simulation_reward(sim))
 
         avg_reward = sum(rewards) / len(rewards)
         return {f"tau/{domain}/mean": avg_reward}
@@ -157,9 +169,7 @@ class Tau2Evaluator(ParallelInferenceEvaluator):
                     if trial in trials[uid] or trial is None:
                         valid = False
                         break
-                    reward_info = simulation.get("reward_info") or {}
-                    reward = reward_info.get("reward")
-                    trials[uid][trial] = float(reward) if reward is not None else 0.0
+                    trials[uid][trial] = self._simulation_reward(simulation)
                 if (
                     not valid
                     or not trials
@@ -220,10 +230,21 @@ class Tau2Evaluator(ParallelInferenceEvaluator):
             for key, value in processed_metrics.items()
         }
         headline = f"TAU2_MEAN@{self.autometric_runs_config.num_trials}"
-        jd_metrics[headline] = sum(jd_metrics.values()) / len(jd_metrics)
         domain_keys = {
-            domain: f"TAU_{domain.upper()}_MEAN" for domain in self._save_to_by_domain
+            domain: f"TAU_{domain.upper()}_MEAN"
+            for domain in self._save_to_by_domain
+            if f"tau/{domain}/mean" in processed_metrics
         }
+        submetric_groups = []
+        if len(domain_keys) == len(self._save_to_by_domain):
+            jd_metrics[headline] = sum(jd_metrics.values()) / len(jd_metrics)
+            submetric_groups.append(
+                SubmetricGroup(
+                    key=headline,
+                    members=list(domain_keys.values()),
+                    value=headline,
+                )
+            )
         scores = self._cache_scores(
             jd_metrics,
             domain_keys,
@@ -238,11 +259,5 @@ class Tau2Evaluator(ParallelInferenceEvaluator):
                 str(self.tau2_root / "tau2_version.txt")
             ),
             model_info=self.model_info,
-            submetric_groups=[
-                SubmetricGroup(
-                    key=headline,
-                    members=list(domain_keys.values()),
-                    value=headline,
-                )
-            ],
+            submetric_groups=submetric_groups,
         )

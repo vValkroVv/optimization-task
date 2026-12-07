@@ -21,8 +21,8 @@ class HybridEPTokenDispatcherConfig(BaseTokenDispatcherConfig):
             float in (0, 1] dispatches without a CPU sync and sizes the
             fused-permute output as
             ``num_tokens × ep_size × min(num_local_experts, top_k) × cf``
-            (aligned for MXFP8); tokens past it are dropped silently, 1.0 never
-            drops. The all-to-all buffer still grows to the full token count.
+            (aligned for MXFP8). Requires CP=1. The all-to-all buffer still
+            grows to the full token count.
         num_sms_dispatch: SM budget of the dispatch kernel (``num_sms_combine``
             for combine). 16/16 follows NVIDIA's Hybrid-EP README (16 SMs match
             DeepEP at 32); HybridEP's own default is 24 intranode, 8 multinode.
@@ -82,7 +82,12 @@ class HybridEPTokenDispatcherConfig(BaseTokenDispatcherConfig):
             )
 
     def validate_capacity(
-        self, *, num_tokens: int, top_k: int, num_experts: int, ep_size: int
+        self,
+        *,
+        num_tokens: int,
+        top_k: int,
+        num_experts: int,
+        ep_size: int,
     ) -> None:
         policy = self.token_drop
         factor = self.non_blocking_capacity_factor
@@ -113,7 +118,7 @@ class HybridEPTokenDispatcherConfig(BaseTokenDispatcherConfig):
                 "HybridEP token_drop configuration can cause additional, implicit "
                 f"drops: non_blocking_capacity_factor={factor} allocates {allocated} "
                 f"rows, but retained routes can require {required} padded rows "
-                f"(tokens/source={num_tokens}, EP={ep_size}, top_k={top_k}, "
+                f"(tokens/rank={num_tokens}, EP={ep_size}, top_k={top_k}, "
                 f"experts/rank={local_experts}, source_capacity={capacity}, "
                 f"pad_multiple={self.pad_multiple or 1}, "
                 f"drop_by_group_capacity={policy.drop_by_group_capacity}). "

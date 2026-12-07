@@ -58,7 +58,7 @@ def _common_setup(config):
     parallelism = config.parallelism
     dp_replicate = parallelism.data_parallel_replicate_degree
     dp_shard = parallelism.data_parallel_shard_degree
-    cp = parallelism.context_parallel_degree
+    cp = parallelism.context_parallel.degree
     tp = parallelism.tensor_parallel_degree
     pp = parallelism.pipeline_parallel_degree
 
@@ -205,18 +205,24 @@ def _precompile_aot_fx_trace(
     )
     extra_inputs: dict[str, torch.Tensor] = {}
     extra_kwargs: dict[str, Any] = {}
-    # TODO: Add CP support — call prepare_context_parallel_input here
+    # TODO: Add CP support — call shard_cp_batch here
     # to shard dummy_inputs/dummy_labels/extra_kwargs along the sequence
     # dimension, matching the trainer's post_dataloading_process.
     if parallel_dims.cp_enabled:
         raise NotImplementedError(
             "CooR precompile does not yet support context parallelism. "
-            "Set --parallelism.context_parallel_degree 1."
+            "Set --parallelism.context_parallel.degree 1."
         )
 
     if isinstance(model_config, Decoder.Config):
         from torchtitan.components.batch import prepare_decoder_batch
+        from torchtitan.models.common.regularization import (
+            get_hidden_z_weight_requirements,
+        )
 
+        needs_hidden_z_weights, needs_final_hidden_z_weights = (
+            get_hidden_z_weight_requirements([model])
+        )
         dummy_inputs, dummy_labels, extra_inputs, extra_kwargs = prepare_decoder_batch(
             {
                 "input": dummy_inputs,
@@ -231,7 +237,8 @@ def _precompile_aot_fx_trace(
             [model],
             parallel_dims=parallel_dims,
             parallelism=config.parallelism,
-            device=device,
+            needs_hidden_z_weights=needs_hidden_z_weights,
+            needs_final_hidden_z_weights=needs_final_hidden_z_weights,
         )
 
     # Enable loss_parallel when TP is active and loss_parallel is not

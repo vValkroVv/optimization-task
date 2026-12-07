@@ -218,7 +218,9 @@ class TestPipelineLayout(unittest.TestCase):
             ):
                 pipeline_llm(
                     model,
-                    parallel_dims=SimpleNamespace(pp=2, get_mesh=lambda _: None),
+                    parallel_dims=SimpleNamespace(
+                        pp=2, cp_enabled=False, get_mesh=lambda _: None
+                    ),
                     training=TrainingConfig(local_batch_size=8, seq_len=_SEQ_LEN),
                     parallelism=ParallelismConfig(
                         pipeline_parallel_degree=2,

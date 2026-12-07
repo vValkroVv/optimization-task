@@ -20,6 +20,7 @@ from .configs import (
     TrainingConfig,
 )
 from .configurable import Configurable
+from .cp_config import CPConfig
 from .errors import ConfigError, ConfigFileError, ConfigSchemaError
 from .function import Function
 from .loader import deep_merge, ImportNode, load_raw_document
@@ -41,6 +42,7 @@ __all__ = [
     "ActivationCheckpointConfig",
     "CompileConfig",
     "ParallelismConfig",
+    "CPConfig",
     "CommConfig",
     "TrainingConfig",
     "DebugConfig",

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.utils import make_loss_metadata
 from torchtitan.config import load_raw_document
 from torchtitan.config.build import prepare_document
 from torchtitan.config.schema.experiments.graph_trainer.trainer import (
@@ -68,9 +69,11 @@ def test_enabled_aot_keeps_traced_dispatch(monkeypatch):
     labels = torch.tensor(0)
     processed = (torch.ones(2), labels, {}, {})
     trainer.post_dataloading_process = Mock(return_value=processed)
+    trainer._emit_batch_prepared = Mock()
     trace = Mock(return_value=torch.tensor(4.0))
     trainer._make_fx_forward_backward_step = trace
     assert trainer.forward_backward_step(input_dict={}, labels=labels).item() == 4.0
+    trainer._emit_batch_prepared.assert_called_once_with((processed,))
     trace.assert_called_once()
     assert trace.call_args.args[0] is model
 
@@ -104,15 +107,25 @@ def test_aot_trace_replay_preserves_language_loss_and_gradients():
     )
 
     torch.manual_seed(42)
-    model = torch.nn.Linear(3, 5)
+
+    class Linear(torch.nn.Linear):
+        def forward(self, inputs, *, batch_metadata=None):
+            return super().forward(inputs)
+
+    model = Linear(3, 5)
     loss_fn = CrossEntropyLoss.Config().build()
     inputs = torch.randn(2, 4, 3)
     labels = torch.tensor([[1, 2, -100, 3], [4, -100, -100, 0]])
-    expected_loss = loss_fn(model(inputs), labels)
+    metadata = make_loss_metadata(labels)
+    expected_loss = loss_fn(model(inputs), labels, batch_metadata=metadata)
     expected_grads = torch.autograd.grad(expected_loss, tuple(model.parameters()))
     step = graph_module.make_fwd_bwd_step(model, loss_fn)
-    traced = minimal_fx_tracer(step, module=model)(inputs, labels, {}, {})
-    outputs = run_traced(traced, module=model)(inputs, labels, {}, {})
+    traced = minimal_fx_tracer(step, module=model)(
+        inputs, labels, {}, {"batch_metadata": metadata}
+    )
+    outputs = run_traced(traced, module=model)(
+        inputs, labels, {}, {"batch_metadata": metadata}
+    )
     torch.testing.assert_close(outputs[0], expected_loss, rtol=0, atol=0)
     for actual, expected in zip(outputs[1:], expected_grads, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)

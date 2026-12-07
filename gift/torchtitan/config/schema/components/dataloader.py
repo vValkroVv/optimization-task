@@ -3,6 +3,9 @@ from typing import ClassVar
 from torchtitan.config.configurable import config, Configurable
 
 
+DEFAULT_PAD_TOKEN_ID = 0
+
+
 @config(family="dataloader")
 class BaseDataLoaderConfig(Configurable.Config):
     """
@@ -22,6 +25,11 @@ class BaseDataLoaderConfig(Configurable.Config):
     def sft_mode(self) -> bool:
         """Runtime default. Loaders that support SFT declare a config field."""
         return False
+
+    @property
+    def pad_token_id(self) -> int:
+        """Input token ID for padding positions added during batch preparation."""
+        return DEFAULT_PAD_TOKEN_ID
 
     def validate_for_validation_loop(self) -> None:
         """Raise ValueError when the config makes re-iteration non-deterministic.

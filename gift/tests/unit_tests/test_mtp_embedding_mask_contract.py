@@ -6,14 +6,10 @@ import pytest
 import torch
 
 from tests.unit_tests.test_embedding_physical_integration import _decoder, _inputs
+from tests.utils import make_batch_metadata, make_hidden_z_metadata
 from torchtitan.config.schema.models.common.regularization import HiddenZLoss
 from torchtitan.models.common.aux_loss_math import logsumexp_square
-from torchtitan.models.common.regularization import (
-    attach_hidden_z_loss,
-    bind_hidden_token_mask,
-)
-
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.models.common.regularization import attach_hidden_z_loss
 
 
 @pytest.mark.parametrize("consumer", ["decoder", "mtp"])
@@ -26,20 +22,24 @@ def test_explicit_embedding_mask_and_stacked_hidden_penalty(consumer):
     owner = model if consumer == "decoder" else model.mtp
     spec = HiddenZLoss(coef=0.02)
     attach_hidden_z_loss(spec, owner)
-    bind_hidden_token_mask(owner, own_spec=spec)
 
     captured = []
     handle = reference.mtp.register_forward_hook(
         lambda module, args, output: captured.append(output)
     )
     tokens, physical = _inputs()
+    metadata = make_batch_metadata(tokens)._replace(
+        token_mask=physical,
+        hidden_z_weights=make_hidden_z_metadata(physical).hidden_z_weights,
+    )
+    metadata = metadata._replace(mtp_heads=(metadata,) * 2)
     actual = model(
         tokens,
-        batch_metadata=BatchMetadata(token_mask=physical),
+        batch_metadata=metadata,
     )
     expected = reference(
         tokens,
-        batch_metadata=BatchMetadata(token_mask=physical),
+        batch_metadata=metadata,
     )
     handle.remove()
     source = expected if consumer == "decoder" else captured[0]
@@ -61,4 +61,3 @@ def test_explicit_embedding_mask_and_stacked_hidden_penalty(consumer):
             torch.testing.assert_close(
                 parameter.grad, expected_parameter.grad, rtol=1e-5, atol=1e-7
             )
-    assert owner._hidden_mask_binding_stack == []

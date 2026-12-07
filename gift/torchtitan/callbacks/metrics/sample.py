@@ -11,6 +11,7 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
     ReduceStageConfig,
     StatOpConfig,
 )
+from torchtitan.protocols.batch import SequenceShard
 
 __all__ = [
     "AxisSpec",
@@ -25,6 +26,29 @@ __all__ = [
     "StatOpConfig",
 ]
 
+
+@dataclass(frozen=True, slots=True)
+class CPShard:
+    """Physical tensor dimensions of a CP shard and the logical tensor shape."""
+
+    dim: int
+    # A sequence shard has a singleton physical batch dim before materialization.
+    batch_dim: int | None = None
+    logical_shape: tuple[int, ...] | None = None
+
+    def after_reduction(self, dims: tuple[int, ...]) -> "CPShard":
+        """Project the placement through a reduction on local dimensions."""
+        shard_dim, batch_dim, shape = self.dim, self.batch_dim, self.logical_shape
+        # Removing higher dimensions first keeps the remaining indices valid.
+        for dim in sorted(dims, reverse=True):
+            shard_dim -= dim < shard_dim
+            if batch_dim is not None:
+                batch_dim = None if dim == batch_dim else batch_dim - (dim < batch_dim)
+            if shape is not None:
+                shape = shape[:dim] + shape[dim + 1 :]
+        return CPShard(shard_dim, batch_dim, shape)
+
+
 MetricValue = torch.Tensor | int | float
 
 
@@ -36,6 +60,14 @@ class Sample:
     value: MetricValue
     axes: AxisSpec = field(default_factory=AxisSpec)
     metrics: list[MetricConfig] = field(default_factory=list)
+    replica_group: str | None = None
+    cp_shard: CPShard | None = None
+    cp_sequence_shard: SequenceShard | None = None
+    # Token captures retain their layout even when every token is valid.
+    token_batch_dim: int | None = None
+    token_mask: torch.Tensor | None = None
+    # The mask is local to the capture, while the count covers the CP group.
+    num_valid_tokens: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -58,3 +90,8 @@ class MetricRecord:
     pending_stages: tuple[ReduceStageConfig, ...] = ()
     post_stats: tuple[MetricStepConfig, ...] = ()
     post_axes: AxisSpec = AxisSpec()
+    # Ranks already holding the same value before the deferred reductions.
+    replica_ranks: frozenset[int] | None = None
+    # A deferred contribution may require higher precision than its final metric.
+    output_dtype: torch.dtype | None = None
+    sum_count: bool = False

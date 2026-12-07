@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from torchtitan.components.dataloader import BaseDataLoader, ReplicatedBatchDataLoader
-from torchtitan.config import CommConfig, ParallelismConfig
+from torchtitan.config import CommConfig, CPConfig, ParallelismConfig
 from tests.unit_tests.config_helpers import load_experiment_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.trainer import Trainer
@@ -47,7 +47,7 @@ def _check_group_timeouts(rank, world_size, store_path, pp, tp, cp, timeout):
         trainer.config.parallelism = ParallelismConfig(
             pipeline_parallel_degree=pp,
             tensor_parallel_degree=tp,
-            context_parallel_degree=cp,
+            context_parallel=CPConfig(degree=cp),
         )
         with (
             mock.patch("torch._C._get_accelerator", return_value=torch.device("cpu")),

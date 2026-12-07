@@ -1,6 +1,7 @@
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -8,7 +9,10 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
 from torchtitan.callbacks.metrics.sample import MetricRecord
+from torchtitan.callbacks.metrics.stat_ops import pack_extremum, unpack_extremum
 from torchtitan.config.schema.callbacks.metrics.sample import (
+    REDUCE_GROUP_ALIASES,
+    ReduceGroup,
     ReduceOp,
     ReduceStageConfig,
 )
@@ -18,19 +22,12 @@ from torchtitan.protocols.sharding_backend import ShardStats
 from torchtitan.tools.logging import logger
 
 STEP_SEP = "\x1f"
-
-_GROUP_ALIASES = {
-    # TorchTitan implements sequence-parallel activation sharding on the TP mesh.
-    "sp": "tp",
-    "sequence": "tp",
-    # Data-loader batch mesh includes dp_replicate and fsdp/dp_shard.
-    "dp": "batch",
-    "data": "batch",
-    "global": "world",
-}
+CP_SUM = ReduceStageConfig(group="cp", op=ReduceOp.sum)
+LOSS_SUM = ReduceStageConfig(group="loss", op=ReduceOp.sum)
+LOSS_MEAN = ReduceStageConfig(group="loss", op=ReduceOp.mean)
 
 # "mean" maps onto SUM: it is a SUM collective followed by a division by the
-# group size, which happens in _reduce_tensor.
+# group size, which happens in _reduce_tensor_.
 _REDUCE_OPS = {
     ReduceOp.sum: dist.ReduceOp.SUM,
     ReduceOp.mean: dist.ReduceOp.SUM,
@@ -38,29 +35,51 @@ _REDUCE_OPS = {
     ReduceOp.min: dist.ReduceOp.MIN,
 }
 
+_CP_EP_UNSUPPORTED_AXES_BY_REPLICA = {
+    "cp": frozenset({"ep", "efsdp"}),
+    "ep": frozenset({"cp", "batch", "dp_shard", "fsdp", "loss"}),
+}
+
 
 def _dist_ready() -> bool:
     return dist.is_available() and dist.is_initialized()
 
 
-def _reduce_tensor(
+def _reduce_tensor_(
     value: torch.Tensor,
     *,
     group: dist.ProcessGroup | None,
     op: ReduceOp,
-) -> torch.Tensor:
-    """Run one distributed reduction and return a detached result."""
+) -> None:
+    """Reduce a private buffer in place on one process group."""
     reduce_op = _REDUCE_OPS.get(op)
     if reduce_op is None:
         raise ValueError(f"Unsupported monitoring reduce op: {op}")
 
-    result = value.detach().clone()
-    dist.all_reduce(result, op=reduce_op, group=group)
+    dist.all_reduce(value, op=reduce_op, group=group)
 
     if op == ReduceOp.mean:
-        result /= dist.get_world_size(group)
+        value /= dist.get_world_size(group)
 
-    return result
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedGroup:
+    name: ReduceGroup
+    mesh: DeviceMesh | None
+    ranks: frozenset[int]
+
+    @property
+    def axes(self) -> frozenset[str]:
+        return frozenset((self.name,) if isinstance(self.name, str) else self.name)
+
+
+def _redundant_sum_copy(
+    group: _ResolvedGroup, replica_ranks: frozenset[int] | None
+) -> bool:
+    if replica_ranks is None:
+        return False
+    shared = group.ranks & replica_ranks
+    return len(shared) > 1 and dist.get_rank() != min(shared)
 
 
 @dataclass(slots=True)
@@ -69,6 +88,13 @@ class ParallelReducer:
     shard_stats: ShardStats | None = None
     ragged_tensor_types: tuple[type[torch.Tensor], ...] = field(init=False, repr=False)
     sharded_tensor_types: tuple[type[torch.Tensor], ...] = field(init=False, repr=False)
+    _resolved_groups: dict[ReduceGroup, _ResolvedGroup | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _replica_stage_maps: dict[
+        tuple[str, tuple[ReduceStageConfig, ...]],
+        Mapping[ReduceStageConfig, ReduceStageConfig],
+    ] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.ragged_tensor_types = (
@@ -80,17 +106,69 @@ class ParallelReducer:
         self,
         value: torch.Tensor,
         stages: Iterable[ReduceStageConfig],
+        *,
+        replica_group: str | None = None,
     ) -> torch.Tensor:
         """Apply a sequence of reduction stages in order."""
+        replica_ranks = (
+            self.group_ranks(replica_group) if replica_group is not None else None
+        )
         result = value
         for stage in stages:
-            result = self.reduce_stage(result, stage)
+            result = self.reduce_stage(result, stage, replica_ranks=replica_ranks)
         return result
 
     @staticmethod
     def ranks_of(mesh: DeviceMesh) -> frozenset[int]:
         """The global ranks of ``mesh`` (this rank's slice of it, for a submesh)."""
         return frozenset(int(r) for r in mesh.mesh.flatten().tolist())
+
+    def group_ranks(self, group: ReduceGroup) -> frozenset[int] | None:
+        """Return the global ranks in this rank's reduction group."""
+        resolved = self._resolve_group(group)
+        return None if resolved is None else resolved.ranks
+
+    def replica_reductions(
+        self,
+        stages: tuple[ReduceStageConfig, ...],
+        *,
+        replica_group: str,
+    ) -> Mapping[ReduceStageConfig, ReduceStageConfig]:
+        """Resolve a plan's active stages and validate them for the source replicas."""
+        key = (replica_group, stages)
+        if (active := self._replica_stage_maps.get(key)) is not None:
+            return active
+        if not stages or not _dist_ready():
+            return {}
+        dims = self.parallel_dims
+        unsupported_axes = (
+            _CP_EP_UNSUPPORTED_AXES_BY_REPLICA.get(replica_group)
+            if dims.get_optional_mesh("cp") is not None
+            and dims.get_optional_mesh("ep") is not None
+            else None
+        )
+        resolved_stages = {}
+        for stage in stages:
+            resolved = self._resolve_stage(stage)
+            if resolved is None:
+                continue
+            if replica_group == "cp" and stage.group in ("cp", ("cp",)):
+                raise ValueError(
+                    "The metric already combines the CP shards. "
+                    "Use a reduce stage with group: null for microbatch aggregation."
+                )
+            if unsupported_axes and resolved.axes & unsupported_axes:
+                raise ValueError(
+                    f"Monitoring reduction {stage.group!r} on {replica_group.upper()} "
+                    "replicas is unsupported with both CP and EP enabled."
+                )
+            resolved_stages[stage] = (
+                stage
+                if stage.group == resolved.name
+                else replace(stage, group=resolved.name)
+            )
+        self._replica_stage_maps[key] = resolved_stages
+        return resolved_stages
 
     def reduce_counting_copies(
         self,
@@ -101,59 +179,117 @@ class ParallelReducer:
         """Reduce a value that the ranks in ``copies`` hold identically."""
         result = value
         for stage in stages:
-            members = self._stage_ranks(stage)
-            if members is None:
+            resolved = self._resolve_stage(stage)
+            if resolved is None:
                 continue
-            if members <= copies:
-                continue
-            shared = members & copies
-            if (
-                stage.op == ReduceOp.sum
-                and len(shared) > 1
-                and dist.get_rank() != min(shared)
-            ):
-                result = torch.zeros_like(result)
-            result = self.reduce_stage(result, stage)
-            copies = copies | members
+            result = self._reduce_resolved(
+                result, resolved, stage.op, replica_ranks=copies
+            )
+            copies = copies | resolved.ranks
         return result, copies
 
-    def _stage_ranks(self, stage: ReduceStageConfig) -> frozenset[int] | None:
-        """Global ranks this rank reduces with in ``stage``; None for a no-op stage."""
-        if stage.group is None or stage.op == ReduceOp.none or not _dist_ready():
+    def cp_result_replicas(
+        self, stages: tuple[ReduceStageConfig, ...]
+    ) -> frozenset[int] | None:
+        """Keep CP replicas when a later stage sees more than one copy."""
+        if not stages:
             return None
-        group = self._normalize_group(stage.group)
-        self._validate_group(group, stage)
+        cp_ranks = self.group_ranks("cp")
+        assert cp_ranks is not None
+        for stage in stages:
+            resolved = self._resolve_stage(stage)
+            if resolved is not None and len(resolved.ranks & cp_ranks) > 1:
+                return cp_ranks
+        return None
+
+    def _resolve_stage(self, stage: ReduceStageConfig) -> _ResolvedGroup | None:
+        if stage.group is None or not _dist_ready():
+            return None
+        return self._resolve_group(stage.group)
+
+    def _resolve_group(self, group: ReduceGroup) -> _ResolvedGroup | None:
+        if group not in self._resolved_groups:
+            name = self._normalize_group(group)
+            if name not in self._resolved_groups:
+                self._validate_group(name, group)
+                self._resolved_groups[name] = self._build_group(name)
+            self._resolved_groups[group] = self._resolved_groups[name]
+        return self._resolved_groups[group]
+
+    def _build_group(self, group: ReduceGroup) -> _ResolvedGroup | None:
         if group == "world":
-            return frozenset(range(dist.get_world_size()))
+            return _ResolvedGroup(group, None, frozenset(range(dist.get_world_size())))
         mesh = self._get_mesh(group)
         if mesh is None or mesh.size() <= 1:
             return None
-        return frozenset(int(r) for r in mesh.mesh.flatten().tolist())
+        if isinstance(group, tuple) and mesh.mesh_dim_names:
+            active_axes = tuple(
+                "loss" if axis == "loss_mesh" else axis for axis in mesh.mesh_dim_names
+            )
+            group = active_axes[0] if len(active_axes) == 1 else active_axes
+        resolved = self._resolved_groups.get(group)
+        if resolved is None:
+            resolved = self._resolved_groups[group] = _ResolvedGroup(
+                group, mesh, self.ranks_of(mesh)
+            )
+        return resolved
 
     def reduce_stage(
         self,
         value: torch.Tensor,
         stage: ReduceStageConfig,
+        *,
+        replica_ranks: frozenset[int] | None = None,
     ) -> torch.Tensor:
         """Apply one configured reduction stage.
 
         No-op stages return ``value`` unchanged; a new detached tensor is
         produced only when a collective actually runs.
         """
-        if stage.group is None or stage.op == ReduceOp.none or not _dist_ready():
+        resolved = self._resolve_stage(stage)
+        if resolved is None:
             return value
+        return self._reduce_resolved(
+            value, resolved, stage.op, replica_ranks=replica_ranks
+        )
 
-        group = self._normalize_group(stage.group)
-        self._validate_group(group, stage)
-
-        if group == "world":
-            return _reduce_tensor(value, group=None, op=stage.op)
-
-        mesh = self._get_mesh(group)
-        if mesh is None or mesh.size() <= 1:
+    def _reduce_resolved(
+        self,
+        value: torch.Tensor,
+        resolved: _ResolvedGroup,
+        op: ReduceOp,
+        *,
+        replica_ranks: frozenset[int] | None,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        if replica_ranks is not None and resolved.ranks <= replica_ranks:
             return value
+        redundant_copy = op == ReduceOp.sum and _redundant_sum_copy(
+            resolved, replica_ranks
+        )
+        result = value.detach()
+        if redundant_copy:
+            result = result.zero_() if inplace else torch.zeros_like(result)
+        elif not inplace:
+            result = result.clone()
 
-        return self._reduce_mesh(value, mesh, stage)
+        mesh = resolved.mesh
+        if mesh is None or mesh.ndim == 1:
+            _reduce_tensor_(
+                result, group=None if mesh is None else mesh.get_group(), op=op
+            )
+        else:
+            axes = tuple(mesh.mesh_dim_names or ())
+            if len(axes) != mesh.ndim:
+                raise ValueError(
+                    f"Monitoring reduce group {resolved.name!r} resolves to a "
+                    f"{mesh.ndim}-axis mesh whose axes are unnamed ({axes!r}), "
+                    "so they cannot be reduced one at a time. Use one axis per "
+                    "ReduceStageConfig, or a pre-flattened axis such as 'loss'."
+                )
+            for axis in axes:
+                _reduce_tensor_(result, group=mesh.get_group(axis), op=op)
+        return result
 
     def reduce_over_groups(
         self,
@@ -170,9 +306,9 @@ class ParallelReducer:
         group: str | tuple[str, ...],
     ) -> str | tuple[str, ...]:
         if isinstance(group, str):
-            return _GROUP_ALIASES.get(group, group)
+            return REDUCE_GROUP_ALIASES.get(group, group)
 
-        normalized = tuple(_GROUP_ALIASES.get(name, name) for name in group)
+        normalized = tuple(REDUCE_GROUP_ALIASES.get(name, name) for name in group)
 
         if normalized == ("world",):
             return "world"
@@ -187,7 +323,7 @@ class ParallelReducer:
     def _validate_group(
         self,
         group_name: str | tuple[str, ...],
-        stage: ReduceStageConfig,
+        configured_group: ReduceGroup,
     ) -> None:
         """Reject reductions that cross pipeline stages."""
         axes = (group_name,) if isinstance(group_name, str) else tuple(group_name)
@@ -198,7 +334,7 @@ class ParallelReducer:
 
         if crosses_pp:
             raise ValueError(
-                f"Monitoring reduce group {stage.group!r} spans the pipeline "
+                f"Monitoring reduce group {configured_group!r} spans the pipeline "
                 "axis. Records are per model part, so the stages do not agree "
                 "on how many values to reduce. Reduce over data axes (dp, cp) "
                 "or ep instead; metrics reach the logging stage through "
@@ -219,44 +355,39 @@ class ParallelReducer:
                 return self.parallel_dims.get_activated_mesh(["dp_shard", "cp"])
             raise
 
-    def _reduce_mesh(
-        self,
-        value: torch.Tensor,
-        mesh: DeviceMesh,
-        stage: ReduceStageConfig,
-    ) -> torch.Tensor:
-        """Reduce over every axis represented by a mesh.
 
-        A "mean" divides by each per-axis group size inside _reduce_tensor,
-        so the combined divisor equals ``mesh.size()``.
-        """
-        axis_names = tuple(mesh.mesh_dim_names or ())
-
-        if mesh.ndim > 1 and len(axis_names) != mesh.ndim:
-            raise ValueError(
-                f"Monitoring reduce group {stage.group!r} resolves to a "
-                f"{mesh.ndim}-axis mesh whose axes are unnamed "
-                f"({axis_names!r}), so they cannot be reduced one at a time. "
-                "Use one axis per ReduceStageConfig, or a pre-flattened axis "
-                "such as 'loss'."
-            )
-
-        groups = (
-            [mesh.get_group()]
-            if mesh.ndim == 1
-            else [mesh.get_group(axis) for axis in axis_names]
-        )
-
-        result = value
-        for group in groups:
-            result = _reduce_tensor(result, group=group, op=stage.op)
-
-        return result
+def sum_cp_buffer_(buffer: torch.Tensor, *, cp_mesh: DeviceMesh) -> torch.Tensor:
+    """Sum a caller-owned buffer in place and return its detached result."""
+    if _dist_ready() and cp_mesh.size() > 1:
+        buffer = buffer.detach()
+        _reduce_tensor_(buffer, group=cp_mesh.get_group(), op=ReduceOp.sum)
+    return buffer
 
 
-FuseKey = tuple[
-    tuple[ReduceStageConfig, ...], torch.device, torch.dtype, tuple[int, ...]
-]
+def sum_cp_values(
+    values: tuple[torch.Tensor, ...], reducer: ParallelReducer
+) -> tuple[torch.Tensor, ...]:
+    """Pool a group of independent buffers with one CP collective."""
+    if not values or (cp_mesh := reducer.parallel_dims.get_optional_mesh("cp")) is None:
+        return values
+    if len(values) == 1:
+        (value,) = values
+        return (reducer.reduce_stage(value.flatten(), CP_SUM).view_as(value),)
+    packed = sum_cp_buffer_(
+        torch.cat([value.flatten() for value in values]), cp_mesh=cp_mesh
+    )
+    parts = packed.split([value.numel() for value in values])
+    return tuple(part.view_as(value) for part, value in zip(parts, values, strict=True))
+
+
+@dataclass(frozen=True, slots=True)
+class _ReductionGroup:
+    stages: tuple[ReduceStageConfig, ...]
+    replica_ranks: frozenset[int] | None
+    output_dtype: torch.dtype
+    device: torch.device
+    shape: torch.Size
+    sum_count: bool
 
 
 @gigatimer.timer("timers_callback.finalize_pending_reductions", 1)
@@ -264,25 +395,38 @@ def finalize_pending_reductions(
     records: list[MetricRecord],
     reducer: ParallelReducer,
 ) -> list[MetricRecord]:
-    """Apply deferred reductions, fusing records by stage signature.
+    """Batch deferred reductions and update ``records`` in place.
 
-    Records sharing the same reduction-stage chain, device, dtype and SHAPE
-    are stacked along a new leading dim into one tensor, so each chain
-    requires only one collective per stage — this covers both the scalar
-    records of the shorthand metrics and the equal-length vectors of
-    ``[reduce..., stat...]`` metrics, whose per-layer inline collectives this
-    fusing replaces. Element-wise reduction of the stacked tensor is identical
-    to reducing each record separately, so values are unchanged. ``records``
-    is updated in place and returned for convenience.
+    With CP enabled, loss means are prescaled and redundant CP copies are
+    zeroed so they can share a loss SUM. Scalar floating-point extrema carry
+    a NaN flag in the same collective.
 
-    Every rank of a reduce group must call this at the same point with the
-    same record order, and with the same device/dtype per record: the fuse key
-    partitions the records, so a rank that partitions them differently issues
-    a different number of collectives and the group hangs. That holds for
-    sources, whose records come from identical module/parameter iteration on
-    every rank of a pp stage.
+    Ranks must agree on record order and fuse-key partitioning so each group
+    issues the same collectives in the same order.
     """
-    groups: dict[FuseKey, list[int]] = {}
+
+    @cache
+    def resolve(
+        stages: tuple[ReduceStageConfig, ...], replica_ranks: frozenset[int] | None
+    ) -> tuple[tuple[tuple[ReduceStageConfig, _ResolvedGroup], ...], int | None]:
+        active = tuple(
+            (stage, group)
+            for stage in stages
+            if (group := reducer._resolve_stage(stage)) is not None
+            and (replica_ranks is None or not group.ranks <= replica_ranks)
+        )
+        if len(stages) == 1 and active:
+            stage, group = active[0]
+            if (
+                stage.op == ReduceOp.mean
+                and stage.group in ("loss", ("loss",))
+                and reducer.group_ranks("cp") is not None
+            ):
+                return active, len(group.ranks)
+        return active, None
+
+    groups: dict[_ReductionGroup, list[tuple[int, torch.Tensor, int]]] = {}
+    cp_replicas: dict[_ReductionGroup, list[tuple[int, torch.Tensor, int]]] = {}
 
     for index, record in enumerate(records):
         if not record.pending_stages:
@@ -293,30 +437,91 @@ def finalize_pending_reductions(
             records[index] = _reduce_non_tensor_record(record, reducer)
             continue
 
-        key = (record.pending_stages, value.device, value.dtype, tuple(value.shape))
-        groups.setdefault(key, []).append(index)
-
-    for indices in groups.values():
-        _reduce_pending_group(records, indices, reducer)
-
-    return records
-
-
-def _reduce_pending_group(
-    records: list[MetricRecord],
-    indices: list[int],
-    reducer: ParallelReducer,
-) -> None:
-    """Fuse pending reductions sharing a stage signature and a shape."""
-    signature = records[indices[0]].pending_stages
-
-    stacked = torch.stack([records[index].value.detach() for index in indices])
-    stacked = reducer.reduce_stages(stacked, signature)
-
-    for position, index in enumerate(indices):
-        records[index] = replace(
-            records[index], value=stacked[position], pending_stages=()
+        stages, divisor = resolve(record.pending_stages, record.replica_ranks)
+        if not stages:
+            value = value.detach()
+            if record.sum_count:
+                total, count = value.unbind(-1)
+                value = total / count.clamp_min(1)
+            if record.output_dtype is not None:
+                value = value.to(record.output_dtype)
+            records[index] = replace(
+                record,
+                value=value,
+                pending_stages=(),
+                output_dtype=None,
+                sum_count=False,
+            )
+            continue
+        if divisor is not None and not value.is_floating_point():
+            divisor = None
+        cp_replicated_sum = (
+            record.replica_ranks is not None
+            and len(record.pending_stages) == 1
+            and stages[0][0].op == ReduceOp.sum
+            and stages[0][0].group in ("loss", ("loss",))
+            and record.replica_ranks == reducer.group_ranks("cp")
         )
+        fuse_loss_sum = divisor is not None or cp_replicated_sum
+        group = _ReductionGroup(
+            stages=(LOSS_SUM,) if fuse_loss_sum else record.pending_stages,
+            replica_ranks=None if fuse_loss_sum else record.replica_ranks,
+            output_dtype=record.output_dtype or value.dtype,
+            device=value.device,
+            shape=value.shape,
+            sum_count=record.sum_count,
+        )
+        members = groups.setdefault(group, [])
+        if cp_replicated_sum:
+            members = cp_replicas.setdefault(group, [])
+        members.append((index, value.detach(), divisor or 1))
+
+    for group, members in groups.items():
+        replicas = cp_replicas.get(group)
+        if replicas is not None:
+            members.extend(replicas)
+        indices, values, divisors = zip(*members, strict=True)
+        stages, _ = resolve(group.stages, group.replica_ranks)
+        stacked = torch.stack(values)
+        if replicas is not None and _redundant_sum_copy(
+            stages[0][1], reducer.group_ranks("cp")
+        ):
+            stacked[-len(replicas) :].zero_()
+        divisor = max(divisors)
+        if divisor > 1:
+            if min(divisors) == divisor:
+                stacked.div_(divisor)
+            else:
+                shape = (len(divisors),) + (1,) * (stacked.ndim - 1)
+                stacked.div_(stacked.new_tensor(divisors).view(shape))
+        scalar_metrics = stacked.ndim == 1 and stacked.is_floating_point()
+        for stage, resolved in stages:
+            preserve_nan = scalar_metrics and stage.op in (ReduceOp.min, ReduceOp.max)
+            payload = pack_extremum((stacked,), stage.op) if preserve_nan else stacked
+            payload = reducer._reduce_resolved(
+                payload,
+                resolved,
+                stage.op,
+                replica_ranks=group.replica_ranks,
+                inplace=replicas is not None,
+            )
+            stacked = unpack_extremum(payload) if preserve_nan else payload
+
+        if group.sum_count:
+            total, count = stacked.unbind(-1)
+            stacked = total / count.clamp_min(1)
+        for index, value in zip(
+            indices, stacked.to(group.output_dtype).unbind(), strict=True
+        ):
+            records[index] = replace(
+                records[index],
+                value=value,
+                pending_stages=(),
+                replica_ranks=group.replica_ranks,
+                output_dtype=None,
+                sum_count=False,
+            )
+    return records
 
 
 def _reduce_non_tensor_record(

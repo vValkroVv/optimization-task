@@ -16,13 +16,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.sources.dispatcher_source import (
     DispatcherSource,
     MaxVioWindow,
 )
 from torchtitan.config.moe import TokenDropConfig
 from torchtitan.models.common.moe.dispatch.base import BaseEPTokenDispatcher
-from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 from torchtitan.models.common.moe.dispatch.deepep import DeepEPTokenDispatcher
 from torchtitan.protocols.moe_monitoring import DispatchObservation
 from tests.unit_tests.callbacks.trainer_stub import snapshot
@@ -85,7 +86,7 @@ def test_gate_skips_clipping_while_every_destination_is_within_budget(monkeypatc
     scores = torch.tensor([[0.9], [0.8], [0.7], [0.6], [0.5], [0.4], [0.3], [0.2]])
     # The other source sends nothing: destination 0 receives 7 < 16.
     collective = _patch_all_reduce(monkeypatch, torch.tensor([0, 0, 0, 0]))
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores, ids, num_experts=4, policy=fixed_group(8), ep_group=_group(2)
     )
     assert keep.all(), "expert 0 exceeds its quota (6 > 4) but the gate is closed"
@@ -97,7 +98,7 @@ def test_gate_clips_every_expert_once_a_destination_is_over_budget(monkeypatch):
     scores = torch.tensor([[0.9], [0.8], [0.7], [0.6], [0.5], [0.4], [0.3], [0.2]])
     # The other source pushes destination 0 over budget: 7 + 10 = 17 > 16.
     _patch_all_reduce(monkeypatch, torch.tensor([10, 0, 0, 0]))
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores, ids, num_experts=4, policy=fixed_group(8), ep_group=_group(2)
     )
     # Expert 0 keeps its 4 best routes; experts 1 and 2 are under quota anyway.
@@ -113,10 +114,10 @@ def test_gate_matches_strict_clipping_when_the_overloaded_rank_is_elsewhere(
     ids = torch.tensor([[0], [0], [0], [0], [0], [0], [1], [2]])
     scores = torch.tensor([[0.9], [0.8], [0.7], [0.6], [0.5], [0.4], [0.3], [0.2]])
     _patch_all_reduce(monkeypatch, torch.tensor([0, 0, 20, 0]))
-    gated = select_capacity_routes(
+    gated = local_capacity_keep_mask(
         scores, ids, num_experts=4, policy=fixed_group(8), ep_group=_group(2)
     )
-    strict = select_capacity_routes(
+    strict = local_capacity_keep_mask(
         scores,
         ids,
         num_experts=4,
@@ -196,6 +197,7 @@ def test_monitoring_reports_gated_fixed_capacity_drops():
             parallel_dims=SimpleNamespace(get_optional_mesh=lambda name: None)
         )
     )
+    source.reducer = ParallelReducer(state.parallel_dims)
     source.batch_start(state)
     scores = torch.tensor([[0.9, 0.1], [0.8, 0.2], [0.7, 0.3], [0.6, 0.4]])
     keep = torch.tensor([[True, False], [True, False], [False, True], [False, True]])
@@ -234,7 +236,7 @@ def _fixed_group_worker(rank, store_path):
         # Case 1: rank 0 sends 6 to expert 0, rank 1 sends 6 to expert 1: destination
         # 0 receives 12 <= 16, so both ranks keep everything despite the overflow.
         ids = torch.full((6, 1), rank, dtype=torch.long)
-        keep = select_capacity_routes(
+        keep = local_capacity_keep_mask(
             torch.rand(6, 1) + 0.1,
             ids,
             num_experts=4,
@@ -245,7 +247,7 @@ def _fixed_group_worker(rank, store_path):
         # Case 2: rank 0 sends 9 to expert 0 and rank 1 sends 9 to expert 1:
         # 18 > 16, so every source clips to its quota of 4.
         ids = torch.full((9, 1), rank, dtype=torch.long)
-        keep = select_capacity_routes(
+        keep = local_capacity_keep_mask(
             torch.rand(9, 1) + 0.1,
             ids,
             num_experts=4,
@@ -256,7 +258,7 @@ def _fixed_group_worker(rank, store_path):
         # Case 3: an empty source (the first-group router seen from rank 1)
         # still takes part in the collective and keeps nothing.
         n = 20 if rank == 0 else 0
-        keep = select_capacity_routes(
+        keep = local_capacity_keep_mask(
             torch.rand(n, 1) + 0.1,
             torch.zeros(n, 1, dtype=torch.long),
             num_experts=4,

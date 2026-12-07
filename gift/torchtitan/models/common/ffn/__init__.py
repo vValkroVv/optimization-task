@@ -10,9 +10,37 @@ from torchtitan.config.schema.models.common.ffn import (
     FeedForwardConfig,
 )
 from torchtitan.protocols.module import Module
+from torchtitan.protocols.batch import (
+    current_batch_metadata,
+    current_microbatch_metadata,
+)
 from torchtitan.tools.logging import logger
 
 __all__ = ["FeedForward", "compute_ffn_hidden_dim"]
+
+
+def _clip_token_length() -> int | None:
+    metadata = current_batch_metadata() or current_microbatch_metadata()
+    shard = metadata.sequence_shard if metadata is not None else None
+    return (
+        shard.valid_length
+        if shard is not None and shard.valid_length < shard.length
+        else None
+    )
+
+
+def _count_swiglu_clips(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    limit: float,
+    counts: torch.Tensor,
+    valid_length: int | None,
+) -> None:
+    if valid_length is not None:
+        gate, up = gate[..., :valid_length, :], up[..., :valid_length, :]
+    counts[0].add_(gate.ge(limit).sum())
+    counts[1].add_(up.le(-limit).logical_or_(up.ge(limit)).sum())
+    counts[2].add_(gate.numel())
 
 
 def _clipped_swiglu(
@@ -24,10 +52,7 @@ def _clipped_swiglu(
     """bf16 SwiGLU, clipped and counted as the fused fp8 kernel does."""
     if limit > 0.0:
         if counts is not None:
-            counts[0].add_(gate.ge(limit).sum(dtype=torch.int64))
-            up_clipped = up.le(-limit).logical_or(up.ge(limit))
-            counts[1].add_(up_clipped.sum(dtype=torch.int64))
-            counts[2].add_(gate.numel())
+            _count_swiglu_clips(gate, up, limit, counts, _clip_token_length())
         gate = gate.clamp(max=limit)
         up = up.clamp(-limit, limit)
     return F.silu(gate) * up
@@ -104,6 +129,7 @@ class FeedForward(Module):
         gate_out = self.w1(x, do_unpad_out=False)
         up_out = self.w3(x, do_unpad_out=False)
         counts = self.swiglu_clip_counts if self.swiglu_limit > 0.0 else None
+        valid_length = _clip_token_length() if counts is not None else None
         prod_silu_out = swiglu_quantize(
             gate_out,
             up_out,
@@ -112,12 +138,17 @@ class FeedForward(Module):
             power_two_max_round=True,
             orig_shape=(*base_shape[:-1], self.w1.out_features),
             swiglu_limit=self.swiglu_limit,
-            clip_counts=counts,
+            clip_counts=counts if valid_length is None else None,
         )
         if counts is not None:
-            # gate_out is padded to 128 in both dims; count the real elements.
-            rows = math.prod(base_shape[:-1])
-            counts[2].add_(rows * self.w1.out_features)
+            if valid_length is None:
+                rows = math.prod(base_shape[:-1])
+                counts[2].add_(rows * self.w1.out_features)
+            else:
+                # The fused counter scans all rows, including synthetic CP tokens.
+                gate = gate_out[..., : self.w1.out_features]
+                up = up_out[..., : self.w1.out_features]
+                _count_swiglu_clips(gate, up, self.swiglu_limit, counts, valid_length)
         return self.w2(prod_silu_out)
 
     def _swiglu(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:

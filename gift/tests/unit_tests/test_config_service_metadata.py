@@ -130,36 +130,26 @@ def test_repeated_template_diagnostics_are_deduplicated():
     assert len(issues) == 1
 
 
-def test_hybrid_cp_rejects_hybrid_support_without_none_kernel_noise():
+def test_hybrid_varlen_cp_accepts_gdn_and_mla():
     result = run_pre_submit(
-        "configs/experiments/gift_3_5_debug.yaml",
-        [("parallelism.context_parallel_degree", "2")],
+        "configs/experiments/gift_3_5_debug_varlen.yaml",
+        [
+            ("parallelism.context_parallel.degree", "2"),
+            ("parallelism.context_parallel.attention_mode", "a2a"),
+        ],
+        world_size=2,
     )
-    rendered = "\n".join(map(str, result.report.errors))
-    assert "Context Parallel does not support ['gdn']." in rendered
-    assert "NoneType" not in rendered
+    assert result.ok, result.report.errors
 
 
-@pytest.mark.parametrize(
-    "overrides,path",
-    [
-        (
-            [
-                ("parallelism.tensor_parallel_degree", "2"),
-                ("parallelism.enable_sequence_parallel", "true"),
-            ],
-            "parallelism.enable_sequence_parallel",
-        ),
-        (
-            [("parallelism.context_parallel_degree", "2")],
-            "parallelism.context_parallel_degree",
-        ),
-    ],
-)
-def test_mtp_parallelism_errors_point_to_the_incompatible_option(overrides, path):
+def test_mtp_parallelism_errors_point_to_the_incompatible_option():
     result = run_pre_submit(
         "configs/experiments/gift_moe_debug.yaml",
-        [("model.config.mtp.layers", "[{block: mla_moe}]"), *overrides],
+        [
+            ("model.config.mtp.layers", "[{block: mla_moe}]"),
+            ("parallelism.tensor_parallel_degree", "2"),
+            ("parallelism.enable_sequence_parallel", "true"),
+        ],
     )
     issues = [
         issue
@@ -167,7 +157,7 @@ def test_mtp_parallelism_errors_point_to_the_incompatible_option(overrides, path
         if "MTP is incompatible" in issue.message
     ]
     assert issues
-    assert all(issue.path == path for issue in issues)
+    assert all(issue.path == "parallelism.enable_sequence_parallel" for issue in issues)
 
 
 def test_sparse_fp8_issues_deduplicate_original_template_fields():
@@ -187,13 +177,13 @@ def test_sparse_fp8_issues_deduplicate_original_template_fields():
     assert dims[0].path == "model.config.dim"
 
 
-def test_gift_cp_checks_later_softmax_layers_and_reports_linear_layers():
-    from torchtitan.config.configs import ParallelismConfig
+def test_gift_cp_checks_later_softmax_layers_in_a_gdn_stack():
+    from torchtitan.config import CPConfig, ParallelismConfig
     from torchtitan.config.schema.models.common.attention.softmax.kernels.flex import (
         FlexAttentionConfig,
     )
 
-    model = _compact("configs/experiments/gift_3_5_debug.yaml").materialize()
+    model = _compact("configs/experiments/gift_3_5_debug_varlen.yaml").materialize()
     # Hybrid debug starts with linear attention; a later MLA must still be checked.
     softmax = [
         layer.attention
@@ -202,9 +192,10 @@ def test_gift_cp_checks_later_softmax_layers_and_reports_linear_layers():
     ]
     assert softmax
     softmax[-1].inner_attention = FlexAttentionConfig()
-    errors = model.validate_parallelism(ParallelismConfig(context_parallel_degree=2))
+    errors = model.validate_parallelism(
+        ParallelismConfig(context_parallel=CPConfig(degree=2, attention_mode="a2a"))
+    )
     rendered = "\n".join(map(str, errors))
-    # The linear layers are reported by their own capability, the MLA by its
-    # kernel; nothing is reported for the kernel-less linear attention.
-    assert "Context Parallel does not support ['gdn', 'mla with flex']." in rendered
+    assert "mla with flex" in rendered
+    assert "gdn" not in rendered
     assert "NoneType" not in rendered

@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch import nn
 
+from tests.utils import make_hidden_z_metadata
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.config.schema.models.common.regularization import HiddenZLoss
@@ -17,13 +18,12 @@ from torchtitan.models.common.regularization import (
     AddAuxiliaryLoss,
     attach_hidden_z_loss,
     aux_loss_args,
-    bind_hidden_token_mask,
     declare_aux_loss,
     hidden_z_loss,
     record_aux_loss,
     wire_aux_loss,
 )
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import batch_metadata_scope
 
 
 @pytest.mark.parametrize(
@@ -78,7 +78,6 @@ def test_hidden_splices_apply_the_external_row_weight_once(kind, coef, global_ro
         values,
         coef=coef,
         token_mask=mask,
-        row_token_counts=getattr(module, "_hidden_chunk_row_counts", None),
     )
     output = AddAuxiliaryLoss.apply(values, penalty, *aux_loss_args(module, kind))
     output.sum().backward()
@@ -95,18 +94,17 @@ def test_hidden_splices_apply_the_external_row_weight_once(kind, coef, global_ro
     torch.testing.assert_close(state.totals.sum(), expected_penalty.detach())
 
 
-@pytest.mark.parametrize("metadata_mode", ["local", "global"])
 @pytest.mark.parametrize("on", ["input", "output"])
-def test_real_hidden_hook_keeps_input_and_parameter_gradients(metadata_mode, on):
+def test_real_hidden_hook_keeps_input_and_parameter_gradients(on):
     class Owner(nn.Module):
         def __init__(self):
             super().__init__()
             self.projection = nn.Linear(2, 2, bias=False)
             attach_hidden_z_loss(HiddenZLoss(coef=0.03, on=on), self.projection)
-            bind_hidden_token_mask(self)
 
         def forward(self, values, *, batch_metadata):
-            return self.projection(values)
+            with batch_metadata_scope(batch_metadata):
+                return self.projection(values)
 
     model = Owner()
     with torch.no_grad():
@@ -116,9 +114,7 @@ def test_real_hidden_hook_keeps_input_and_parameter_gradients(metadata_mode, on)
     state = wire_aux_loss(model, device=torch.device("cpu"))
     state.execution_scale.fill_(0.25)
     mask = torch.tensor([[True, False, False], [True, True, True]])
-    metadata = BatchMetadata(
-        token_mask=mask,
-    )
+    metadata = make_hidden_z_metadata(mask)
     values = (
         torch.arange(12, dtype=torch.float32).reshape(2, 3, 2).div(7).requires_grad_()
     )
@@ -189,9 +185,9 @@ def test_final_hidden_consumer_applies_execution_weight_once():
         [[[1.0], [2.0], [3.0]], [[2.0], [3.0], [4.0]]], requires_grad=True
     )
     reference = values.detach().clone().requires_grad_()
-    metadata = BatchMetadata(
-        token_mask=torch.tensor([[True, False, False], [True, True, True]]),
-        pre_shift_target_counts=torch.tensor([1, 2]),
+    metadata = make_hidden_z_metadata(
+        torch.tensor([[True, False, False], [True, True, True]]),
+        raw_counts=torch.tensor([1, 2]),
     )
     capture_final_hidden_z_loss(module, values, metadata, coef=0.03)
     penalty = tracker._consume_final_hidden_z_loss()

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration_tests import flux as flux_launcher
 from tests.integration_tests import run_tests as launcher
 from tests.integration_tests.features import build_features_test_list
 from tests.integration_tests.flux import build_flux_test_list, FLUX_CONFIG_FILE
@@ -89,9 +90,13 @@ def test_launched_commands_pass_pre_submit(monkeypatch, default, test):
         commands.append(shlex.split(command))
         return subprocess.CompletedProcess(command, 0, stdout="")
 
-    monkeypatch.setattr(launcher, "_run_cmd", capture)
-    monkeypatch.setattr(launcher, "_emit_block", lambda *args: None)
-    launcher.run_single_test(test, "/tmp/integration-output", default)
+    if default == FLUX_CONFIG_FILE:
+        monkeypatch.setattr(flux_launcher, "_run_cmd", capture)
+        flux_launcher.run_single_test(test, "/tmp/integration-output")
+    else:
+        monkeypatch.setattr(launcher, "_run_cmd", capture)
+        monkeypatch.setattr(launcher, "_emit_block", lambda *args: None)
+        launcher.run_single_test(test, "/tmp/integration-output", default)
     for command in commands:
         if "./run_train.sh" not in command:
             continue  # The generation variant runs a different entrypoint.

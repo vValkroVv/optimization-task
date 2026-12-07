@@ -9,6 +9,7 @@ from typing import TypeAlias, cast
 import torch
 
 from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.models.common.regularization import hidden_z_loss_sequence
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
@@ -528,79 +529,82 @@ class Qwen3VLModel(Qwen3Model):
         Returns:
             Output logits (batch_size, seq_len, vocab_size)
         """
-        positions = batch_metadata.positions
-        token_mask = batch_metadata.token_mask
-        (
-            inputs_embeds,
-            image_positions,
-            video_positions,
-            deepstack_image_features,
-            deepstack_video_features,
-        ) = self._prepare_multimodal_embeds(
-            tokens,
-            pixel_values=pixel_values,
-            pixel_values_videos=pixel_values_videos,
-            grid_thw=grid_thw,
-            grid_thw_videos=grid_thw_videos,
-            special_tokens=special_tokens,
-            token_mask=token_mask,
-        )
-
-        # Compute MRoPE freqs when vision inputs are present
-        if grid_thw is not None or grid_thw_videos is not None:
-            # Per-position freqs_cis with 3D (T, H, W) positions baked in
-            freqs_cis = self._compute_mrope_freqs(
+        with hidden_z_loss_sequence(batch_metadata):
+            positions = batch_metadata.positions
+            token_mask = batch_metadata.token_mask
+            (
+                inputs_embeds,
+                image_positions,
+                video_positions,
+                deepstack_image_features,
+                deepstack_video_features,
+            ) = self._prepare_multimodal_embeds(
                 tokens,
+                pixel_values=pixel_values,
+                pixel_values_videos=pixel_values_videos,
                 grid_thw=grid_thw,
                 grid_thw_videos=grid_thw_videos,
                 special_tokens=special_tokens,
-                positions=positions,
-            )
-        else:
-            # Standard freqs_cis indexed by positions in each layer
-            freqs_cis = self.freqs_cis
-
-        # Apply transformer layers with DeepStack
-        hidden_states = inputs_embeds
-        for layer_idx, layer in self.layers.items():
-            hidden_states = layer(
-                hidden_states,
-                freqs_cis,
-                attention_masks,
-                batch_metadata=batch_metadata,
+                token_mask=token_mask,
             )
 
-            # Apply DeepStack: add visual features to early layer hidden states
-            layer_idx_int = int(layer_idx)
-            if layer_idx_int < self.num_deepstack_layers:
-                if (
-                    deepstack_image_features is not None
-                    and image_positions
-                    and layer_idx_int < len(deepstack_image_features)
-                ):
-                    hidden_states = self._deepstack_process(
-                        hidden_states,
-                        vision_positions=image_positions,
-                        deepstack_embeds=deepstack_image_features[layer_idx_int],
-                    )
-                if (
-                    deepstack_video_features is not None
-                    and video_positions
-                    and layer_idx_int < len(deepstack_video_features)
-                ):
-                    hidden_states = self._deepstack_process(
-                        hidden_states,
-                        vision_positions=video_positions,
-                        deepstack_embeds=deepstack_video_features[layer_idx_int],
-                    )
+            # Compute MRoPE freqs when vision inputs are present
+            if grid_thw is not None or grid_thw_videos is not None:
+                # Per-position freqs_cis with 3D (T, H, W) positions baked in
+                freqs_cis = self._compute_mrope_freqs(
+                    tokens,
+                    grid_thw=grid_thw,
+                    grid_thw_videos=grid_thw_videos,
+                    special_tokens=special_tokens,
+                    positions=positions,
+                )
+            else:
+                # Standard freqs_cis indexed by positions in each layer
+                freqs_cis = self.freqs_cis
 
-        hidden_states = self._apply_final_norm(hidden_states, batch_metadata)
-        if self._skip_lm_head:
-            return hidden_states
-        output = (
-            self.lm_head(hidden_states) if self.lm_head is not None else hidden_states
-        )
-        return output
+            # Apply transformer layers with DeepStack
+            hidden_states = inputs_embeds
+            for layer_idx, layer in self.layers.items():
+                hidden_states = layer(
+                    hidden_states,
+                    freqs_cis,
+                    attention_masks,
+                    batch_metadata=batch_metadata,
+                )
+
+                # Apply DeepStack: add visual features to early layer hidden states
+                layer_idx_int = int(layer_idx)
+                if layer_idx_int < self.num_deepstack_layers:
+                    if (
+                        deepstack_image_features is not None
+                        and image_positions
+                        and layer_idx_int < len(deepstack_image_features)
+                    ):
+                        hidden_states = self._deepstack_process(
+                            hidden_states,
+                            vision_positions=image_positions,
+                            deepstack_embeds=deepstack_image_features[layer_idx_int],
+                        )
+                    if (
+                        deepstack_video_features is not None
+                        and video_positions
+                        and layer_idx_int < len(deepstack_video_features)
+                    ):
+                        hidden_states = self._deepstack_process(
+                            hidden_states,
+                            vision_positions=video_positions,
+                            deepstack_embeds=deepstack_video_features[layer_idx_int],
+                        )
+
+            hidden_states = self._apply_final_norm(hidden_states, batch_metadata)
+            if self._skip_lm_head:
+                return hidden_states
+            output = (
+                self.lm_head(hidden_states)
+                if self.lm_head is not None
+                else hidden_states
+            )
+            return output
 
     @classmethod
     def prepare_config(

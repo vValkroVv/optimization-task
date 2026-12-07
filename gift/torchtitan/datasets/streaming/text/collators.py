@@ -3,6 +3,7 @@ import operator
 import torch
 
 from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.config.schema.components.dataloader import DEFAULT_PAD_TOKEN_ID
 
 
 def validate_stored_length(sample: dict, width: int) -> int | None:
@@ -141,7 +142,7 @@ class TextSFTCollator:
         self,
         *,
         seq_len: int,
-        pad_token_id: int = 0,
+        pad_token_id: int = DEFAULT_PAD_TOKEN_ID,
         padding_multiple: int = 1,
         packed_sft: bool = False,
         eos_token_id: int | None = None,

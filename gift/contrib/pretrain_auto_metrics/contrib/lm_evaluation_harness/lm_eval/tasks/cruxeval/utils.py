@@ -85,6 +85,8 @@ def _extract_one(resp: str) -> str:
     match = re.search(r"\[ANSWER\](.*?)\[/ANSWER\]", resp, re.DOTALL)
     if match:
         return match.group(1).strip()
+    if "[ANSWER]" in resp:
+        return resp.rsplit("[ANSWER]", 1)[1].strip()
     for line in resp.split("\n"):
         if line.strip().startswith("assert"):
             return line.strip()

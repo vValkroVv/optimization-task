@@ -1,0 +1,55 @@
+---
+run_name: super_gpqa_37b
+exp_name: super_gpqa_37b
+user: user
+
+tensorboard_path: /home/jovyan/${user}/tensorboard_test/${exp_name}
+max_seq_len: 32768
+
+autometrics:
+  globals:
+    delete_converted_hf: false
+    full_metrics_recalculate: false
+
+  router:
+    host: 0.0.0.0
+
+  convertation:
+    mappers:
+      - map_gigafsdp_to_hf_safetensor
+    input_tp_size: 1
+
+  preparation:
+    skip: true
+
+  inference:
+    allow-auto-truncate: false
+    tp: 8
+    ep: 8
+    dp: 8
+    enable-dp-attention: true
+    mem-fraction-static: 0.85
+    max-running-requests: 512
+    max-mamba-cache-size: 1280
+
+  obm_proxy:
+    chat-template: <path to jinja template>
+    chat-template-kwargs:
+      reasoning: false
+      use_devsystem: false
+      use_suggester: false
+    reasoning-token-budget: 0
+
+  model_info:
+    model_class: sft
+    size: max
+    username: ${user}
+
+  evaluators:
+    new_obm:
+      obm_config: devices-v2
+      n-threads: 16
+      all:
+        tasks:
+          - super_gpqa
+        n_workers: 1

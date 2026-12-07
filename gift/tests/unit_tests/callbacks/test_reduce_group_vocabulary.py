@@ -7,8 +7,10 @@ config; an alias resolving outside the vocabulary would pass config
 validation and then miss the mesh mid-train.
 """
 
-from torchtitan.callbacks.metrics.reducers import _GROUP_ALIASES
-from torchtitan.config.schema.callbacks.metrics.sample import ReduceGroupName
+from torchtitan.config.schema.callbacks.metrics.sample import (
+    REDUCE_GROUP_ALIASES,
+    ReduceGroupName,
+)
 from torchtitan.config.schema.protocols.types import MeshAxisName
 
 
@@ -20,5 +22,5 @@ def test_every_mesh_axis_is_a_reduce_group():
 
 def test_every_alias_and_its_target_are_in_the_vocabulary():
     names = {group.value for group in ReduceGroupName}
-    assert set(_GROUP_ALIASES) <= names
-    assert set(_GROUP_ALIASES.values()) <= names
+    assert set(REDUCE_GROUP_ALIASES) <= names
+    assert set(REDUCE_GROUP_ALIASES.values()) <= names

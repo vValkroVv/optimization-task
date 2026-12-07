@@ -1360,7 +1360,6 @@ trainer:
       use_ema: true
     monitoring:
       __type__: callback:monitoring
-      debug_full_tensor: false
       empty_cuda_cache_before_optimizer: true
       log_interval: 25
       sources:
@@ -1729,6 +1728,7 @@ trainer:
                 p: null
                 q: null
                 threshold: null
+                use_allgather: false
               reduce: *ReduceConfig_c8091b2592b441f4
               steps: []
             weight_stats:
@@ -1979,8 +1979,15 @@ trainer:
     weight_decay: 0.0862670273047588
   parallelism:
     __type__: torchtitan.config.configs.ParallelismConfig
-    context_parallel_degree: 1
-    context_parallel_load_balancer: headtail
+    context_parallel:
+      __type__: torchtitan.config.cp_config.CPConfig
+      attention_mode: sequence
+      degree: 1
+      gdn_mode: fla
+      load_balancer: null
+      mtp_mode: extra_tokens
+      save_gdn_received_qkv: false
+      sdpa_rotate_method: allgather
     data_parallel_replicate_degree: 1
     data_parallel_shard_degree: 8
     disable_loss_parallel: false

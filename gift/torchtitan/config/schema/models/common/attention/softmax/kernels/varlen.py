@@ -17,6 +17,7 @@ class VarlenAttentionConfig(InnerAttentionConfig):
     )
 
     mask_kind: ClassVar[AttentionMaskKind] = AttentionMaskKind.VARLEN
+    supports_context_parallel: ClassVar[bool] = True
     supported_mask_types: ClassVar[tuple[MaskType, ...]] = (MaskType.BLOCK_CAUSAL,)
 
     window_size: tuple[int, int] = (-1, 0)

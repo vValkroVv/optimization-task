@@ -8,7 +8,7 @@ import torch.distributed.checkpoint as dcp
 import torchtitan.trainer as trainer_module
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.components.loss import ChunkedCELoss, MSELoss
-from torchtitan.callbacks.base import MutableState
+from torchtitan.callbacks.base import Event, MutableState
 from torchtitan.config.schema.datasets.streaming.text.dataloader import (
     StreamingTextDataLoaderConfig,
 )
@@ -21,7 +21,8 @@ def _build_trainer(trainer_type: Any = Trainer, *, sft_mode: bool = False) -> An
     value.step = 1
     value.ntokens_seen = torch.zeros((), dtype=torch.int64)
     value.gradient_accumulation_steps = 1
-    value.model_parts = []
+    value.model_parts = [torch.nn.Identity()]
+    value._batch_pad_token_id = None
     value.optimizers = SimpleNamespace(
         zero_grad=lambda: None,
         step=lambda: None,
@@ -38,7 +39,8 @@ def _build_trainer(trainer_type: Any = Trainer, *, sft_mode: bool = False) -> An
         data_loading_times=[],
     )
     value.callbacks = SimpleNamespace(
-        emit=lambda event, trainer, **fields: MutableState(trainer=trainer, **fields)
+        emit=lambda event, trainer, **fields: MutableState(trainer=trainer, **fields),
+        handler=SimpleNamespace(callbacks=[], schedule={Event.batch_prepared: ()}),
     )
     value.loss_fn = MSELoss.Config().build()
     value.parallel_dims = SimpleNamespace(

@@ -3,6 +3,7 @@
 from typing import TypeAlias
 
 import torch
+from torch import nn
 
 from torchtitan.config.schema.models.common.attention.softmax.gqa import (
     GQAttentionConfig,
@@ -41,6 +42,7 @@ class SoftmaxAttention(BaseAttention):
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = SoftmaxAttentionConfig
+    inner_attention: nn.Module
 
 
 class GQAttention(SoftmaxAttention, IOptimSpecProvider):

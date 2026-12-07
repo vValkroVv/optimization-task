@@ -30,6 +30,7 @@ from torchtitan.config import (
 from torchtitan.tools.utils import TORCH_DTYPE_MAP
 
 from torchtitan.distributed import ParallelDims
+from torchtitan.distributed.aux_loss import apply_expert_hidden_z_parallelism
 from torchtitan.distributed.activation_checkpoint import apply_ac
 from torchtitan.distributed.compile import apply_compile
 from torchtitan.distributed.fsdp import apply_fsdp
@@ -133,6 +134,8 @@ def parallelize_qwen3_vl(
             _apply_tp_to_vision_encoder(
                 model.vision_encoder, parallel_dims.get_mesh("tp")
             )
+
+    apply_expert_hidden_z_parallelism(model, parallel_dims=parallel_dims)
 
     if parallel_dims.tp_enabled or parallel_dims.ep_enabled:
         model.parallelize(parallel_dims)

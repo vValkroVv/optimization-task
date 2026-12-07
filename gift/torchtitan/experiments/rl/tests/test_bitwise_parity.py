@@ -97,7 +97,7 @@ def build_trainer_model(
     parallel_dims = ParallelDims(
         dp_shard=parallelism.data_parallel_shard_degree,
         dp_replicate=parallelism.data_parallel_replicate_degree,
-        cp=parallelism.context_parallel_degree,
+        cp=parallelism.context_parallel.degree,
         tp=parallelism.tensor_parallel_degree,
         pp=parallelism.pipeline_parallel_degree,
         ep=parallelism.expert_parallel_degree,

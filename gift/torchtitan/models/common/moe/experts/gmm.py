@@ -8,7 +8,6 @@ per-expert token offsets produced by the token dispatcher.
 from typing import TYPE_CHECKING, TypeAlias
 
 import torch
-import torch.distributed._functional_collectives as funcol
 from torch import nn
 from torch.distributed.tensor import DTensor
 
@@ -86,7 +85,7 @@ class GroupedExperts(Module, DeclarativeOptimSpec):
             config.w1_hidden_z_loss_coef,
             config.w3_hidden_z_loss_coef,
         )
-        self._tp_degree = 1
+        self._hidden_z_ownership_factor = 1.0
         for kind, coef in zip(_HIDDEN_Z_LOSS_KINDS, self._hidden_z_loss_coefs):
             if coef != 0.0:
                 declare_aux_loss(self, kind)
@@ -158,6 +157,10 @@ class GroupedExperts(Module, DeclarativeOptimSpec):
     def needs_capacity_mask(self) -> bool:
         return self.token_dispatcher.needs_capacity_mask
 
+    def prepare_hidden_z_count(self, assignment_count: torch.Tensor) -> torch.Tensor:
+        """Use local assignments unless parallelization installs a reduction."""
+        return assignment_count
+
     def _apply_hidden_z_loss(
         self,
         h_R2F: torch.Tensor,
@@ -188,15 +191,7 @@ class GroupedExperts(Module, DeclarativeOptimSpec):
                 real_ends.numel() - 1
             )
             token_mask = rows < real_ends[experts]
-        ownership_factor = 1.0
-        ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
-        if ep_mesh is not None:
-            ep_degree = ep_mesh.size()
-            ownership_factor = ep_degree / self._tp_degree
-            if ep_degree > 1:
-                assignment_count = funcol.all_reduce(
-                    assignment_count, "sum", ep_mesh.get_group()
-                )
+        assignment_count = self.prepare_hidden_z_count(assignment_count)
         output = h_R2F
         for kind, coef, half in zip(
             _HIDDEN_Z_LOSS_KINDS,
@@ -211,7 +206,7 @@ class GroupedExperts(Module, DeclarativeOptimSpec):
                         token_mask=token_mask,
                         assignment_count=assignment_count,
                     )
-                    * ownership_factor
+                    * self._hidden_z_ownership_factor
                 )
                 output = AddAuxiliaryLoss.apply(
                     output, loss, *aux_loss_args(self, kind)
@@ -424,7 +419,6 @@ class GroupedExperts(Module, DeclarativeOptimSpec):
 
     def parallelize(self, parallel_dims) -> None:
         """Parallelize expert weights, then settle the dispatcher's EP mesh."""
-        self._tp_degree = parallel_dims.tp
         super().parallelize(parallel_dims)
         w13 = self.w13_E2FD
         if (

@@ -361,6 +361,54 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
         OverrideDefinitions(
             [
                 [
+                    "--config-file configs/experiments/gift_3_5_debug.yaml",
+                    "--model.config.layers '[{block: gdn_dense, repeat: 2}]'",
+                    "--model.config.blocks.gdn_dense.attention.mask_type block_causal",
+                    "--model.config.mtp null",
+                    "--loss.type cross_entropy",
+                    "--loss.loss_weights null",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode sequence",
+                    "--parallelism.context_parallel.gdn_mode fla",
+                    "--training.steps 10",
+                ],
+            ],
+            "GIFT 3.5 packed GDN with native state-exchange CP",
+            "gift_3_5_gdn_sequence_cp",
+            ngpu=2,
+            skip_rocm_test=True,
+        ),
+        *[
+            OverrideDefinitions(
+                [
+                    [
+                        "--config-file configs/experiments/gift_3_5_debug_varlen.yaml",
+                        "--parallelism.context_parallel.degree 2",
+                        f"--parallelism.context_parallel.attention_mode {attention}",
+                        f"--parallelism.context_parallel.gdn_mode {gdn}",
+                        f"--parallelism.context_parallel.mtp_mode {mtp}",
+                        *extra,
+                        "--training.steps 10",
+                    ]
+                ],
+                f"GIFT 3.5 CP2 with MLA {attention}, GDN {gdn}, and MTP {mtp}",
+                f"gift_3_5_cp_{attention}_{mtp}",
+                ngpu=2,
+                skip_rocm_test=True,
+            )
+            for attention, gdn, mtp, extra in (
+                ("a2a", "a2a", "extra_tokens", ()),
+                (
+                    "a2a_ag",
+                    "fla",
+                    "p2p",
+                    ("--parallelism.context_parallel.save_gdn_received_qkv true",),
+                ),
+            )
+        ],
+        OverrideDefinitions(
+            [
+                [
                     "--config-file configs/experiments/gift_3_5_debug_mds.yaml",
                     "--checkpoint.enable",
                     "--parallelism.pipeline_parallel_degree 2",
@@ -447,12 +495,15 @@ def build_model_tests_list() -> list[OverrideDefinitions]:
                     "--config-file configs/experiments/qwen3_debug.yaml",
                     "--parallelism.data_parallel_shard_degree 4",
                     "--parallelism.tensor_parallel_degree 1",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.dense.attention.inner_attention.type varlen",
                 ],
             ],
             "Qwen3 FSDP+CP",
             "qwen3_fsdp+cp",
             ngpu=8,
+            skip_rocm_test=True,
         ),
         # Integration Test Cases for Llama 4
         # TODO: re-enable compile after fixing

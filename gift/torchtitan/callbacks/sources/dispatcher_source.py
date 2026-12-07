@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from torch.distributed.device_mesh import DeviceMesh
 
 from typing import TypeAlias
 
@@ -14,10 +15,18 @@ from torchtitan.config.schema.callbacks.sources.dispatcher_source import (
     MaxVioWindow,
 )
 from torchtitan.callbacks.base import ObserverState
+from torchtitan.callbacks.metrics.reducers import (
+    _ResolvedGroup,
+    CP_SUM,
+    LOSS_MEAN,
+    LOSS_SUM,
+)
 from torchtitan.callbacks.metrics.sample import MetricRecord, Sample
 from torchtitan.config.schema.callbacks.metrics.sample import (
     AxisSpec,
     ReduceConfig,
+    ReduceOp,
+    ReduceStageConfig,
     StatOpConfig,
 )
 from torchtitan.callbacks.metrics.stats import (
@@ -43,17 +52,18 @@ __all__ = [
     "MaxVioWindow",
 ]
 
+_MAX_VIO_REDUCTIONS = {
+    MaxVioLevel.microbatch: ReduceStageConfig(group="batch", op=ReduceOp.mean),
+    MaxVioLevel.ep_group: LOSS_MEAN,
+}
+
 
 def _gather_concat(
-    tensor: torch.Tensor | None,
-    parallel_dims: object,
-    mesh_name: str,
+    tensor: torch.Tensor,
+    mesh: DeviceMesh | None,
     dim: int = 0,
-) -> torch.Tensor | None:
+) -> torch.Tensor:
     """Concatenate per-rank tensors over a mesh (per-local-expert loads over ep)."""
-    if tensor is None:
-        return None
-    mesh = parallel_dims.get_optional_mesh(mesh_name)
     if mesh is None or mesh.size() <= 1:
         return tensor
     parts = [torch.empty_like(tensor) for _ in range(mesh.size())]
@@ -73,20 +83,12 @@ class _UnitAccum:
     cursor: torch.Tensor
     # This rank's tokens per expert, summed over the batch's forwards.
     local: torch.Tensor
-    # Rows dispatched to this rank, summed over the batch's forwards.
-    routed: torch.Tensor
     drop: torch.Tensor | None = None
 
     def zero_(self) -> None:
         self.drop = None
         torch._foreach_zero_(
-            [
-                *self.sums.values(),
-                *self.rows.values(),
-                self.cursor,
-                self.local,
-                self.routed,
-            ]
+            [*self.sums.values(), *self.rows.values(), self.cursor, self.local]
         )
 
 
@@ -141,6 +143,7 @@ class DispatcherSource(MonitorSource):
     def __init__(self, config: Config) -> None:
         super().__init__(config)
         self.units: list[MoEMonitorUnit] = []
+        self._input_group: _ResolvedGroup | None = None
         self._accum: dict[str, _UnitAccum] = {}
         self._window: dict[str, _UnitWindow] = {}
         # Batches one logging window spans; MonitoringCallback assigns it
@@ -152,16 +155,12 @@ class DispatcherSource(MonitorSource):
         # Forwards one optimizer batch runs on this rank; sizes the row
         # blocks. Resolved in fit_start.
         self._forwards_per_batch = 1
-        # Window keys that must be kept, resolved against the masks: a series
-        # whose mask is unset reads "global", so that is the key it needs.
+        # Window keys required by the configured series.
         self._needs_sums: set[str] = set()
         self._needs_rows: set[str] = set()
-        # Per-token masks of the CURRENT forward, (T,) bool, True = keep.
+        # Compiled dispatch reads one mask row per prepared PP microbatch.
         self._padding_mask_T: torch.Tensor | None = None
         self._prefix_mask_T: torch.Tensor | None = None
-        # Masks built at after_dataloader (one event per microbatch, all before
-        # the first forward), consumed by microbatch_start in the same order.
-        self._mask_queue: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._masks_enabled = False
         # Step the cached max_vio below was computed for; -1 means "no cache".
         self._max_vio_step = -1
@@ -172,11 +171,11 @@ class DispatcherSource(MonitorSource):
         kept = self._filter_fqns([unit.name for unit in units], "MoE units")
         self.units = [unit for unit in units if unit.name in kept]
 
-        masked = [s for s in self.config.max_vio if s.window != MaxVioWindow.global_]
-        self._masks_enabled = bool(masked)
+        self._masks_enabled = any(
+            series.window != MaxVioWindow.global_ for series in self.config.max_vio
+        )
         self._padding_mask_T = None
         self._prefix_mask_T = None
-        self._mask_queue.clear()
 
         pp_splits = 1
         if state.parallel_dims.pp_enabled:
@@ -185,19 +184,25 @@ class DispatcherSource(MonitorSource):
                 // state.config.parallelism.pipeline_parallel_microbatch_size
             )
         self._forwards_per_batch = state.gradient_accumulation_steps * pp_splits
-        self._pp_splits = pp_splits
         self._forwards_checked = False
 
         self._needs_sums = {MaxVioWindow.global_}
         self._needs_rows = set()
         for series in self.config.max_vio:
-            key = self._resolved_window(series.window)
             if series.level == MaxVioLevel.batch:
-                self._needs_sums.add(key)
+                self._needs_sums.add(series.window)
             else:
-                self._needs_rows.add(key)
+                self._needs_rows.add(series.window)
 
-        ep_mesh = state.parallel_dims.get_optional_mesh("ep")
+        dims = state.parallel_dims
+        ep_mesh = dims.get_optional_mesh("ep")
+        self._input_group = None
+        if dims.get_optional_mesh("cp") is not None:
+            assert self.reducer is not None
+            if ep_mesh is None:
+                self._input_group = self.reducer._resolve_group("cp")
+            elif dims.tp == 1:
+                self._input_group = self.reducer._resolve_group("expert_loss")
         ep_size = ep_mesh.size() if ep_mesh is not None else 1
         self._accum.clear()
         self._window.clear()
@@ -227,11 +232,9 @@ class DispatcherSource(MonitorSource):
         self._window.clear()
 
     def _masked_histogram(
-        self, observation: DispatchObservation, mask_T: torch.Tensor | None
-    ) -> torch.Tensor | None:
+        self, observation: DispatchObservation, mask_T: torch.Tensor
+    ) -> torch.Tensor:
         """The global histogram with the masked-out tokens removed."""
-        if mask_T is None:
-            return None
         ids_TK = observation.topk_expert_ids_TK
         if mask_T.numel() != ids_TK.shape[0]:
             raise ValueError(
@@ -246,17 +249,11 @@ class DispatcherSource(MonitorSource):
         out = torch.zeros(num_experts + 1, dtype=torch.int64, device=flat.device)
         return out.scatter_add_(0, flat, weights)[:num_experts]
 
-    def _resolved_window(self, window: MaxVioWindow) -> MaxVioWindow:
-        """The window key a series actually reads."""
-        if window == MaxVioWindow.global_ or not self._masks_enabled:
-            return MaxVioWindow.global_
-        return window
-
     def _observe(self, accum: _UnitAccum):
         """Fold one ``dispatch()`` into the batch in progress."""
         sums = accum.sums
         rows = accum.rows
-        cursor, local, routed = accum.cursor, accum.local, accum.routed
+        cursor, local = accum.cursor, accum.local
 
         def observe(observation: DispatchObservation) -> None:
             if self._is_recompute() or in_metadata_probe():
@@ -311,7 +308,6 @@ class DispatcherSource(MonitorSource):
                         dtype=torch.int64,
                     )
                 )
-                routed.add_(hists[MaxVioWindow.global_].sum())
                 if not torch.compiler.is_compiling() and self.active:
                     scores = observation.requested_topk_scores
                     keep = observation.capacity_keep_mask
@@ -353,108 +349,68 @@ class DispatcherSource(MonitorSource):
             },
             cursor=torch.zeros((), dtype=torch.long, device=device),
             local=zeros(num_experts),
-            routed=torch.zeros((), dtype=torch.long, device=device),
         )
 
-    def after_dataloader(self, state: ObserverState) -> None:
-        """Build this microbatch's masks; one event per microbatch, pre-forward."""
-        if not self._masks_enabled or state.labels is None:
+    def batch_prepared(self, state: ObserverState) -> None:
+        """Install the prepared local masks before the pipeline runs its forwards."""
+        if not self._masks_enabled or not self._accum:
             return
-        labels = state.labels
-        attention = (state.input_dict or {}).get("attention_mask")
-        padding = (
-            attention.reshape(-1).to(torch.bool)
-            if attention is not None
-            else torch.ones(labels.numel(), dtype=torch.bool)
-        )
-        self._mask_queue.append((padding, labels.reshape(-1) != IGNORE_INDEX))
-
-    def microbatch_start(self, state: ObserverState) -> None:
-        """Point the observer at this forward's masks before it runs."""
-        if not self._mask_queue:
-            return
-        padding, prefix = self._mask_queue.pop(0)
-        padding = padding.reshape(self._pp_splits, -1)
-        prefix = prefix.reshape(self._pp_splits, -1)
-        buffer = self._padding_mask_T
-        if buffer is not None and padding.shape == buffer.shape:
-            buffer.copy_(padding)
-            self._prefix_mask_T.copy_(prefix)
-        else:
-            device = state.device if state.device is not None else padding.device
-            self._padding_mask_T = padding.to(device)
-            self._prefix_mask_T = prefix.to(device)
+        parts = state.prepared_tokens
+        labels = parts[0].labels
+        shape = (len(parts), labels.numel())
+        if self._padding_mask_T is None or self._padding_mask_T.shape != shape:
+            self._padding_mask_T = labels.new_empty(shape, dtype=torch.bool)
+            self._prefix_mask_T = torch.empty_like(self._padding_mask_T)
+        assert self._prefix_mask_T is not None
+        for index, (labels, token_mask) in enumerate(parts):
+            if token_mask is None:
+                self._padding_mask_T[index].fill_(True)
+            else:
+                self._padding_mask_T[index].copy_(token_mask.reshape(-1))
+            torch.ne(labels.reshape(-1), IGNORE_INDEX, out=self._prefix_mask_T[index])
 
     def batch_start(self, state: ObserverState) -> None:
         super().batch_start(state)
-        self._mask_queue.clear()
         for accum in self._accum.values():
             accum.zero_()
 
     def _max_vio(
         self,
-        microbatch_hists: list[torch.Tensor],
-        parallel_dims: object,
+        stacked: torch.Tensor,
         *,
-        concat_over_ep: bool,
+        ep_mesh: DeviceMesh | None,
         level: MaxVioLevel,
-        full_expert_space: bool = False,
-    ) -> float | None:
-        """Window-averaged (max-mean)/mean of a per-microbatch histogram list.
-
-        ``level`` selects the aggregation:
-          - ``"microbatch"``: violation of each microbatch, averaged;
-          - ``"batch"``: one entry per optimizer batch (the window stores batch
-            sums), the histogram summed over the data ranks, then violation,
-            then averaged;
-          - ``"ep_group"``: as microbatch, with the per-expert axis folded
-            into ep_size device groups first (device imbalance).
-        Only ``"batch"`` pools the histogram across data ranks; the other two
-        take the plain mean of the per-rank scalars.
-        """
-        if not microbatch_hists:
-            return None
-        # Entries are (E,) histograms or (forwards, E) blocks — one block per
-        # batch is how the window stores per-forward rows.
-        stacked = torch.cat(
-            [hist.reshape(-1, hist.shape[-1]) for hist in microbatch_hists]
-        )  # [n_microbatches, E_local]
-        ep_size = 1
-        if concat_over_ep:
-            ep_mesh = parallel_dims.get_optional_mesh("ep")
-            if ep_mesh is not None and ep_mesh.size() > 1:
-                ep_size = ep_mesh.size()
-                if full_expert_space:
-                    stacked = stacked.contiguous()
-                    dist.all_reduce(stacked, group=ep_mesh.get_group())
-                else:
-                    stacked = _gather_concat(stacked, parallel_dims, "ep", dim=-1)
-
+    ) -> torch.Tensor | None:
+        """Evaluate imbalance on the window's expert histograms."""
+        batch = level == MaxVioLevel.batch
+        reducer = self.reducer
+        assert reducer is not None
         if level == MaxVioLevel.ep_group:
+            ep_size = ep_mesh.size() if ep_mesh is not None else 1
             if ep_size <= 1:
                 return None
             rows, num_experts = stacked.shape
             stacked = stacked.reshape(rows, ep_size, num_experts // ep_size).sum(-1)
-
-        data_mesh = parallel_dims.get_optional_mesh("loss")
-        pooled = level == MaxVioLevel.batch
-        if pooled and data_mesh is not None and data_mesh.size() > 1:
-            dist.all_reduce(stacked, group=data_mesh.get_group())
+        elif not batch:
+            replicas = reducer.group_ranks("ep") if ep_mesh is not None else None
+            if self._input_group is not None:
+                stacked = reducer._reduce_resolved(
+                    stacked, self._input_group, ReduceOp.sum, replica_ranks=replicas
+                )
+            else:
+                stacked = reducer.reduce_stage(stacked, CP_SUM, replica_ranks=replicas)
 
         vio = apply_stat_op(
             stacked.double(), AxisSpec(), StatOpConfig(op="max_vio", dim=-1)
         )
-        avg = vio.mean()
-        if not pooled and data_mesh is not None and data_mesh.size() > 1:
-            dist.all_reduce(avg, group=data_mesh.get_group())
-            avg = avg / data_mesh.size()
-        return float(avg.item())
+        return vio.mean()
 
     def after_optimizer_step(self, state: ObserverState) -> None:
         del state
-        if not self._forwards_checked:
+        if not self._forwards_checked and self._accum:
             self._forwards_checked = True
-            for name, (forwards, _) in self._read_counters().items():
+            cursors = torch.stack([accum.cursor for accum in self._accum.values()])
+            for name, forwards in zip(self._accum, cursors.tolist(), strict=True):
                 # A unit switched off by the gate dispatches nothing.
                 if forwards and forwards != self._forwards_per_batch:
                     raise ValueError(
@@ -473,9 +429,14 @@ class DispatcherSource(MonitorSource):
         names = list(self._accum)
         if not names:
             return {}
-        stacked = torch.stack(
-            [torch.stack((self._accum[n].cursor, self._accum[n].routed)) for n in names]
+        forwards = torch.stack([self._accum[name].cursor for name in names])
+        routed = torch.stack(
+            [self._accum[name].sums[MaxVioWindow.global_].sum() for name in names]
         )
+        if self._input_group is not None and self._input_group.name == "cp":
+            assert self.reducer is not None
+            routed = self.reducer.reduce_stage(routed, CP_SUM)
+        stacked = torch.stack((forwards, routed), dim=1)
         return {n: (int(f), int(r)) for n, (f, r) in zip(names, stacked.cpu().tolist())}
 
     def max_vio_by_unit(self, state: ObserverState) -> dict[str, dict[str, float]]:
@@ -484,31 +445,96 @@ class DispatcherSource(MonitorSource):
             return self._max_vio_cache
 
         parallel_dims = state.parallel_dims
+        ep_mesh = parallel_dims.get_optional_mesh("ep")
+        ep_size = ep_mesh.size() if ep_mesh is not None else 1
+        pack_scalars = parallel_dims.get_optional_mesh("cp") is not None
+        reducer = self.reducer
+        assert reducer is not None
+        by_window: dict[tuple[str, bool], list[MaxVioConfig]] = {}
+        for variant in self.config.max_vio:
+            key = (variant.window, variant.level == MaxVioLevel.batch)
+            by_window.setdefault(key, []).append(variant)
         result: dict[str, dict[str, float]] = {}
+        pending: dict[
+            tuple[str, str], tuple[ReduceStageConfig | None, torch.Tensor]
+        ] = {}
         for unit in self.units:
             if unit.dispatcher is None:
                 continue
             window = self._window.get(unit.name)
-            filled = window.filled if window is not None else 0
             values: dict[str, float] = {}
-            for variant in self.config.max_vio:
-                key = self._resolved_window(variant.window)
-                source = (
-                    window.sums if variant.level == MaxVioLevel.batch else window.rows
-                )
-                buf = source.get(key) if window is not None else None
-                value = self._max_vio(
-                    [window.batches(buf)] if buf is not None and filled else [],
-                    parallel_dims,
-                    concat_over_ep=True,
-                    level=variant.level,
-                    full_expert_space=key != MaxVioWindow.global_,
-                )
-                if value is not None:
-                    values[variant.name] = value
-            if window is not None:
+            if window is not None and window.filled:
+                for (key, batch), variants in by_window.items():
+                    buf = (window.sums if batch else window.rows).get(key)
+                    if buf is None:
+                        continue
+                    stacked = window.batches(buf).reshape(-1, buf.shape[-1])
+                    ep_multiplier = 1
+                    if ep_mesh is not None and ep_size > 1:
+                        if key == MaxVioWindow.global_:
+                            stacked = _gather_concat(stacked, ep_mesh, dim=-1)
+                        elif batch and not parallel_dims.tp_enabled:
+                            # At TP=1, LOSS spans each EP block. Preserve one
+                            # copy of the block's histogram per EP rank.
+                            ep_multiplier = ep_size
+                        else:
+                            stacked = stacked.clone(
+                                memory_format=torch.contiguous_format
+                            )
+                            dist.all_reduce(stacked, group=ep_mesh.get_group())
+                    if batch:
+                        stacked = reducer.reduce_stage(stacked, LOSS_SUM)
+                        if ep_multiplier > 1:
+                            stacked = stacked * ep_multiplier
+                    for variant in variants:
+                        value = self._max_vio(
+                            stacked, ep_mesh=ep_mesh, level=variant.level
+                        )
+                        if value is None:
+                            continue
+                        stage = _MAX_VIO_REDUCTIONS.get(variant.level)
+                        if pack_scalars:
+                            pending[unit.name, variant.name] = (stage, value)
+                        else:
+                            if stage is not None:
+                                value = reducer.reduce_stage(value, stage)
+                            values[variant.name] = float(value.item())
                 window.filled = 0
             result[unit.name] = values
+
+        if pending:
+            by_stage: dict[
+                ReduceStageConfig | None, list[tuple[tuple[str, str], torch.Tensor]]
+            ] = {}
+            for name, (stage, value) in pending.items():
+                by_stage.setdefault(stage, []).append((name, value))
+            packed_names = []
+            packed_values = []
+            for stage, entries in by_stage.items():
+                names, scalars = zip(*entries, strict=True)
+                packed = torch.stack(scalars)
+                if stage is not None:
+                    packed = reducer.reduce_stage(packed, stage)
+                packed_names.extend(names)
+                packed_values.append(packed)
+            packed = (
+                packed_values[0]
+                if len(packed_values) == 1
+                else torch.cat(packed_values)
+            )
+            for (unit_name, series), scalar in zip(
+                packed_names, packed.tolist(), strict=True
+            ):
+                result[unit_name][series] = float(scalar)
+
+        result = {
+            unit_name: {
+                variant.name: values[variant.name]
+                for variant in self.config.max_vio
+                if variant.name in values
+            }
+            for unit_name, values in result.items()
+        }
 
         self._max_vio_step = state.step
         self._max_vio_cache = result
@@ -520,6 +546,7 @@ class DispatcherSource(MonitorSource):
             return
 
         parallel_dims = state.parallel_dims
+        ep_mesh = parallel_dims.get_optional_mesh("ep")
         max_vio = self.max_vio_by_unit(state)
         metrics: dict[str, float] = {}
         model_level: dict[str, float] = {}
@@ -534,9 +561,9 @@ class DispatcherSource(MonitorSource):
         drop_by_unit: dict[str, list[float]] = {}
         if drop_names:
             drop_totals = torch.stack([self._accum[name].drop for name in drop_names])
-            ep_mesh = parallel_dims.get_optional_mesh("ep")
-            if ep_mesh is not None and ep_mesh.size() > 1:
-                dist.all_reduce(drop_totals, group=ep_mesh.get_group())
+            mesh = self._input_group.mesh if self._input_group is not None else ep_mesh
+            if mesh is not None and mesh.size() > 1:
+                dist.all_reduce(drop_totals, group=mesh.get_group())
             drop_by_unit = dict(zip(drop_names, drop_totals.tolist(), strict=True))
 
         counters = self._read_counters()
@@ -563,26 +590,31 @@ class DispatcherSource(MonitorSource):
                 }.items():
                     metrics[f"{prefix}/token_drop/{leaf}"] = value
 
-            for leaf, vector, vector_metrics in (
+            for leaf, vector, vector_metrics, replica_group in (
                 (
                     "local_tokens_per_expert",
                     local_sum,
                     self.config.local_tokens_metrics,
+                    None,
                 ),
                 (
                     "global_tokens_per_local_expert",
-                    _gather_concat(glob_sum, parallel_dims, "ep"),
+                    glob_sum,
                     self.config.global_tokens_metrics,
+                    "ep",
                 ),
             ):
-                if vector is None or vector.numel() == 0 or not vector_metrics:
+                if not vector_metrics or vector.numel() == 0:
                     continue
+                if replica_group == "ep":
+                    vector = _gather_concat(vector, ep_mesh)
                 self._record(
                     Sample(
                         name=f"{prefix}/{leaf}",
                         value=vector.double(),
                         axes=AxisSpec(names=("expert",)),
                         metrics=vector_metrics,
+                        replica_group=replica_group,
                     )
                 )
 
@@ -596,7 +628,7 @@ class DispatcherSource(MonitorSource):
 
         pp_mesh = parallel_dims.get_optional_mesh("pp")
         leaves = tuple(variant.name for variant in self.config.max_vio)
-        if pp_mesh is not None and pp_mesh.size() > 1:
+        if leaves and pp_mesh is not None and pp_mesh.size() > 1:
             pooled = torch.tensor(
                 [model_level.get(leaf, 0.0) for leaf in leaves]
                 + [float(model_level_layers.get(leaf, 0)) for leaf in leaves],

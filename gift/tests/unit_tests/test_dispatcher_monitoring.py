@@ -143,7 +143,7 @@ def test_dispatcher_source_counts_all_six_training_forwards():
             assert rows.shape == (6, 2)
             assert torch.equal(rows.sum(-1), torch.full((6,), 4, dtype=torch.int64))
         assert int(accum.local.sum()) == 24
-        assert int(accum.routed) == 24
+        assert int(accum.sums["global"].sum()) == 24
         torch.testing.assert_close(
             accum.drop,
             torch.tensor([24, 24, 24, 0, 24, 0], dtype=torch.float64),

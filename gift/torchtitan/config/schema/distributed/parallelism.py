@@ -3,8 +3,12 @@
 from math import prod
 
 
-def sequence_length_divisor(*, tp: int, cp: int) -> int:
-    """Native decoder partitioning: sequence parallel TP and balanced CP halves."""
+def sequence_length_divisor(
+    *, tp: int, cp: int, attention_mode: str = "sequence"
+) -> int:
+    """Contiguous head exchanges or paired sequence-CP chunks, with sequence TP."""
+    if attention_mode in ("a2a", "a2a_ag"):
+        return tp * cp
     return tp * (2 * cp if cp > 1 else 1)
 
 

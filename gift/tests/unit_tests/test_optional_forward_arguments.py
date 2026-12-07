@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from tests.unit_tests.test_mtp import _make_tiny_decoder
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.config import ActivationCheckpointConfig, CompileConfig
 from torchtitan.distributed.activation_checkpoint import apply_ac
 from torchtitan.distributed.compile import apply_compile
@@ -45,9 +46,18 @@ def _assert_gradients_equal(actual, expected) -> None:
 
 def _run_decoder(model, tokens, labels, *, pass_none):
     model.zero_grad(set_to_none=True)
-    metadata = make_batch_metadata(tokens)
+    metadata = make_batch_metadata(
+        tokens, num_mtp_heads=model._num_mtp_heads if model.training else 0
+    )
     if pass_none:
-        metadata = metadata._replace(token_mask=None, token_labels_mask=None)
+        metadata = metadata._replace(
+            token_mask=None,
+            token_labels_mask=None,
+            mtp_heads=tuple(
+                head._replace(token_mask=None, token_labels_mask=None)
+                for head in metadata.mtp_heads
+            ),
+        )
     prediction = model(tokens, batch_metadata=metadata)
 
     if model.training:
@@ -55,13 +65,13 @@ def _run_decoder(model, tokens, labels, *, pass_none):
 
         loss_fn = MTPLoss.Config(num_chunks=2, loss_weights=[0.2, 0.7]).build()
         loss_fn.set_lm_head(model.lm_head)
-        targets = loss_fn.pack_targets(
-            labels, pre_shift_target_counts=(labels != -100).sum(dim=-1)
-        )
         loss = loss_fn(
             prediction,
-            targets,
-            batch_metadata=make_loss_metadata(targets),
+            labels,
+            batch_metadata=make_loss_metadata(
+                labels,
+                mtp_targets=(shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2)),
+            ),
         )
     else:
         loss = F.cross_entropy(
@@ -115,8 +125,10 @@ def test_built_dense_decoder_and_mtp_match_none_and_all_real_masks(training):
     torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
     _assert_gradients_equal(actual[2], expected[2])
-    for calls in observed.values():
+    for name, calls in observed.items():
         assert len(calls) == 1
+        if name == "mtp":
+            assert calls[0].pop("mtp_batch") is None
         assert set(calls[0]) == {"batch_metadata"}
         assert calls[0]["batch_metadata"].token_mask is None
         assert calls[0]["batch_metadata"].token_labels_mask is None
@@ -240,20 +252,29 @@ def test_cuda_inductor_full_ac_mtp_none_mask_parity():
     results = []
     for pass_none in (False, True):
         model.zero_grad(set_to_none=True)
-        metadata = make_batch_metadata(tokens)
+        metadata = make_batch_metadata(
+            tokens, num_mtp_heads=model._num_mtp_heads if model.training else 0
+        )
         if pass_none:
-            metadata = metadata._replace(token_mask=None, token_labels_mask=None)
+            metadata = metadata._replace(
+                token_mask=None,
+                token_labels_mask=None,
+                mtp_heads=tuple(
+                    head._replace(token_mask=None, token_labels_mask=None)
+                    for head in metadata.mtp_heads
+                ),
+            )
         prediction = model(tokens, batch_metadata=metadata)
         prediction.retain_grad()
         loss_fn = MTPLoss.Config(num_chunks=2, loss_weights=[0.2, 0.7]).build()
         loss_fn.set_lm_head(model.lm_head)
-        targets = loss_fn.pack_targets(
-            labels, pre_shift_target_counts=(labels != -100).sum(dim=-1)
-        )
         loss = loss_fn(
             prediction,
-            targets,
-            batch_metadata=make_loss_metadata(targets),
+            labels,
+            batch_metadata=make_loss_metadata(
+                labels,
+                mtp_targets=(shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2)),
+            ),
         )
         loss.backward()
         results.append(

@@ -24,7 +24,6 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
 )
 from torchtitan.callbacks.metrics.stats import (
     _ACC_DTYPE,
-    _assert_order_stat_size,
     _local_tensor,
     _validate_reduce_mode,
     _warn_full_tensor_fallback,
@@ -110,7 +109,6 @@ def compute_segment_metric(
         )
     # Validate while the original shard placements are still available.
     MetricPipeline(metric, reducer)._guard_double_reduction(value, tuple(stages))
-    _assert_order_stat_size(stats[-1].op, value.numel(), metric.name)
     if isinstance(value, Float8BlockwiseQTensor):
         value = _local_tensor(value)
     vector = value.detach().float()
@@ -119,7 +117,7 @@ def compute_segment_metric(
     op = stats[-1]
     support = reducer.shard_stats
     ragged = isinstance(vector, reducer.ragged_tensor_types)
-    if ragged and metric.dtensor_mode == DTensorMode.partial_stats:
+    if ragged:
         assert support is not None
         try:
             result, finish = _segment_expert_stat(
@@ -137,7 +135,6 @@ def compute_segment_metric(
             if finish is not None:
                 result = finish(result)
             return result.float(), tuple(stages)
-    if ragged or metric.dtensor_mode == DTensorMode.full_tensor:
         vector = _local_tensor(vector, full_tensor=True, shard_stats=support)
     rows = vector.reshape(num_segments, -1)
     op = replace(op, dim=1)
@@ -631,37 +628,24 @@ class OptimizerSource(MonitorSource):
             raise ValueError("Packed optimizer metrics are recorded once per step")
         assert self.reducer is not None, "MonitorSource records before fit_start"
         for metric in sample.metrics:
-            variants = [("", metric)]
-            if (
-                self.debug_full_tensor
-                and isinstance(sample.value, self.reducer.sharded_tensor_types)
-                and metric.dtensor_mode == DTensorMode.partial_stats
-            ):
-                variants.append(
-                    (
-                        "debug_full/",
-                        replace(metric, dtensor_mode=DTensorMode.full_tensor),
+            values, stages = compute_segment_metric(
+                sample.value,
+                metric,
+                self.reducer,
+                num_segments=len(names),
+                num_groups=self._segment_groups[param_name],
+            )
+            tag = self._resolve_tag(sample.name, metric.name)
+            for name, value in zip(names, values):
+                self._records.append(
+                    MetricRecord(
+                        name=tag.replace(param_name, name),
+                        value=value,
+                        step=self._step,
+                        reduce=metric.reduce,
+                        pending_stages=stages,
                     )
                 )
-            for prefix, variant in variants:
-                values, stages = compute_segment_metric(
-                    sample.value,
-                    variant,
-                    self.reducer,
-                    num_segments=len(names),
-                    num_groups=self._segment_groups[param_name],
-                )
-                tag = prefix + self._resolve_tag(sample.name, metric.name)
-                for name, value in zip(names, values):
-                    self._records.append(
-                        MetricRecord(
-                            name=tag.replace(param_name, name),
-                            value=value,
-                            step=self._step,
-                            reduce=variant.reduce,
-                            pending_stages=stages,
-                        )
-                    )
 
     def _update_tensor(
         self,

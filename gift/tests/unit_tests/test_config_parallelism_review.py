@@ -17,8 +17,8 @@ CASES = [
     ),
     (
         "gift_3_5_debug.yaml",
-        [("parallelism.context_parallel_degree", "2")],
-        "Context Parallel does not support ['gdn'].",
+        [("parallelism.context_parallel.degree", "2")],
+        "without BLOCK_CAUSAL/VARLEN CP boundaries",
     ),
     (
         "gift_moe_debug.yaml",
@@ -27,26 +27,26 @@ CASES = [
     ),
     (
         "gift_moe_debug.yaml",
-        [("parallelism.context_parallel_degree", "2")],
-        "MTP is incompatible with context",
+        [("parallelism.context_parallel.degree", "2")],
+        "without BLOCK_CAUSAL/VARLEN CP boundaries",
     ),
     (
         "llama3_debug.yaml",
         [
             ("model.config.blocks.dense.attention.inner_attention.type", "varlen"),
-            ("parallelism.context_parallel_degree", "2"),
+            ("parallelism.context_parallel.degree", "2"),
         ],
-        "Context Parallel does not support ['varlen'].",
+        "Softmax VARLEN CP requires attention_mode=a2a or a2a_ag",
     ),
     (
         "llama4_debug.yaml",
-        [("parallelism.context_parallel_degree", "2")],
-        "Context Parallel does not support ['llama4_chunked'].",
+        [("parallelism.context_parallel.degree", "2")],
+        "llama4_chunked",
     ),
     (
         "deepseek_v3_debug_flex_attn.yaml",
-        [("parallelism.context_parallel_degree", "2")],
-        "Context Parallel does not support ['mla with flex'].",
+        [("parallelism.context_parallel.degree", "2")],
+        "mla with flex",
     ),
     (
         "qwen3_debug.yaml",
@@ -140,13 +140,14 @@ def test_context_parallel_checks_kernels_after_the_first_layer(experiment):
     tree = decode(ModelSection, document.data["model"]).config.materialize()
     tree.mtp = None
     tree.layers[1].attention.inner_attention = FlashAttention2Config()
-    trainer.parallelism.context_parallel_degree = 2
+    trainer.parallelism.context_parallel.degree = 2
+    trainer.parallelism.context_parallel.attention_mode = "a2a"
     from torchtitan.config.validation import ValidationContext, validate_typed_config
 
     result = validate_typed_config(trainer, tree, ValidationContext(stage="pre_submit"))
     assert any(
         "mla with flash_fa2" in issue.message
-        and issue.path == "parallelism.context_parallel_degree"
+        and issue.path == "parallelism.context_parallel.degree"
         for issue in result.errors
     ), result.errors
 

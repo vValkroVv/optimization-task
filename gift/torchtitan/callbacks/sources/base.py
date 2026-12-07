@@ -5,7 +5,6 @@ from dataclasses import dataclass, field, replace
 from functools import reduce
 
 import torch
-from torch.distributed.tensor import DTensor
 from torch.utils._python_dispatch import _disable_current_modes
 
 from typing import TypeAlias
@@ -17,18 +16,20 @@ from torchtitan.config.schema.callbacks.sources.base import (
 from torchtitan.config.schema.callbacks.sources.base import FilteredSourceConfig
 from torchtitan.callbacks.base import Observer, ObserverState
 from torchtitan.config import Configurable
-from torchtitan.callbacks.metrics.reducers import ParallelReducer
+from torchtitan.callbacks.metrics.reducers import LOSS_SUM, ParallelReducer
 from torchtitan.callbacks.metrics.sample import MetricRecord, Sample
+from torchtitan.callbacks.metrics.stat_ops import _ACC_DTYPE
 from torchtitan.config.schema.callbacks.metrics.sample import (
-    DTensorMode,
     ReduceOp,
     AxisSpec,
     MetricConfig,
-    ReduceConfig,
-    ReduceStageConfig,
 )
-from torchtitan.callbacks.metrics.stats import _local_tensor, MetricPipeline
-from torchtitan.ops.float8.fp8_tensor import Float8BlockwiseQTensor
+from torchtitan.callbacks.metrics.stats import (
+    compute_sample_stats,
+    is_loss_mean,
+    MetricStats,
+)
+from torchtitan.callbacks.metrics.cp_stats.accumulation import finish_cp_captures
 from torchtitan.tools.logging import logger
 from torchtitan.tools.parameter_names import canonical_fqn
 
@@ -58,14 +59,69 @@ def iter_logical_weights(
 class _CaptureAccum:
     """One tag's captures within a batch, combined when the batch ends."""
 
-    # First reduce-stage op of the metric; None means "cannot combine".
-    op: str | None
-    reduce: ReduceConfig
-    pending: tuple[ReduceStageConfig, ...]
-    # Only read to name the metric in the "captured twice, no reduce op" error.
-    metric_name: str
-    values: list[torch.Tensor] = field(default_factory=list)
-    weights: list[float] = field(default_factory=list)
+    # None disallows combining captures.
+    op: ReduceOp | None
+    metric: MetricConfig
+    token_capture: bool
+    weighted_results: list[tuple[MetricStats, float]] = field(default_factory=list)
+
+    def add(self, result: MetricStats, weight: float) -> None:
+        if result.sum_count and self.weighted_results:
+            first, previous_weight = self.weighted_results[0]
+            assert first.sum_count
+            first.value.add_(result.value)
+            self.weighted_results[0] = first, previous_weight + weight
+            return
+        contribution = result.cp_contribution
+        # A single capture can use its original divisor at flush.
+        if (
+            self.op == ReduceOp.mean
+            and contribution is not None
+            and len(self.weighted_results) == 1
+            and (contribution.divisor is None or contribution.fuse_loss_mean)
+        ):
+            first, total_weight = self.weighted_results[0]
+            previous = first.cp_contribution
+            if previous is not None and (
+                previous.divisor is None or previous.fuse_loss_mean
+            ):
+                if weight:
+                    if total_weight:
+                        if previous.divisor is not None:
+                            first.value.mul_(total_weight / previous.divisor)
+                            first.cp_contribution = replace(previous, divisor=None)
+                        divisor = contribution.divisor
+                        scale = 1.0 if divisor is None else weight / divisor
+                        first.value.add_(result.value, alpha=scale)
+                        result = first
+                    self.weighted_results[0] = (result, total_weight + weight)
+                return
+        self.weighted_results.append((result, weight))
+
+    def combine(self) -> torch.Tensor:
+        results = self.weighted_results
+        first, _ = results[0]
+        if len(results) == 1:
+            return first.value
+        values = (result.value for result, _ in results)
+        if self.op == ReduceOp.max:
+            return reduce(torch.maximum, values)
+        if self.op == ReduceOp.min:
+            return reduce(torch.minimum, values)
+        if self.op == ReduceOp.sum:
+            return reduce(operator.add, values)
+        nonempty = [(result.value, weight) for result, weight in results if weight]
+        if not nonempty:
+            return first.value
+        used_values, used_sizes = zip(*nonempty, strict=True)
+        if len(used_values) == 1:
+            return used_values[0]
+        stacked = torch.stack(torch.broadcast_tensors(*used_values), dim=-1)
+        total = sum(used_sizes)
+        weighted = stacked.to(_ACC_DTYPE)
+        # Scalar coefficients avoid a blocking host-to-device copy per tag.
+        torch._foreach_mul_(weighted.unbind(-1), [size / total for size in used_sizes])
+        return weighted.sum(-1).to(stacked.dtype)
 
 
 class MonitorSource(Configurable, Observer):
@@ -87,7 +143,6 @@ class MonitorSource(Configurable, Observer):
         self.active = False
         self._active_before_validation = False
         self.reducer: ParallelReducer | None = None
-        self.debug_full_tensor = False
         self._step = 0
         self._records: list[MetricRecord] = []
         self._capture_accum: dict[str, _CaptureAccum] = {}
@@ -134,7 +189,7 @@ class MonitorSource(Configurable, Observer):
         self._handles.clear()
 
     def _record(self, sample: Sample, *, accumulate: bool = False) -> None:
-        """Compute every metric of the sample and emit one record per metric..
+        """Compute every metric of the sample and emit one record per metric.
 
         With ``accumulate=True`` the computed values are stashed instead of
         recorded and combined into one record per tag when the batch ends —
@@ -148,105 +203,75 @@ class MonitorSource(Configurable, Observer):
             return
         assert self.reducer is not None, "MonitorSource records before fit_start"
         with _disable_current_modes(), torch.no_grad():
-            value = sample.value
-            if isinstance(value, torch.Tensor):
-                if isinstance(value, Float8BlockwiseQTensor):
-                    value = _local_tensor(value)
-                value = value.detach()
-                if not value.is_floating_point():
-                    value = value.float()
-            weight = float(value.numel()) if isinstance(value, torch.Tensor) else 1.0
-            stats = self.reducer.shard_stats
-            ragged = isinstance(value, self.reducer.ragged_tensor_types)
-            work: list[tuple[str, MetricConfig, MetricPipeline]] = []
-            for metric in sample.metrics:
-                variants = [("", metric)]
-                if (
-                    self.debug_full_tensor
-                    and (isinstance(value, DTensor) or ragged)
-                    and metric.dtensor_mode == DTensorMode.partial_stats
-                ):
-                    variants.append(
-                        (
-                            "debug_full/",
-                            replace(metric, dtensor_mode=DTensorMode.full_tensor),
-                        )
-                    )
-                for tag_prefix, variant in variants:
-                    pipeline = MetricPipeline(variant, self.reducer)
-                    name = tag_prefix + self._resolve_tag(sample.name, metric.name)
-                    work.append((name, variant, pipeline))
-
-            results = {}
-            deferred = []
-            for index, (_, _, pipeline) in enumerate(work):
-                result = pipeline.compute_stats(
-                    value, sample.axes, defer_full_tensor=ragged
+            results, weight, replica_ranks = compute_sample_stats(
+                sample, reducer=self.reducer, accumulate=accumulate
+            )
+            for index, metric in enumerate(sample.metrics):
+                name = self._resolve_tag(sample.name, metric.name)
+                result = results[index]
+                result.replica_ranks = (
+                    None if result.sum_count else result.replica_ranks or replica_ranks
                 )
-                if result is None:
-                    deferred.append(index)
-                else:
-                    results[index] = result
-            if deferred:
-                assert isinstance(value, torch.Tensor)
-                reduce_first: dict[tuple[ReduceStageConfig, ...], list[int]] = {}
-                other_deferred = []
-                for index in deferred:
-                    prefix = work[index][2].collect_leading_reductions()
-                    if prefix:
-                        reduce_first.setdefault(prefix, []).append(index)
-                    else:
-                        other_deferred.append(index)
-                full_value = _local_tensor(
-                    value, full_tensor=True, dtype=torch.float32, shard_stats=stats
-                )
-                try:
-                    for index in other_deferred:
-                        pipeline = work[index][2]
-                        result = pipeline.compute_stats(
-                            value, sample.axes, full_value=full_value
-                        )
-                        assert result is not None
-                        results[index] = result
-                    # Share each leading reduction within this sample, then
-                    # release its full-sized result before the next prefix.
-                    copies = self.reducer.ranks_of(value.device_mesh)
-                    for prefix, indices in reduce_first.items():
-                        reduced, reduced_copies = self.reducer.reduce_counting_copies(
-                            full_value, prefix, copies
-                        )
-                        for index in indices:
-                            pipeline = work[index][2]
-                            results[index] = (
-                                pipeline.compute_after_reductions(
-                                    reduced, sample.axes, copies=reduced_copies
-                                ),
-                                (),
-                                (),
-                            )
-                        del reduced
-                finally:
-                    del full_value
-
-            for index, (name, variant, pipeline) in enumerate(work):
-                computed, pending, post = results[index]
+                token_capture = sample.token_batch_dim is not None
                 if accumulate:
-                    if post:
-                        computed = pipeline.compute(value, sample.axes)
-                        pending = ()
-                    self._accumulate(name, variant, computed, weight, pending)
-                else:
-                    self._records.append(
-                        MetricRecord(
-                            name=name,
-                            value=computed,
-                            step=self._step,
-                            reduce=variant.reduce,
-                            pending_stages=pending,
-                            post_stats=post,
-                            post_axes=sample.axes if post else AxisSpec(),
-                        )
+                    self._accumulate(
+                        name, metric, result, weight, token_capture=token_capture
                     )
+                else:
+                    self._publish(
+                        name,
+                        metric,
+                        result,
+                        token_capture=token_capture,
+                        nonempty=bool(weight),
+                        axes=sample.axes,
+                    )
+
+    def _publish(
+        self,
+        name: str,
+        metric: MetricConfig,
+        result: MetricStats,
+        *,
+        token_capture: bool,
+        nonempty: bool,
+        axes: AxisSpec = AxisSpec(),
+        output_dtype: torch.dtype | None = None,
+    ) -> None:
+        value, pending, sum_count = result.value, result.pending, result.sum_count
+        stages = metric.effective_plan().reductions
+        if (
+            token_capture
+            and len(pending) == 1
+            and pending[0].op == ReduceOp.mean
+            and not sum_count
+            and len(stages) == 1
+            and is_loss_mean(stages[0])
+        ):
+            # A nonlinear statistic has already been combined within the replica.
+            # Each nonempty replica contributes one vote to the loss mean.
+            value = torch.stack(
+                (
+                    value if nonempty else torch.zeros_like(value),
+                    torch.full_like(value, int(nonempty)),
+                ),
+                dim=-1,
+            )
+            pending, sum_count = (LOSS_SUM,), True
+        self._records.append(
+            MetricRecord(
+                name=name,
+                value=value,
+                step=self._step,
+                reduce=metric.reduce,
+                pending_stages=pending,
+                replica_ranks=result.replica_ranks,
+                sum_count=sum_count,
+                post_stats=result.post,
+                post_axes=result.post_axes or axes,
+                output_dtype=output_dtype,
+            )
+        )
 
     @staticmethod
     def _is_recompute() -> bool:
@@ -266,71 +291,61 @@ class MonitorSource(Configurable, Observer):
         self,
         name: str,
         metric: MetricConfig,
-        value: torch.Tensor,
+        result: MetricStats,
         weight: float,
-        pending: tuple[ReduceStageConfig, ...],
+        *,
+        token_capture: bool = False,
     ) -> None:
-        """Stash one capture of a tag; combining waits for the batch to end.
+        """Add one capture to the tag's accumulator.
 
         ``metric`` is carried on the accumulator rather than re-read at flush
         time because a tag is captured by exactly one metric.
         """
-        stages = metric.reduce.effective_stages()
-        accum = self._capture_accum.setdefault(
-            name,
-            _CaptureAccum(
-                op=stages[0].op if stages else None,
-                reduce=metric.reduce,
-                pending=pending,
-                metric_name=metric.name,
-            ),
-        )
-        accum.values.append(value)
-        accum.weights.append(weight)
+        accum = self._capture_accum.get(name)
+        if accum is None:
+            op = metric.effective_plan().capture_op
+            accum = self._capture_accum[name] = _CaptureAccum(
+                op=op, metric=metric, token_capture=token_capture
+            )
+        accum.add(result, weight)
 
     def _flush_captures(self) -> None:
-        """Combine each tag's captures into one record.
-
-        Outside the checkpointed region, so the combiners are free to branch.
-        The weighted mean folds pairwise in capture order, which is how it read
-        when it ran on arrival — a batch ``sum(v*w)/sum(w)`` would round
-        differently and move every mean tag.
-        """
+        """Combine each tag's captures into one record."""
+        if self._capture_accum and self.reducer is not None:
+            finish_cp_captures(
+                [
+                    accum.weighted_results
+                    for accum in self._capture_accum.values()
+                    if any(
+                        result.cp_contribution is not None
+                        for result, _ in accum.weighted_results
+                    )
+                ],
+                self.reducer,
+            )
         for name, accum in self._capture_accum.items():
-            values, weights = accum.values, accum.weights
-            if len(values) > 1 and accum.op is None:
+            weighted_results = accum.weighted_results
+            first, _ = weighted_results[0]
+            if len(weighted_results) > 1 and accum.op is None:
                 raise ValueError(
-                    f"MonitorSource: '{name}' was captured {len(values)} times "
-                    f"in one batch, but metric '{accum.metric_name}' declares "
+                    f"MonitorSource: '{name}' was captured {len(weighted_results)} times "
+                    f"in one batch, but metric '{accum.metric.name}' declares "
                     "no reduce stages, so there is no operator to combine the "
                     "captures with. Give the metric a reduce op, or stop "
                     "hooking a module that runs several times per microbatch."
                 )
-            if accum.op == ReduceOp.max:
-                value = reduce(torch.maximum, values)
-            elif accum.op == ReduceOp.min:
-                value = reduce(torch.minimum, values)
-            elif accum.op == ReduceOp.sum:
-                value = reduce(operator.add, values)
-            else:
-                value, carried = values[0], weights[0]
-                for extra, extra_weight in zip(values[1:], weights[1:]):
-                    if extra_weight == 0:
-                        continue
-                    if carried == 0:
-                        value, carried = extra, extra_weight
-                        continue
-                    total = carried + extra_weight
-                    value = value * (carried / total) + extra * (extra_weight / total)
-                    carried = total
-            self._records.append(
-                MetricRecord(
-                    name=name,
-                    value=value,
-                    step=self._step,
-                    reduce=accum.reduce,
-                    pending_stages=accum.pending,
-                )
+            value = accum.combine()
+            first.value = value if first.pending else value.float()
+            self._publish(
+                name,
+                accum.metric,
+                first,
+                token_capture=accum.token_capture,
+                nonempty=any(weight for _, weight in weighted_results),
+                output_dtype=torch.float32
+                if first.pending
+                and value.dtype in (torch.float64, torch.bfloat16, torch.float16)
+                else None,
             )
         self._capture_accum.clear()
 

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from torchtitan.config.cp_config import CPConfig
 from torchtitan.config.build import prepare_document
 from torchtitan.config.cli import load_document
 from torchtitan.config import ParallelismConfig, TrainingConfig
@@ -152,11 +153,21 @@ def test_schema_accepts_fixed_full_batch_sft_pipeline():
     )
 
 
-@pytest.mark.parametrize("axis", ["tensor", "context"])
-def test_schema_rejects_unsupported_sft_parallel_axes(axis):
-    with pytest.raises(ValueError, match=f"{axis}_parallel_degree"):
+def test_schema_rejects_unaligned_padding_for_sft_cp():
+    with pytest.raises(
+        ValueError, match="SFT CP requires padding_multiple divisible by 2"
+    ):
+        TrainerConfig(
+            loss=ChunkedCELossConfig(),
+            dataloader=StreamingTextDataLoaderConfig(sft_mode=True, padding_multiple=3),
+            parallelism=ParallelismConfig(context_parallel=CPConfig(degree=2)),
+        )
+
+
+def test_schema_rejects_tensor_parallel_for_sft():
+    with pytest.raises(ValueError, match="tensor_parallel_degree"):
         TrainerConfig(
             loss=ChunkedCELossConfig(),
             dataloader=StreamingTextDataLoaderConfig(sft_mode=True),
-            parallelism=ParallelismConfig(**{f"{axis}_parallel_degree": 2}),
+            parallelism=ParallelismConfig(tensor_parallel_degree=2),
         )

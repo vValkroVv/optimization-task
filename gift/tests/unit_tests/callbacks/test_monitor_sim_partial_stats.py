@@ -15,9 +15,7 @@ import pytest
 import torch
 
 from torchtitan.callbacks.metrics import stats as stats_module
-from torchtitan.callbacks.metrics.sample import (
-    Sample,
-)
+from torchtitan.callbacks.metrics.sample import CPShard, Sample
 from torchtitan.config.schema.callbacks.metrics.sample import (
     AxisSpec,
     DTensorMode,
@@ -160,23 +158,20 @@ def _check_against_full(
     results: list[dict[str, torch.Tensor]],
     fulls: dict[str, torch.Tensor],
     stats_by_sample: dict[str, dict[str, list[StatOpConfig]]],
-    *,
-    prefixes: tuple[str, ...] = ("",),
 ) -> None:
     first = results[0]
     for sample, stats in stats_by_sample.items():
         for name, chain in stats.items():
             expected = reference_stats(fulls[sample], chain)
-            for prefix in prefixes:
-                tag = f"{prefix}{sample}/{name}"
-                assert tag in first, f"missing tag {tag}; got {sorted(first)[:10]}..."
-                torch.testing.assert_close(
-                    first[tag],
-                    expected,
-                    equal_nan=True,
-                    msg=lambda m, tag=tag: f"{tag}: {m}",
-                    **_tolerance(name),
-                )
+            tag = f"{sample}/{name}"
+            assert tag in first, f"missing tag {tag}; got {sorted(first)[:10]}..."
+            torch.testing.assert_close(
+                first[tag],
+                expected,
+                equal_nan=True,
+                msg=lambda m, tag=tag: f"{tag}: {m}",
+                **_tolerance(name),
+            )
     for rank, result in enumerate(results[1:], start=1):
         assert result.keys() == first.keys(), f"rank {rank} published other tags"
         for tag, value in result.items():
@@ -194,11 +189,7 @@ def _check_against_full(
     ],
 )
 def test_partial_stats_match_full_tensor(make_world, world_size, case, dtype):
-    """Every whole-tensor stat of a sharded parameter equals the full-tensor stat.
-
-    ``debug_full_tensor`` adds the ``debug_full/`` twin of every metric, which
-    goes through the deferred full-tensor path; both must match the oracle.
-    """
+    """Every whole-tensor stat of a sharded parameter equals the full-tensor stat."""
     layout, param = _case(case, world_size)
     topology = SimTopology(layout)
     fulls = _tensors(dtype)
@@ -215,10 +206,66 @@ def test_partial_stats_match_full_tensor(make_world, world_size, case, dtype):
         ]
 
     world = make_world(layout.world_size)
-    results = run_monitor(
-        world, layout, samples, shard_stats=SimShardStats(), debug_full_tensor=True
-    )
-    _check_against_full(results, fulls, SAMPLE_STATS, prefixes=("", "debug_full/"))
+    results = run_monitor(world, layout, samples, shard_stats=SimShardStats())
+    _check_against_full(results, fulls, SAMPLE_STATS)
+
+
+@pytest.mark.parametrize(
+    ("full", "expected"),
+    [
+        pytest.param(
+            torch.tensor([2**24 - 2, 2**24, 2**24 + 2], dtype=torch.float32),
+            (math.sqrt(8 / 3), 8 / 3, 1.5, math.sqrt(8 / 3) / 2**24),
+            id="large-center",
+        ),
+        pytest.param(
+            torch.tensor([1, 2, 2], dtype=torch.bfloat16),
+            (math.sqrt(2 / 9), 2 / 9, 1.5, math.sqrt(2) / 5),
+            id="bf16",
+        ),
+        pytest.param(torch.empty(0), (0.0,) * 4, id="empty"),
+        pytest.param(torch.tensor([1.0, math.nan]), (math.nan,) * 4, id="nan"),
+    ],
+)
+@pytest.mark.parametrize("layout_kind", ["fsdp", "cp"])
+def test_partial_moments_use_two_fp64_reductions(
+    make_world, full, expected, layout_kind
+):
+    layout, param = _case("gfsdp_even", 4)
+    if layout_kind == "cp":
+        layout = SimLayout(cp=4)
+    topology = SimTopology(layout)
+    names = ("std", "var", "kurtosis", "cv")
+    metrics = _metrics({name: [_op(name)] for name in names})
+
+    def samples(rank: int) -> list[Sample]:
+        if layout_kind == "cp":
+            value = full.tensor_split(layout.cp)[rank]
+            shard = CPShard(dim=0, logical_shape=tuple(full.shape))
+        else:
+            value = sharded_value(full, param, topology, rank)
+            shard = None
+        return [
+            Sample(name="param/{metric}", value=value, metrics=metrics, cp_shard=shard)
+        ]
+
+    world = make_world(layout.world_size)
+    results = run_monitor(world, layout, samples, shard_stats=SimShardStats())
+    collective_shapes = [(), (1,), (), (1,), (), (2,), (), (1,)]
+    if layout_kind == "cp":
+        if full.numel() == 0:
+            collective_shapes = []
+            expected = (0.0, 0.0, 0.0, math.nan)
+        elif full.dtype == torch.bfloat16:
+            # Activation CV keeps its native-dtype mean.
+            expected = (*expected[:3], expected[0] / full.mean().item())
+    for result, log in zip(results, world.logs, strict=True):
+        assert [entry[3] for entry in log] == collective_shapes
+        assert all(entry[4] == torch.float64 for entry in log)
+        actual = torch.stack([result[f"param/{name}"] for name in names])
+        torch.testing.assert_close(
+            actual, actual.new_tensor(expected), rtol=1e-6, atol=0, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize("p", [-1.0, -math.inf])
@@ -381,71 +428,111 @@ def _stat(op: StatOpConfig) -> MetricStepConfig:
     return MetricStepConfig(kind=MetricStepKind.stat, stat=op)
 
 
+@pytest.mark.parametrize(
+    ("group", "op", "expected"),
+    [("batch", ReduceOp.mean, 2 / 3), ("loss", ReduceOp.sum, 4 / 3)],
+)
+def test_cp_histogram_uses_following_rank_reduction(make_world, group, op, expected):
+    layout = SimLayout(dp_shard=2, cp=2)
+    metric = MetricConfig(
+        name="mean",
+        steps=[_stat(_op("bincount")), _reduce(group, op), _stat(_op("mean"))],
+    )
+    indices = (0, 1, 2, 2)
+
+    def samples(rank: int) -> list[Sample]:
+        return [
+            Sample(
+                name="histogram/{metric}",
+                value=torch.tensor([indices[rank]]),
+                metrics=[metric],
+                cp_shard=CPShard(dim=0, logical_shape=(2,)),
+            )
+        ]
+
+    world = make_world(layout.world_size)
+    results = run_monitor(world, layout, samples)
+    for result, log in zip(results, world.logs, strict=True):
+        assert result["histogram/mean"].item() == pytest.approx(expected)
+        assert [entry[3] for entry in log] == [(2,), (2,), (3,), (3,)]
+
+
+def test_cp_capture_op_combines_captures_without_rank_reduction(make_world):
+    layout = SimLayout(cp=2)
+    metric = MetricConfig(
+        name="mean",
+        steps=[
+            _stat(_op("mean")),
+            MetricStepConfig(
+                kind=MetricStepKind.reduce, reduce=ReduceStageConfig(op="mean")
+            ),
+        ],
+    )
+    plan = metric.effective_plan()
+    assert plan.capture_op is ReduceOp.mean
+    assert metric.effective_plan() is plan
+
+    def samples(rank: int) -> list[Sample]:
+        return [
+            Sample(
+                name="activation/{metric}",
+                value=torch.full((length,), float(base + 2 * rank)),
+                metrics=[metric],
+                cp_shard=CPShard(dim=0, logical_shape=(length * layout.cp,)),
+            )
+            for length, base in ((1, 0), (3, 4))
+        ]
+
+    results = run_monitor(
+        make_world(layout.world_size), layout, samples, accumulate=True
+    )
+    for result in results:
+        assert result["activation/mean"].item() == pytest.approx(4.0)
+
+
 EP_LAYOUT = SimLayout(dp_shard=16, ep=4)
 
 
 @pytest.mark.parametrize(
-    "case", ["copies_only", "copies_grown_by_prefix", "distinct_after_stat"]
+    ("prefix", "trailing"),
+    [("fsdp", "fsdp"), (("efsdp", "ep"), "ep"), ("loss", "cp")],
 )
-def test_reduce_after_stat_counts_copies_once(make_world, case):
-    """A reduce stage after the stats of a reduce-first chain still counts copies once.
-
-    ``copies_only``: ``[mean fsdp, norm, sum fsdp]`` on one tensor sharded
-    over fsdp. The trailing sum spans copies only, so the answer is the norm,
-    not ``fsdp`` times it.
-
-    ``copies_grown_by_prefix``: ``[sum (efsdp, ep), norm, sum ep]``. The
-    tensor differs per ep rank; once the prefix summed over ep, every ep rank
-    holds the same result, and the trailing sum over ep must not multiply it.
-
-    ``distinct_after_stat``: ``[mean efsdp, norm, sum ep]``. The prefix
-    leaves each ep rank its own tensor, so the trailing sum adds the distinct
-    norms -- the copy tracking must not suppress a legitimate sum.
-    """
-    if case == "copies_only":
-        layout = SimLayout(dp_shard=8)
-        param = ParamLayout(("fsdp",), ("ragged",), "uneven")
-        steps = [
-            _reduce("fsdp", ReduceOp.mean),
-            _stat(_op("norm")),
-            _reduce("fsdp", ReduceOp.sum),
-        ]
-    else:
-        layout = EP_LAYOUT
-        param = ParamLayout(("efsdp",), ("ragged",), "even")
-        if case == "copies_grown_by_prefix":
-            steps = [
-                _reduce(("efsdp", "ep"), ReduceOp.sum),
+def test_reduce_after_stat_rejects_repeated_axes(prefix, trailing):
+    with pytest.raises(ValueError, match="repeats mesh axis"):
+        MetricConfig(
+            name="chain",
+            steps=[
+                _reduce(prefix, ReduceOp.sum),
                 _stat(_op("norm")),
-                _reduce("ep", ReduceOp.sum),
-            ]
-        else:
-            steps = [
-                _reduce("efsdp", ReduceOp.mean),
-                _stat(_op("norm")),
-                _reduce("ep", ReduceOp.sum),
-            ]
+                _reduce(trailing, ReduceOp.sum),
+            ],
+        )
+
+
+def test_reduce_after_stat_sums_distinct_ep_norms(make_world):
+    layout = EP_LAYOUT
+    param = ParamLayout(("efsdp",), ("ragged",), "even")
     topology = SimTopology(layout)
     base = _tensors(torch.float32)["signed"]
     per_ep = [base + 10.0 * ep for ep in range(layout.ep)]
-    metric = MetricConfig(name="chain", steps=steps)
+    metric = MetricConfig(
+        name="chain",
+        steps=[
+            _reduce("efsdp", ReduceOp.mean),
+            _stat(_op("norm")),
+            _reduce("ep", ReduceOp.sum),
+        ],
+    )
 
     def samples(rank: int) -> list[Sample]:
-        ep = topology.mesh(rank, ("ep",)).get_coordinate()[0] if layout.ep > 1 else 0
+        ep = topology.mesh(rank, ("ep",)).get_coordinate()[0]
         value = sharded_value(per_ep[ep], param, topology, rank, seed=4)
         return [Sample(name="param/{metric}", value=value, metrics=[metric])]
 
     results = run_monitor(
         make_world(layout.world_size), layout, samples, shard_stats=SimShardStats()
     )
-    norms = [torch.linalg.vector_norm(t.double()) for t in per_ep]
-    expected = {
-        "copies_only": norms[0],
-        "copies_grown_by_prefix": torch.linalg.vector_norm(
-            torch.stack(per_ep).double().sum(0)
-        ),
-        "distinct_after_stat": torch.stack(norms).sum(),
-    }[case]
+    expected = sum(torch.linalg.vector_norm(t.double()) for t in per_ep)
     for rank, result in enumerate(results):
         torch.testing.assert_close(
             result["param/chain"], expected, rtol=1e-5, atol=1e-4, msg=f"rank {rank}"
@@ -515,7 +602,7 @@ def test_full_tensor_fallback_warns_once_per_metric(make_world, monkeypatch, cap
     ``norm`` over a middle axis has no partial path (the axis-norm fast path
     covers the first and last axes only), so it falls back to a full gather.
     The warning comes once per metric however many captures hit it; metrics
-    with a partial path, or that ask for ``full_tensor`` explicitly, stay quiet.
+    with a partial path or running in ``local`` mode stay quiet.
     """
     monkeypatch.setattr(stats_module, "_WARNED_FULL_TENSOR_FALLBACKS", set())
     layout, param = _case("gfsdp_even", 1)
@@ -527,9 +614,9 @@ def test_full_tensor_fallback_warns_once_per_metric(make_world, monkeypatch, cap
         MetricConfig(name="middle_norm", pipeline=middle_norm),
         MetricConfig(name="mean", pipeline=[_op("mean")]),
         MetricConfig(
-            name="middle_norm_explicit",
-            pipeline=middle_norm,
-            dtensor_mode=DTensorMode.full_tensor,
+            name="quantile_local",
+            pipeline=[_op("quantile", q=0.9)],
+            dtensor_mode=DTensorMode.local,
         ),
     ]
 

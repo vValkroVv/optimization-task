@@ -47,12 +47,8 @@ def _dist_reduce(
             process group, and then the result will be all_reduced for the mesh.
     """
     if isinstance(x, DTensor):
-        # loss being a DTensor can be 1) full dtensor or 2) non-full dtensor but
-        # TP is enabled. For the former one, a single `full_tensor()` call is enough
-        # but for the later one, we need to treat it as a plain tensor. Since there
-        # is no robust way to distinguish the two and `full_tensor()` may result in
-        # multiple all_reduce() (one for dp_shard and one for CP), we always use
-        # `to_local()` to ensure loss parity in both cases.
+        # Reduce local loss contributions over the supplied mesh; full_tensor()
+        # would also apply the DTensor's own placement reductions.
         assert all(p.is_replicate() or p.is_partial() for p in x.placements), (
             f"_dist_reduce received a DTensor with unsupported placements "
             f"{x.placements}; only Replicate/Partial are supported."
@@ -646,3 +642,55 @@ def _clip_grad_norm_with_ep(
     torch.nn.utils.clip_grads_with_norm_(non_ep_params, max_norm, total_norm, foreach)
 
     return total_norm
+
+
+class _CoalescedAllGather(torch.autograd.Function):
+    """Coalesce the gather and its backward reduction at independent dtypes."""
+
+    @staticmethod
+    def forward(ctx, group_size, group_name, reduce_dtype, *tensors):
+        ctx.group_size = group_size
+        ctx.group_name = group_name
+        ctx.input_dtype = tensors[0].dtype
+        ctx.reduce_dtype = reduce_dtype or ctx.input_dtype
+        gathered = torch.ops._c10d_functional.all_gather_into_tensor_coalesced(
+            [tensor.contiguous() for tensor in tensors], group_size, group_name
+        )
+        return tuple(torch.ops._c10d_functional.wait_tensors(gathered))
+
+    @staticmethod
+    def backward(ctx, *grads):
+        reduced = torch.ops._c10d_functional.reduce_scatter_tensor_coalesced(
+            [grad.to(ctx.reduce_dtype).contiguous() for grad in grads],
+            "sum",
+            ctx.group_size,
+            ctx.group_name,
+        )
+        reduced = torch.ops._c10d_functional.wait_tensors(reduced)
+        return (None, None, None, *(grad.to(ctx.input_dtype) for grad in reduced))
+
+
+def all_gather_coalesced(
+    tensors: list[torch.Tensor],
+    *,
+    group: dist.ProcessGroup,
+    reduce_dtype: torch.dtype | None = None,
+) -> list[torch.Tensor]:
+    """Gather equal dim-0 shards with an optional backward reduction dtype.
+
+    Inputs share device and dtype. Gradients are cast back to the input dtype
+    after the reduction.
+    """
+    if any(isinstance(tensor, DTensor) for tensor in tensors):
+        raise ValueError("Coalesced all-gather requires local tensors.")
+    if any(
+        tensor.device != tensors[0].device or tensor.dtype != tensors[0].dtype
+        for tensor in tensors
+    ):
+        raise ValueError("Coalesced all-gather requires one device and dtype.")
+    group_size = group.size()
+    if group_size == 1 or not tensors:
+        return list(tensors)
+    return list(
+        _CoalescedAllGather.apply(group_size, group.group_name, reduce_dtype, *tensors)
+    )

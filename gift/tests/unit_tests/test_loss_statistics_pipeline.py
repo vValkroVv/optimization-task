@@ -18,6 +18,7 @@ if importlib.util.find_spec("triton") is None:
     importlib.import_module("tests.unit_tests.conftest")
 
 from tests.unit_tests.test_sft_moe_input_mask import _moe
+from tests.utils import make_loss_metadata
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.components.batch import split_pipeline_batch
 from torchtitan.components.loss import CrossEntropyLoss
@@ -26,8 +27,6 @@ from torchtitan.distributed.pipeline_parallel import (
     MetadataSilentStage,
     _schedule_with_batch_metadata,
 )
-
-from torchtitan.protocols.batch import BatchMetadata
 
 
 class _RouterStage(torch.nn.Module):
@@ -66,9 +65,8 @@ def _prepare(data, labels):
         labels,
         {},
         {
-            "batch_metadata": BatchMetadata(
-                token_mask=data["token_mask"],
-                pre_shift_target_counts=(labels != -100).sum(-1),
+            "batch_metadata": make_loss_metadata(labels)._replace(
+                token_mask=data["token_mask"]
             )
         },
     )
@@ -196,7 +194,7 @@ def _run_rank(rank, rendezvous):
                 tracker.keep_microbatches(values)
                 main_losses.extend(values)
             assert schedule._loss_fn is loss
-            assert schedule._loss_kwarg_mbs is None
+            assert schedule._model_kwargs_for_loss is None
 
         assert model.real_forwards == 4
         assert model.probes > 0

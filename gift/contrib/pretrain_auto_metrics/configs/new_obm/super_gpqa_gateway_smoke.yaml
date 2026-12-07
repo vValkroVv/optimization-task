@@ -1,0 +1,57 @@
+---
+# Локальный шаблон: заполнить ключ в игнорируемой копии, не публиковать её.
+# 256 вопросов проверяют интеграцию; это не итог полного SuperGPQA.
+run_name: super_gpqa_gateway_smoke
+exp_name: super_gpqa_gateway_smoke
+user: user
+
+tensorboard_path: /home/jovyan/${user}/tensorboard_test/${exp_name}
+max_seq_len: 32768
+
+autometrics:
+  globals:
+    delete_converted_hf: false
+    full_metrics_recalculate: false
+
+  router:
+    host: 0.0.0.0
+
+  convertation:
+    mappers:
+      - map_gigafsdp_to_hf_safetensor
+    input_tp_size: 1
+
+  preparation:
+    skip: true
+
+  inference:
+    engine_type: external_api
+    formatting: openai
+    base_url: https://gigagateway.eye.salute.ru/litellm/v1
+    model: gigachat-pretrain/openrouter/z-ai/glm-5.3-flash
+    api_key: <gateway-key>
+    max_concurrency: 2
+    timeout: 180
+    request_customization:
+      temperature: 0.0
+      max_tokens: 4096
+      reasoning:
+        effort: low
+
+  model_info:
+    model_class: sft
+    size: ultra
+    username: ${user}
+
+  evaluators:
+    new_obm:
+      obm_config: openai
+      n-threads: 2
+      task_overrides:
+        super_gpqa:
+          dataset:
+            max_items: 256
+      all:
+        tasks:
+          - super_gpqa
+        n_workers: 1

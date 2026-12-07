@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import ChunkedCELoss, CrossEntropyLoss, MTPLoss
 from torchtitan.config import CompileConfig
 from tests.utils import make_loss_metadata
@@ -29,9 +30,9 @@ def _oracle(logits, labels, *, counts=None, num_samples=3, z_loss_eps=0.0):
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-@pytest.mark.parametrize("planes", [1, 2, 3])
+@pytest.mark.parametrize("use_raw_counts", [False, True])
 @pytest.mark.parametrize("z_loss_eps", [0.0, 0.03])
-def test_main_scalar_and_elementwise_gradients(chunked, planes, z_loss_eps):
+def test_main_scalar_and_elementwise_gradients(chunked, use_raw_counts, z_loss_eps):
     hidden, labels, head = _fixture()
     hidden.requires_grad_()
     ref_hidden = hidden.detach().clone().requires_grad_()
@@ -45,21 +46,11 @@ def test_main_scalar_and_elementwise_gradients(chunked, planes, z_loss_eps):
     if chunked:
         loss.set_lm_head(head)
     # Causal alignment can remove the sole target in a raw row.
-    raw_counts = torch.tensor([5, 1, 2]) if planes != 1 else None
-    targets = (
-        labels
-        if planes == 1
-        else loss.pack_targets(
-            labels,
-            torch.arange(5).expand_as(labels) if planes == 3 else None,
-            pre_shift_target_counts=raw_counts,
-        )
-    )
+    raw_counts = torch.tensor([5, 1, 2]) if use_raw_counts else None
     actual = loss(
         hidden if chunked else head(hidden),
-        targets,
-        # Token accounting must not alter the row objective.
-        batch_metadata=make_loss_metadata(targets),
+        labels,
+        batch_metadata=make_loss_metadata(labels, counts=raw_counts),
     )
     actual.backward()
     expected = _oracle(
@@ -95,15 +86,14 @@ def test_accumulation_matches_full_window_and_empty_window_keeps_optimizer(
     if chunked:
         loss.set_lm_head(head)
     optimizer = torch.optim.AdamW(head.parameters(), lr=0.01)
-    targets = loss.pack_targets(labels, pre_shift_target_counts=counts)
     total = torch.zeros(())
     loss.execution_scale = 1 / 3
     for row in [slice(1, 2), slice(0, 1), slice(2, 3)]:
         features = hidden[row].clone().requires_grad_()
         value = loss(
             features if chunked else head(features),
-            targets[row],
-            batch_metadata=make_loss_metadata(targets[row]),
+            labels[row],
+            batch_metadata=make_loss_metadata(labels[row], counts=counts[row]),
         )
         value.backward()
         total += value.detach()
@@ -137,12 +127,16 @@ def test_mtp_heads_keep_raw_main_and_shifted_future_denominators(
     loss.set_lm_head(head)
     counts = torch.tensor([5, 1, 2])
     positions = torch.tensor([[0, 1, 2, 0, 1], [0, 1, 2, 3, 4], [0, 1, 2, 3, 4]])
-    targets = loss.pack_targets(labels, positions, pre_shift_target_counts=counts)
+    future_targets = (
+        shift_mtp_labels(labels, 1, positions),
+        shift_mtp_labels(labels, 2, positions),
+    )
     actual = loss(
         hidden,
-        targets,
-        batch_metadata=make_loss_metadata(targets),
-        document_aware_loss=True,
+        labels,
+        batch_metadata=make_loss_metadata(
+            labels, counts=counts, mtp_targets=future_targets
+        ),
     )
     actual.backward()
     expected = _oracle(
@@ -197,13 +191,10 @@ def test_compiled_row_loss_matches_eager_scalar_and_gradients(chunked, z_loss_ep
         )
         if chunked:
             loss.set_lm_head(head)
-        targets = loss.pack_targets(
-            labels, pre_shift_target_counts=torch.tensor([5, 1, 2])
-        )
         value = loss(
             features if chunked else head(features),
-            targets,
-            batch_metadata=make_loss_metadata(targets),
+            labels,
+            batch_metadata=make_loss_metadata(labels, counts=torch.tensor([5, 1, 2])),
         )
         value.backward()
         results.append((value.detach(), features.grad, head.weight.grad))
@@ -256,10 +247,8 @@ def test_large_int64_raw_counts_follow_reference_row_arithmetic(count_value, chu
         loss.set_lm_head(head)
     actual = loss(
         hidden if chunked else head(hidden),
-        loss.pack_targets(labels, pre_shift_target_counts=counts),
-        batch_metadata=make_loss_metadata(
-            loss.pack_targets(labels, pre_shift_target_counts=counts)
-        ),
+        labels,
+        batch_metadata=make_loss_metadata(labels, counts=counts),
     )
     expected = _oracle(F.linear(ref_hidden, ref_weight), labels, counts=counts)
     actual.backward()
@@ -290,11 +279,17 @@ def test_output_z_loss_and_gradient_delta_preserves_prior_formula(kind):
         loss = configs[kind].build()
         if kind != "ce":
             loss.set_lm_head(head)
-        targets = loss.pack_targets(labels, pre_shift_target_counts=counts)
+        future_targets = (
+            (shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2))
+            if kind == "mtp"
+            else ()
+        )
         value = loss(
             head(features) if kind == "ce" else features,
-            targets,
-            batch_metadata=make_loss_metadata(targets),
+            labels,
+            batch_metadata=make_loss_metadata(
+                labels, counts=counts, mtp_targets=future_targets
+            ),
         )
         value.backward()
         outcomes.append((value.detach(), features.grad, head.weight.grad))

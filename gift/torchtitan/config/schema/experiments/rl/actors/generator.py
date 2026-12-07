@@ -121,10 +121,10 @@ class VLLMGeneratorConfig(Configurable.Config):
                 f"Generator does not support pipeline parallelism, "
                 f"got pp={p.pipeline_parallel_degree}"
             )
-        if p.context_parallel_degree > 1:
+        if p.context_parallel.degree > 1:
             raise ValueError(
                 f"Generator does not support context parallelism, "
-                f"got cp={p.context_parallel_degree}"
+                f"got cp={p.context_parallel.degree}"
             )
         if p.expert_parallel_degree > 1:
             raise ValueError(

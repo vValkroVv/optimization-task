@@ -1,0 +1,44 @@
+include: finance_ru_bench_vliga.yaml
+task: finance_ru_bench_vliga_nll
+output_type: multiple_choice
+description: "Ниже вопросы по финансам с правильными ответами.\n\n"
+doc_to_text: !function utils.nll_doc_to_text
+doc_to_choice: !function utils.nll_choices
+doc_to_target: !function utils.nll_target
+generation_kwargs: null
+filter_list: null
+process_results: null
+repeats: 1
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+  - metric: acc_norm
+    aggregation: mean
+    higher_is_better: true
+  - metric: acc_bytes
+    aggregation: mean
+    higher_is_better: true
+  - metric: acc_mutual_info
+    aggregation: mean
+    higher_is_better: true
+  - metric: nll
+    aggregation: mean
+    higher_is_better: false
+  - metric: nll_cond
+    aggregation: mean
+    higher_is_better: false
+  - metric: nll_norm
+    aggregation: mean
+    higher_is_better: false
+  - metric: nll_bytes
+    aggregation: mean
+    higher_is_better: false
+  - metric: nll_bytes_margin
+    aggregation: mean
+    higher_is_better: false
+  - metric: nll_pmi
+    aggregation: mean
+    higher_is_better: false
+metadata:
+  version: 1.0

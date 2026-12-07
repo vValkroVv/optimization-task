@@ -1,8 +1,8 @@
 import copy
 import fcntl
 import os
+import re
 import shutil
-import sys
 import uuid
 from pathlib import Path
 from typing import Any, Optional, cast
@@ -83,7 +83,6 @@ class GigaMetricEvaluator(MetricsEvaluator):
         self.artifacts_path = Path(artifacts_path)
         self.hf_checkpoint_path = Path(hf_checkpoint_path)
         self.model_info = model_info
-        self._failed_validation_ids: set[str] = set()
 
         self._create_metrics_dir(self.artifacts_path, self.SHOOTER_NAME)
 
@@ -125,7 +124,6 @@ class GigaMetricEvaluator(MetricsEvaluator):
     def _run_validation(
         self, cmd: list[str], env: dict[str, str], validation_id: str
     ) -> None:
-        self._failed_validation_ids.add(validation_id)
         with (self.base_dir / f"{validation_id}.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             scoring_base = self._scoring_base_path(validation_id)
@@ -133,7 +131,7 @@ class GigaMetricEvaluator(MetricsEvaluator):
             archives_dir = self.base_dir / "scoring"
             archives_dir.mkdir(exist_ok=True)
             try:
-                successful = self._run_validation_process(cmd, env, validation_id)
+                self._run_validation_process(cmd, env, validation_id)
             finally:
                 for suffix in (".tar.gz", ".tar.gz.enc"):
                     run_archive = self.base_dir / f"{validation_id}{suffix}"
@@ -152,12 +150,10 @@ class GigaMetricEvaluator(MetricsEvaluator):
                         alternate_name = f"{validation_id}{alternate_suffix}"
                         if not scoring_base.with_name(alternate_name).exists():
                             (archives_dir / alternate_name).unlink(missing_ok=True)
-            if successful:
-                self._failed_validation_ids.discard(validation_id)
 
     def _run_validation_process(
         self, cmd: list[str], env: dict[str, str], validation_id: str
-    ) -> bool:
+    ) -> None:
         raw_log_path = self.LOG_ROOT / f"{validation_id}.log"
         raw_log_path.parent.mkdir(parents=True, exist_ok=True)
         raw_log_path.unlink(missing_ok=True)
@@ -173,7 +169,6 @@ class GigaMetricEvaluator(MetricsEvaluator):
             sm.start()
             sm.wait_for_completion()
             sm.log_error()
-            return sm.is_successful()
         finally:
             if raw_log_path.exists():
                 Anonymizer.anonymize_file(raw_log_path, self.log_file, append=True)
@@ -215,34 +210,59 @@ class GigaMetricEvaluator(MetricsEvaluator):
     def _fetch_raw_metrics(
         self, validation_id: Optional[str] = None
     ) -> dict[str, float]:
-        """Изолированно импортирует подмодуль и собирает сырые метрики."""
+        """Читает экспорт вне архивов и проверяет полноту, если формат её сообщает."""
         validation_id = validation_id or self.validation_id
-        if validation_id in self._failed_validation_ids:
-            metrics_path = self.base_dir / f"{validation_id}.pam_metrics.json"
-            if not metrics_path.is_file():
-                return {}
-        papayametric_root = str(self._papayametric_root())
-        inserted = False
-
-        if papayametric_root not in sys.path:
-            sys.path.insert(0, papayametric_root)
-            inserted = True
-
+        metrics_path = self.base_dir / f"{validation_id}.pam_metrics.json"
         try:
-            from validation.pam_export import get_pam_metrics
+            result = self._load_json_file(metrics_path)
+        except (OSError, ValueError) as error:
+            Logger.error(f"GigaMetric result unavailable for {validation_id}: {error}")
+            return {}
+        legacy = isinstance(result, dict) and all(
+            re.fullmatch(r"gigametric/.+/[^/]+/[^/]+", key)
+            and type(value) in (int, float)
+            for key, value in result.items()
+        )
+        if not legacy and (
+            not isinstance(result, dict)
+            or result.get("schema_version") != 1
+            or result.get("validation_id") != validation_id
+            or not isinstance(result.get("metrics"), dict)
+            or not isinstance(result.get("tasks"), list)
+        ):
+            Logger.error(
+                f"GigaMetric result has no supported diagnostics: {metrics_path}"
+            )
+            return {}
 
-            raw = get_pam_metrics(validation_id, self.base_dir)
-        finally:
-            if inserted:
-                try:
-                    sys.path.remove(papayametric_root)
-                except ValueError:
-                    pass
+        publishable: dict[tuple[str, str], bool] = {}
+        error_fields = ("errors", "eval_errors", "setup_errors", "inference_errors")
+        for task in result.get("tasks", []):
+            identity = (task["model_id"], task["benchmark_id"])
+            error_counts = {field: task.get(field) for field in error_fields}
+            complete = (
+                task.get("status") == "completed"
+                and task.get("task_status") == "completed"
+                and task.get("aggregation_failed") is False
+                and isinstance(task.get("answers"), int)
+                and task["answers"] > 0
+                and all(count == 0 for count in error_counts.values())
+            )
+            publishable[identity] = publishable.get(identity, True) and complete
+            if not complete:
+                Logger.warning(
+                    f"GigaMetric withholding {identity} in {validation_id}: "
+                    f"status={task.get('status')}, task_status={task.get('task_status')}, "
+                    f"answers={task.get('answers')}, "
+                    f"aggregation_failed={task.get('aggregation_failed')}, "
+                    f"errors={error_counts}"
+                )
 
+        raw = result if legacy else result["metrics"]
         if not raw:
             Logger.warning(
                 f"GigaMetric returned 0 metrics for validation_id={validation_id}; "
-                "JD payload will be empty. Check state.json for failed tasks."
+                "JD payload will be empty. Check the PAM result and archived logs."
             )
         else:
             Logger.info(
@@ -251,7 +271,10 @@ class GigaMetricEvaluator(MetricsEvaluator):
 
         metrics = {}
         for key, value in raw.items():
-            _, benchmark, metric = key.rsplit("/", 2)
+            model_prefix, benchmark, metric = key.rsplit("/", 2)
+            model_id = model_prefix.partition("/")[2]
+            if not legacy and not publishable.get((model_id, benchmark), False):
+                continue
             allowed = self._METRICS_ALLOWLIST.get(benchmark)
             if allowed is not None and metric not in allowed:
                 continue
@@ -267,6 +290,11 @@ class GigaMetricEvaluator(MetricsEvaluator):
             metrics[f"{GigaMetricEvaluator.SHOOTER_NAME}/{key.partition('/')[2]}"] = (
                 value
             )
+        if not legacy and raw and not metrics:
+            Logger.warning(
+                f"GigaMetric has no publishable metrics for {validation_id}; "
+                "complete task diagnostics are required"
+            )
         return metrics
 
     def _reshape_metrics(
@@ -277,9 +305,6 @@ class GigaMetricEvaluator(MetricsEvaluator):
         Универсально: на пару (bench, metric_name) — отдельный ключ
         ``gigametric/<bench_id>/<metric_name>``. Поддерживает и одну, и
         несколько метрик на бенч — ничего не схлопывается и не теряется.
-        Сегодня pam_export отдаёт одну primary на бенч, но при расширении
-        контракта (несколько метрик) адаптер пробросит все без правок.
-
         Снимаем только сегмент ``<model_id>`` (фильтр по local_model_id),
         сохраняя префикс ``gigametric/`` — чтобы ключи не коллидировали с
         другими шутерами при ``metrics_results.update()`` в metrics_manager.
@@ -320,7 +345,7 @@ class GigaMetricEvaluator(MetricsEvaluator):
         )
         raise ValueError(
             f"GigaMetric: local_model_id={local_model_id!r} matched 0 keys "
-            f"(available models in state.json: {available_models})."
+            f"(available models in PAM result: {available_models})."
         )
 
     def after_run(
@@ -508,7 +533,6 @@ class GigaMetricJudgedEvaluator(GigaMetricEvaluator, ParallelInferenceEvaluator)
 
     def run_on_model_name(self, model_name: str) -> None:
         validation_id = self._judge_validation_id(model_name)
-        self._failed_validation_ids.add(validation_id)
         self._validate_runtime()
         config_path = self._write_judged_config(
             model_name, self._judge_tasks[model_name]

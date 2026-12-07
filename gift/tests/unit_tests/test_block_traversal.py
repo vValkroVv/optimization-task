@@ -18,12 +18,13 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 
 from tests.unit_tests.config_helpers import load_model_spec
+from torchtitan.config.cp_config import CPConfig
 from torchtitan.distributed.fsdp import _build_shard_units
 from torchtitan.models.common.moe import MoE
 from torchtitan.protocols.blocks import Block, walk_segments
 
 from tests.utils import make_batch_metadata
-from torchtitan.protocols.batch import BatchMetadata
+from types import SimpleNamespace
 
 
 pytestmark = pytest.mark.usefixtures("gated_rmsnorm_build")
@@ -169,9 +170,8 @@ def _meta_text_forward(model):
         tokens = torch.zeros(1, 8, dtype=torch.long)
         model(
             tokens,
-            batch_metadata=BatchMetadata(
-                token_mask=torch.ones_like(tokens, dtype=torch.bool),
-                positions=torch.zeros(1, 8, dtype=torch.int32),
+            batch_metadata=make_batch_metadata(
+                tokens, num_mtp_heads=getattr(model, "_num_mtp_heads", 0)
             ),
         )
 
@@ -641,7 +641,11 @@ def test_cp_accounts_for_every_attention_kernel():
     sdpa = CP_SUPPORTED_ATTENTION[1].Config().build()
     for kernels in ([new], [new, sdpa]):
         with pytest.raises(NotImplementedError, match="NewKernel"):
-            apply_cp_to_forward(Holder(kernels), None)
+            apply_cp_to_forward(
+                Holder(kernels),
+                SimpleNamespace(ndim=1, mesh_dim_names=("cp",)),
+                config=CPConfig(),
+            )
 
 
 def _code_tokens(path: pathlib.Path) -> tuple[set[str], set[str]]:

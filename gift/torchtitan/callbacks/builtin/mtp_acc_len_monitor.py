@@ -33,10 +33,10 @@ class MtpAccLenMonitor(Configurable, Observer):
     the loss appends there, sums them over the batch's microbatches, reduces
     once over the loss mesh and publishes.
 
-    Disabled with a warning under tp (vocab-sharded logits) and cp (the
-    roll-by-h crosses sequence shards). Under PP only the loss stage owns
-    counters; other stages return before the collective, and the loss mesh
-    never crosses pp, so no rank waits on a peer that skipped.
+    Under CP, MTPLoss exchanges future main predictions across sequence shards.
+    Under PP, only the loss stage owns counters and reduces over its loss mesh.
+    Vocab-sharded logits under TP require a distributed argmax, so TP disables
+    this monitor.
     """
 
     # pyrefly: ignore [bad-override]
@@ -67,12 +67,6 @@ class MtpAccLenMonitor(Configurable, Observer):
             logger.warning(
                 "MtpAccLenMonitor: tp>1 shards the vocabulary axis of the "
                 "logits, argmax would need a cross-rank reduce — disabling."
-            )
-            return
-        if getattr(parallel_dims, "cp", 1) > 1:
-            logger.warning(
-                "MtpAccLenMonitor: cp>1 shards the sequence, the roll-by-h "
-                "comparison would cross shard boundaries — disabling."
             )
             return
         self._active = True

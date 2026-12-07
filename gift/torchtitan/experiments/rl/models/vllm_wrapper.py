@@ -134,9 +134,9 @@ class VLLMModelWrapper(Module):
             "vLLM wrapper requires pipeline_parallel_degree=1, "
             f"got {parallelism.pipeline_parallel_degree}"
         )
-        assert parallelism.context_parallel_degree == 1, (
-            "vLLM wrapper requires context_parallel_degree=1, "
-            f"got {parallelism.context_parallel_degree}"
+        assert parallelism.context_parallel.degree == 1, (
+            "vLLM wrapper requires context_parallel.degree=1, "
+            f"got {parallelism.context_parallel.degree}"
         )
 
         # Store components from model_spec

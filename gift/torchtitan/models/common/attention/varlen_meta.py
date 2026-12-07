@@ -6,7 +6,7 @@ boundaries. What every attention family shares is not the kernel but the *contra
 below; each family supplies its own kernel that consumes it.
 """
 
-from typing import NamedTuple
+from dataclasses import dataclass
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -14,6 +14,7 @@ from torch.distributed.tensor import DTensor
 __all__ = [
     "VarlenMetadata",
     "create_varlen_metadata_for_document",
+    "create_varlen_metadata_from_cu_seqlens",
     "flatten_varlen_batch",
     "pack_varlen_qkv",
     "unflatten_varlen_batch",
@@ -39,14 +40,21 @@ def unflatten_varlen_batch(
     return x.reshape(batch_size, seq_len, *x.shape[2:])
 
 
-class VarlenMetadata(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class VarlenMetadata:
     """Cumulative sequence positions (``cu_seqlens``) for queries and keys/values,
-    plus the per-side maxima."""
+    plus the per-side maxima.
+
+    Keep this container opaque to FSDP/DDP argument transfer so CPU offsets
+    stay on the host rather than following the kernel tensors onto the GPU.
+    """
 
     cu_seq_q: torch.Tensor
     cu_seq_k: torch.Tensor
     max_q: int
     max_k: int
+    # Host query offsets used by recurrent kernels and MTP lookahead.
+    cu_seq_q_cpu: torch.Tensor | None = None
 
 
 def pack_varlen_qkv(
@@ -76,6 +84,9 @@ def unpack_varlen_out(out: torch.Tensor, batch_size: int, seq_len: int) -> torch
 
 def create_varlen_metadata_for_document(
     positions: torch.Tensor,
+    *,
+    padding: int = 0,
+    device: torch.device | None = None,
 ) -> VarlenMetadata:
     """Creates cumulative sequence length indices needed for variable length attention.
 
@@ -84,7 +95,10 @@ def create_varlen_metadata_for_document(
 
     Args:
         positions: Per-token position tensor with shape ``[b, s]``. Positions
-            reset to 0 at each document start. A DTensor is read as its local shard.
+            reset to 0 at each document start, including the start of every row.
+            A DTensor is read as its local shard.
+        padding: Added alignment slots extending the final sequence.
+        device: Target for kernel offsets; host offsets are always retained.
 
     Returns:
         VarlenMetadata containing cumulative sequence length indices for q, k, and
@@ -92,46 +106,52 @@ def create_varlen_metadata_for_document(
     """
     if isinstance(positions, DTensor):
         positions = positions.to_local()
-    batch_size, seq_len = positions.shape
-    device = positions.device
-    cu_seqlens_list, all_seq_lengths = [], []
-    offset = 0
-
-    for b in range(batch_size):
-        doc_starts = (positions[b] == 0).nonzero(as_tuple=True)[0].to(torch.int32)
-        sample_cu_seqlens = torch.cat(
-            [doc_starts, torch.tensor([seq_len], dtype=torch.int32, device=device)]
+    num_tokens = positions.numel()
+    if num_tokens + padding > torch.iinfo(torch.int32).max:
+        raise ValueError(
+            "VARLEN offsets exceed the attention kernel's int32 token limit"
         )
-
-        seq_lengths = torch.diff(sample_cu_seqlens)
-        all_seq_lengths.append(seq_lengths)
-
-        cu_seqlens_adjusted = sample_cu_seqlens[:-1] + offset
-        cu_seqlens_list.append(cu_seqlens_adjusted)
-
-        offset += seq_len
-
+    target_device = device or positions.device
+    positions = positions.cpu()
+    if bool((positions[:, 0] != 0).any()):
+        raise ValueError("Each VARLEN row must start at document position zero")
+    doc_starts = (positions.reshape(-1) == 0).nonzero(as_tuple=True)[0]
     packed_cu_seqlens = torch.cat(
-        cu_seqlens_list + [torch.tensor([offset], dtype=torch.int32, device=device)]
+        [doc_starts, doc_starts.new_tensor([num_tokens + padding])]
+    )
+    return create_varlen_metadata_from_cu_seqlens(
+        packed_cu_seqlens,
+        device=target_device,
     )
 
-    max_seqlen: int = 0
-    if len(all_seq_lengths) > 0:
-        all_seq_lengths = torch.cat(all_seq_lengths)
-        # device to host sync but only done once per model forward
-        # pyrefly: ignore[bad-assignment]
-        max_seqlen = all_seq_lengths.max().item()
 
-    # Dynamo cannot trace FA3 autograd with aliased Q/K metadata inputs.
-    packed_cu_seqlens_k = packed_cu_seqlens.clone()
-    # Mark both tensors before any block compiles: changing document counts
-    # otherwise adds a static graph per block to the shared checkpoint cache.
-    torch._dynamo.mark_dynamic(packed_cu_seqlens, 0)
-    torch._dynamo.mark_dynamic(packed_cu_seqlens_k, 0)
+def create_varlen_metadata_from_cu_seqlens(
+    cu_seqlens: torch.Tensor,
+    *,
+    device: torch.device | None = None,
+) -> VarlenMetadata:
+    """Build kernel and host descriptors from prepared cumulative offsets.
 
+    Args:
+        cu_seqlens: Complete one-dimensional integer offsets. The caller checks
+            the kernel's int32 token limit before construction.
+        device: Kernel device; defaults to the offsets' device.
+    """
+    query_offsets_cpu = cu_seqlens.cpu()
+    lengths = torch.diff(query_offsets_cpu)
+    max_seqlen = int(lengths.max()) if lengths.numel() else 0
+    target_device = device or cu_seqlens.device
+    query_offsets = cu_seqlens.to(device=target_device, dtype=torch.int32).contiguous()
+    key_offsets = query_offsets.clone()
+    # Packed document counts vary even at a fixed token length. Annotate
+    # every descriptor before AC/compile sees its first batch.
+    for descriptor in (query_offsets, key_offsets, query_offsets_cpu):
+        torch._dynamo.mark_dynamic(descriptor, 0)
     return VarlenMetadata(
-        cu_seq_q=packed_cu_seqlens,
-        cu_seq_k=packed_cu_seqlens_k,
+        cu_seq_q=query_offsets,
+        # Dynamo cannot trace FA3 autograd with aliased Q/K metadata inputs.
+        cu_seq_k=key_offsets,
         max_q=max_seqlen,
         max_k=max_seqlen,
+        cu_seq_q_cpu=query_offsets_cpu,
     )

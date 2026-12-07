@@ -1,10 +1,26 @@
 """Stateless auxiliary loss math shared across model integrations."""
 
 import math
+from typing import NamedTuple
 
 import torch
 
 from torchtitan.config.schema.models.common.moe.const import ScoreFunc
+
+
+class SequenceAuxLossStatistics(NamedTuple):
+    """Original-row sums; only probability sums carry local gradients."""
+
+    expert_counts: torch.Tensor
+    probability_sums: torch.Tensor
+    token_counts: torch.Tensor
+
+
+class RouterZLossStatistics(NamedTuple):
+    """Original-row penalty sums and their token population counts."""
+
+    penalty_sums: torch.Tensor
+    token_counts: torch.Tensor
 
 
 def align_token_mask(
@@ -12,18 +28,11 @@ def align_token_mask(
     token_mask: torch.Tensor,
     *,
     feature_dim: bool = False,
-    num_leading_axes: int = 0,
 ) -> torch.Tensor:
-    """Align physical token axes before any head/feature broadcasting.
-
-    Tokens lead ordinary activations (BLD/BLHD). Stacked MTP outputs declare
-    one leading head axis.
-    """
+    """Broadcast physical token axes over trailing head axes."""
     shape = per_token.shape[:-1] if feature_dim else per_token.shape
     token_mask = token_mask.reshape(
-        (1,) * num_leading_axes
-        + token_mask.shape
-        + (1,) * (len(shape) - token_mask.ndim - num_leading_axes)
+        token_mask.shape + (1,) * (len(shape) - token_mask.ndim)
     )
     return token_mask.broadcast_to(shape)
 
@@ -47,6 +56,7 @@ def hidden_z_loss(
     *,
     coef: float,
     token_mask: torch.Tensor | None = None,
+    weights: torch.Tensor | None = None,
     num_leading_axes: int = 0,
     abs_zero_grad: int = 0,
     row_token_counts: torch.Tensor | None = None,
@@ -56,18 +66,21 @@ def hidden_z_loss(
     Penalizes large activations. Computed in float32 (``logsumexp`` + square can
     round/overflow in bf16 at large feature dims). Positions within each row are
     averaged before rows are averaged; masked positions do not enter its count.
+    ``token_mask`` selects physical inputs; ``weights`` controls normalization.
     """
+    if num_leading_axes:
+        h = h.movedim((num_leading_axes, num_leading_axes + 1), (0, 1))
     if token_mask is not None:
-        aligned = align_token_mask(
-            h, token_mask, feature_dim=True, num_leading_axes=num_leading_axes
-        )
+        aligned = align_token_mask(h, token_mask, feature_dim=True)
         h = torch.where(aligned.unsqueeze(-1), h, 0)
     per_token = hidden_z_loss_per_token(h, coef=coef, abs_zero_grad=abs_zero_grad)
+    if h.ndim > 3:
+        per_token = per_token.mean(dim=tuple(range(2, per_token.ndim)))
     return reduce_token_rows(
         per_token,
         token_mask,
-        num_leading_axes=num_leading_axes,
         row_token_counts=row_token_counts,
+        weights=weights,
     )
 
 
@@ -82,54 +95,47 @@ def hidden_z_loss_per_token(
     # Preserve backward rounding: generic abs uses FP32, expert abs stays native.
     if abs_in_fp32:
         h = h.float()
+    return coef * logsumexp_square(hidden_magnitude(h, abs_zero_grad=abs_zero_grad))
+
+
+def hidden_magnitude(h: torch.Tensor, *, abs_zero_grad: int) -> torch.Tensor:
     # The LLMF fused kernel chooses the positive subgradient at exactly zero.
-    magnitude = torch.where(h < 0, -h, h) if abs_zero_grad == 1 else h.abs()
-    return coef * logsumexp_square(magnitude)
+    return torch.where(h < 0, -h, h) if abs_zero_grad == 1 else h.abs()
 
 
 def reduce_token_rows(
     per_token: torch.Tensor,
     token_mask: torch.Tensor | None,
     *,
-    num_leading_axes: int = 0,
     row_token_counts: torch.Tensor | None = None,
+    weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Reduce positions while retaining the original leading storage-row unit.
+    """Reduce token penalties with batch/sequence axes already aligned.
 
-    Extra activation axes (attention or MTP heads) average within a physical
-    position. Empty rows keep their outer row weight and contribute zero.
+    Empty rows keep their outer row weight and contribute zero.
     Supplied row counts cover the complete invocation, including all LM-head chunks.
     """
-    mask = (
-        align_token_mask(per_token, token_mask, num_leading_axes=num_leading_axes)
-        if token_mask is not None
-        else None
+    selected = (
+        torch.where(token_mask, per_token, 0) if token_mask is not None else per_token
     )
-    selected = torch.where(mask, per_token, 0) if mask is not None else per_token
-    num_token_axes = (
-        token_mask.ndim
-        if token_mask is not None
-        else min(2, per_token.ndim - num_leading_axes)
-    )
-    extra_positions = math.prod(
-        per_token.shape[:num_leading_axes]
-        + per_token.shape[num_leading_axes + num_token_axes :]
-    )
-    batch_axis = num_leading_axes
-    axes = tuple(axis for axis in range(per_token.ndim) if axis != batch_axis)
+    if weights is not None:
+        return (selected * weights).sum()
+    axes = tuple(range(1, per_token.ndim))
     row_sums = selected.sum(dim=axes)
-    if row_token_counts is None:
-        counts = (
-            mask.sum(dim=axes, dtype=torch.int64)
-            if mask is not None
-            else max(math.prod([per_token.shape[axis] for axis in axes]), 1)
-        )
+    if row_token_counts is not None:
+        if (
+            row_token_counts.dtype != torch.int64
+            or row_token_counts.shape != row_sums.shape
+        ):
+            raise ValueError(
+                "row_token_counts must be int64 with one count per input row"
+            )
+        counts = row_token_counts.clamp_min(1)
+    elif token_mask is not None:
+        counts = token_mask.sum(dim=axes, dtype=torch.int64).clamp_min(1)
     else:
-        counts = row_token_counts * max(extra_positions, 1)
-    denominator = max(per_token.shape[batch_axis], 1)
-    if isinstance(counts, torch.Tensor):
-        counts = counts.clamp_min(1)
-    return (row_sums / counts).sum() / denominator
+        counts = max(math.prod(per_token.shape[1:]), 1)
+    return (row_sums / counts).sum() / max(per_token.shape[0], 1)
 
 
 def final_hidden_z_loss(
@@ -138,13 +144,138 @@ def final_hidden_z_loss(
     *,
     coef: float,
     token_mask: torch.Tensor | None = None,
+    weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mean per-row penalties after pre-shift target-count correction."""
-    if token_mask is not None:
-        aligned = align_token_mask(hidden, token_mask, feature_dim=True)
-        hidden = torch.where(aligned.unsqueeze(-1), hidden, 0)
-    per_token = hidden_z_loss_per_token(hidden, coef=coef)
-    return reduce_token_rows(per_token, token_mask, row_token_counts=counts)
+    """Mean per-row penalties with explicit physical validity and target counts."""
+    return hidden_z_loss(
+        hidden,
+        coef=coef,
+        token_mask=token_mask,
+        row_token_counts=counts,
+        weights=weights,
+    )
+
+
+def router_probabilities(
+    scores_BLE: torch.Tensor, *, score_func: ScoreFunc
+) -> torch.Tensor:
+    """Normalize pre-bias router scores over experts in FP32."""
+    scores = scores_BLE.float()
+    if score_func == ScoreFunc.SIGMOID:
+        return scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+    return scores
+
+
+def _sum_router_rows(
+    values: torch.Tensor, row_slices: tuple[slice, ...] | None
+) -> torch.Tensor:
+    if row_slices is None:
+        return values.sum(dim=1)
+    return torch.stack(
+        [values[:, row].sum(dim=1) for row in row_slices], dim=1
+    ).flatten(0, 1)
+
+
+def _router_token_mask(
+    reference: torch.Tensor, token_mask: torch.Tensor | None
+) -> torch.Tensor:
+    if reference.ndim != 3 or reference.shape[-1] == 0:
+        raise ValueError("Router statistics require inputs shaped [B,S,E] with E > 0")
+    if token_mask is None:
+        return torch.ones_like(reference[..., 0], dtype=torch.bool)
+    if token_mask.shape != reference.shape[:2] or token_mask.dtype != torch.bool:
+        raise ValueError("Router statistics require a boolean mask matching [B,S]")
+    return token_mask
+
+
+def expert_selection_counts(
+    expert_ids_BLK: torch.Tensor,
+    *,
+    num_experts: int,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Count top-k selections per input row, excluding masked tokens."""
+    num_rows, length, top_k = expert_ids_BLK.shape
+    if token_mask is None:
+        weights = torch.ones(
+            num_rows, length * top_k, dtype=torch.float32, device=expert_ids_BLK.device
+        )
+    else:
+        weights = (
+            token_mask.to(torch.float32)
+            .unsqueeze(-1)
+            .expand(num_rows, length, top_k)
+            .reshape(num_rows, length * top_k)
+        )
+    counts = torch.zeros(
+        num_rows, num_experts, dtype=torch.float32, device=expert_ids_BLK.device
+    )
+    return counts.scatter_add_(
+        1, expert_ids_BLK.reshape(num_rows, length * top_k), weights
+    )
+
+
+def sequence_aux_loss_statistics(
+    scores_BLE: torch.Tensor,
+    *,
+    top_k: int,
+    score_func: ScoreFunc,
+    token_mask: torch.Tensor | None = None,
+    row_slices: tuple[slice, ...] | None = None,
+) -> SequenceAuxLossStatistics:
+    """Prepare local sums, optionally for multiple original rows per input row."""
+    mask = _router_token_mask(scores_BLE, token_mask)
+    scores = torch.where(mask.unsqueeze(-1), scores_BLE.float(), 0)
+    ids = scores.topk(top_k, dim=-1, sorted=False).indices
+    num_experts = scores.shape[-1]
+    if row_slices is None:
+        expert_counts = expert_selection_counts(
+            ids, num_experts=num_experts, token_mask=mask
+        )
+    else:
+        counts_by_row = [
+            expert_selection_counts(
+                ids[:, row], num_experts=num_experts, token_mask=mask[:, row]
+            )
+            for row in row_slices
+        ]
+        expert_counts = torch.stack(counts_by_row, dim=1).flatten(0, 1)
+    probabilities = router_probabilities(scores, score_func=score_func)
+    return SequenceAuxLossStatistics(
+        expert_counts,
+        _sum_router_rows(probabilities, row_slices),
+        _sum_router_rows(mask.to(torch.int64), row_slices),
+    )
+
+
+def _sequence_aux_loss_from_means(
+    frequencies: torch.Tensor, means: torch.Tensor, *, coef: float
+) -> torch.Tensor:
+    return coef * (frequencies * means).sum(dim=-1).mean()
+
+
+def sequence_aux_loss_from_statistics(
+    statistics: SequenceAuxLossStatistics, *, top_k: int, coef: float
+) -> torch.Tensor:
+    """Normalize local probability sums using complete original-row counts.
+
+    Token and expert counts must cover the complete population. Probability sums
+    remain local so summing scalar contributions preserves the objective gradient.
+    """
+    if (
+        statistics.expert_counts.ndim != 2
+        or statistics.probability_sums.shape != statistics.expert_counts.shape
+        or statistics.token_counts.dtype != torch.int64
+        or statistics.token_counts.shape != statistics.expert_counts.shape[:1]
+    ):
+        raise ValueError(
+            "Sequence auxiliary statistics require matching [B,E] sums and int64 [B] counts"
+        )
+    counts = statistics.token_counts.clamp_min(1).unsqueeze(-1)
+    num_experts = statistics.expert_counts.shape[-1]
+    frequencies = statistics.expert_counts * (num_experts / top_k) / counts
+    means = statistics.probability_sums / counts
+    return _sequence_aux_loss_from_means(frequencies, means, coef=coef)
 
 
 def sequence_aux_loss(
@@ -154,6 +285,7 @@ def sequence_aux_loss(
     score_func: ScoreFunc,
     coef: float,
     token_mask: torch.Tensor | None = None,
+    sequence_shape: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """DeepSeek-V3 sequence-wise auxiliary load-balancing loss.
 
@@ -170,6 +302,7 @@ def sequence_aux_loss(
             from the main SFT loss: they also pass through the experts.
             ``False`` excludes a position from both statistics and their token
             counts. ``None`` includes every position, including padding.
+        sequence_shape: Original row shape consumed by parallelism adapters.
 
     Per sequence in the batch::
 
@@ -181,45 +314,69 @@ def sequence_aux_loss(
     the routed probability mass toward balance.
     """
 
-    def _seq_aux_dots(
-        scores_BLE: torch.Tensor, token_mask_BL: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Per-sequence ``sum_i f_i * P_i`` on a plain, full-``L`` tensor; returns ``(B,)``."""
-        B, L, E = scores_BLE.shape
-        scores_f = scores_BLE.float()
+    _, length, num_experts = scores_BLE.shape
+    scores = scores_BLE.float()
+    ids = torch.topk(scores, k=top_k, dim=-1, sorted=False).indices
+    probabilities = router_probabilities(scores, score_func=score_func)
+    mask = None if token_mask is None else token_mask.to(torch.float32).unsqueeze(-1)
+    if mask is not None:
+        probabilities = probabilities * mask
+    frequencies = expert_selection_counts(
+        ids, num_experts=num_experts, token_mask=token_mask
+    )
+    frequencies = frequencies / (length * top_k / num_experts)
+    means = probabilities.mean(dim=1)
+    if mask is not None:
+        # Keep the original rescale order so all-true masks scale by exactly 1.0.
+        scale = length / mask.sum(dim=1).clamp(min=1.0)
+        frequencies = frequencies * scale
+        means = means * scale
+    return _sequence_aux_loss_from_means(frequencies, means, coef=coef)
 
-        _, aux_ids_BLK = torch.topk(scores_f, k=top_k, dim=-1, sorted=False)
-        if score_func == ScoreFunc.SIGMOID:
-            probs_BLE = scores_f / (scores_f.sum(dim=-1, keepdim=True) + 1e-20)
-        else:  # softmax scores already sum to 1 over experts
-            probs_BLE = scores_f
 
-        if token_mask_BL is None:
-            weights = torch.ones(
-                B, L * top_k, dtype=torch.float32, device=scores_BLE.device
-            )
-        else:
-            mask_BL1 = token_mask_BL.to(torch.float32).unsqueeze(-1)
-            weights = mask_BL1.expand(B, L, top_k).reshape(B, L * top_k)
-            probs_BLE = probs_BLE * mask_BL1
+def router_z_loss_per_token(
+    router_logits_BLE: torch.Tensor, *, token_mask: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Compute unscaled FP32 router penalties after masking invalid logits."""
+    logits = router_logits_BLE.float()
+    if token_mask is not None:
+        aligned = align_token_mask(logits, token_mask, feature_dim=True)
+        logits = torch.where(aligned.unsqueeze(-1), logits, 0)
+    return logsumexp_square(logits)
 
-        ce_BE = torch.zeros(B, E, dtype=torch.float32, device=scores_BLE.device)
-        ce_BE.scatter_add_(1, aux_ids_BLK.reshape(B, L * top_k), weights)
-        ce_BE = ce_BE / (L * top_k / E)
-        probs_mean_BE = probs_BLE.mean(dim=1)
 
-        if token_mask_BL is not None:
-            # Rescale both all-L averages to per-real-token. As a rescale rather
-            # than a different divisor, an all-true mask scales by exactly 1.0.
-            scale_B1 = L / mask_BL1.sum(dim=1).clamp(min=1.0)
-            ce_BE = ce_BE * scale_B1
-            probs_mean_BE = probs_mean_BE * scale_B1
+def router_z_loss_statistics(
+    router_logits_BLE: torch.Tensor,
+    *,
+    token_mask: torch.Tensor | None = None,
+    row_slices: tuple[slice, ...] | None = None,
+) -> RouterZLossStatistics:
+    """Prepare local penalties and counts without changing their gradient ownership."""
+    mask = _router_token_mask(router_logits_BLE, token_mask)
+    values = torch.where(
+        mask, router_z_loss_per_token(router_logits_BLE, token_mask=mask), 0
+    )
+    return RouterZLossStatistics(
+        _sum_router_rows(values, row_slices),
+        _sum_router_rows(mask.to(torch.int64), row_slices),
+    )
 
-        return (ce_BE * probs_mean_BE).sum(dim=1)
 
-    seq_dots_B = _seq_aux_dots(scores_BLE, token_mask)
-
-    return coef * seq_dots_B.mean()
+def router_z_loss_from_statistics(
+    statistics: RouterZLossStatistics, *, coef: float
+) -> torch.Tensor:
+    """Normalize local penalty sums using complete original-row token counts."""
+    if (
+        statistics.penalty_sums.ndim != 1
+        or statistics.token_counts.dtype != torch.int64
+        or statistics.token_counts.shape != statistics.penalty_sums.shape
+    ):
+        raise ValueError(
+            "Router z-loss statistics require [B] sums and int64 [B] counts"
+        )
+    return (
+        coef * (statistics.penalty_sums / statistics.token_counts.clamp_min(1)).mean()
+    )
 
 
 def router_z_loss(
@@ -227,18 +384,16 @@ def router_z_loss(
     *,
     coef: float,
     token_mask: torch.Tensor | None = None,
+    sequence_shape: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Router z-loss: ``coef * logsumexp(router_logits, dim=-1)**2``, mean over tokens.
 
     Penalizes large router gate logits (the pre-activation gate output, not the
     softmax/sigmoid scores). Computed in float32 for stability (the gate already
     runs under a float32 autocast, so ``.float()`` is a no-op safeguard).
+    Optional original row shape is consumed by parallelism adapters.
     """
-    logits = router_logits_BLE.float()
-    if token_mask is not None:
-        aligned = align_token_mask(logits, token_mask, feature_dim=True)
-        logits = torch.where(aligned.unsqueeze(-1), logits, 0)
-    per_token = coef * logsumexp_square(logits)
+    per_token = coef * router_z_loss_per_token(router_logits_BLE, token_mask=token_mask)
     return reduce_token_rows(per_token, token_mask)
 
 

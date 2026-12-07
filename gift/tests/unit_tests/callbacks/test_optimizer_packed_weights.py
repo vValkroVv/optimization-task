@@ -386,34 +386,38 @@ def test_segment_metrics_reduce_sharded_feature_dim(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["ragged", "dtensor"])
-def test_packed_debug_full_matches_partial_stats(cpu_mesh, kind):
+def test_packed_partial_stats_match_dense_weights(cpu_mesh, kind):
     model, _ = _models(kind, cpu_mesh)
-    source = OptimizerSource(
-        OptimizerSource.Config(
-            per_expert_metrics=True,
-            metrics=[
-                MetricConfig(name="mean", pipeline=[StatOpConfig(op="mean")]),
-                MetricConfig(
-                    name="active", pipeline=[StatOpConfig(op="actrel", threshold=1.0)]
-                ),
-            ],
+    dense, _ = _models("dense", cpu_mesh)
+    config = OptimizerSource.Config(
+        per_expert_metrics=True,
+        metrics=[
+            MetricConfig(name="mean", pipeline=[StatOpConfig(op="mean")]),
+            MetricConfig(
+                name="active", pipeline=[StatOpConfig(op="actrel", threshold=1.0)]
+            ),
+        ],
+    )
+
+    def capture(model, shard_stats=None):
+        source = OptimizerSource(config)
+        source.active = True
+        source.reducer = ParallelReducer(
+            SimpleNamespace(
+                pp_enabled=False, get_optional_mesh=lambda axis: cpu_mesh[axis]
+            ),
+            shard_stats,
         )
-    )
-    source.active = True
-    source.debug_full_tensor = True
-    source.reducer = ParallelReducer(
-        SimpleNamespace(
-            pp_enabled=False, get_optional_mesh=lambda axis: cpu_mesh[axis]
-        ),
-        GFSDPShardStats() if kind == "ragged" else None,
-    )
-    source.fit_start(SimpleNamespace(model_parts=[model]))
-    source._record_parameter_metrics(param_name="w13_E2FD", param=model.w13_E2FD)
-    records = {record.name: record.value for record in source.drain()}
-    assert len(records) == 24  # 3 metrics * 2 weights * 2 experts * 2 modes.
+        source.fit_start(SimpleNamespace(model_parts=[model]))
+        source._record_parameter_metrics(param_name="w13_E2FD", param=model.w13_E2FD)
+        return {record.name: record.value for record in source.drain()}
+
+    expected = capture(dense)
+    records = capture(model, GFSDPShardStats() if kind == "ragged" else None)
+    assert len(records) == 12  # 3 metrics * 2 weights * 2 experts.
+    assert records.keys() == expected.keys()
     for name, value in records.items():
-        if not name.startswith("debug_full/"):
-            torch.testing.assert_close(value, records[f"debug_full/{name}"])
+        torch.testing.assert_close(value, expected[name])
 
 
 def test_optimizer_record_preserves_base_accumulation(cpu_mesh):

@@ -3,13 +3,13 @@
 import pytest
 import torch
 from torch import nn
+from tests.utils import make_hidden_z_metadata
 from torchtitan.config.schema.models.common.regularization import HiddenZLoss
 from torchtitan.models.common.regularization import (
     attach_hidden_z_loss,
-    bind_hidden_token_mask,
     wire_aux_loss,
 )
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import batch_metadata_scope
 
 
 class _Owner(nn.Module):
@@ -18,10 +18,10 @@ class _Owner(nn.Module):
         self.projection = nn.Linear(1, 1, bias=False)
         self.projection.weight.data.fill_(1.0)
         attach_hidden_z_loss(HiddenZLoss(coef=0.125, on="output"), self.projection)
-        bind_hidden_token_mask(self)
 
-    def forward(self, x, *, token_mask, batch_metadata=None):
-        return self.projection(x)
+    def forward(self, x, *, batch_metadata):
+        with batch_metadata_scope(batch_metadata):
+            return self.projection(x)
 
 
 @pytest.mark.parametrize("execution_scale", [0.125, 0.25])
@@ -33,8 +33,7 @@ def test_hidden_model_uses_only_external_step_weight(execution_scale):
     x = torch.tensor([[[1.0], [9.0]], [[2.0], [3.0]]], requires_grad=True)
     ref = x.detach().clone().requires_grad_()
     weight = model.projection.weight.detach().clone().requires_grad_()
-    metadata = BatchMetadata(token_mask=mask)
-    actual = model(x, token_mask=mask, batch_metadata=metadata)
+    actual = model(x, batch_metadata=make_hidden_z_metadata(mask))
     actual.sum().backward()
     ref_output = torch.nn.functional.linear(ref, weight)
     penalty = (

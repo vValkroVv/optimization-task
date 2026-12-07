@@ -18,13 +18,15 @@ Configs without a clear single owner (or with circular-import constraints)
 live here.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
-import re
 
 from torchtitan.config.schema.distributed.parallelism import (
     validate_expert_parallel_degree,
 )
+
+from .cp_config import CPConfig
 
 
 @dataclass(kw_only=True, slots=True)
@@ -62,7 +64,7 @@ class TrainingConfig:
     """
     torch dtype to use for parameters when applying mixed precision via fully_shard or torch.autocast.
     This feature takes effect via fully_shard when data_parallel_shard_degree > 1 or
-    context_parallel_degree > 1; it takes effect via torch.autocast when data_replicate_degree >= 1
+    context_parallel.degree > 1; it takes effect via torch.autocast when data_replicate_degree >= 1
     and no other parallelism is enabled, i.e. under DDP or single-device training.
     """
 
@@ -304,20 +306,8 @@ class ParallelismConfig:
     hooks, .grad) cannot accumulate on the persistent buffers across steps.
     """
 
-    context_parallel_degree: int = 1
-    """Context parallelism degree. 1 means disabled."""
-
-    context_parallel_load_balancer: Literal["headtail", "ptrr", "disable"] = "headtail"
-    """
-    Load balancer type for context parallelism. Options:
-    - "headtail": Use HeadTailLoadBalancer for SDPA
-    - "ptrr": Use PTRRLoadBalancer for FlexAttention
-    - "disable": Disable load balancing
-    """
-    # context_parallel_rotate_method (allgather / alltoall kv exchange) was
-    # removed: nothing read it since upstream #2555 dropped
-    # create_context_parallel_ctx. To restore it, pass it to torch's CP
-    # set_rotate_method in torchtitan/distributed/context_parallel.py.
+    context_parallel: CPConfig = field(default_factory=CPConfig)
+    """Context-parallel partitioning, attention and MTP settings."""
 
     expert_parallel_degree: int = 1
     """
@@ -332,6 +322,13 @@ class ParallelismConfig:
     def __post_init__(self) -> None:
         # The degree rules of ``ParallelDims._validate``, checked torch-free so a
         # bad degree fails pre-submit instead of after process-group init.
+        cp = self.context_parallel
+        if (
+            cp.degree > 1
+            and cp.attention_mode in ("a2a", "a2a_ag")
+            and self.tensor_parallel_degree != 1
+        ):
+            raise ValueError("a2a CP currently requires tensor_parallel_degree=1")
         if (
             type(self.pipeline_parallel_microbatch_size) is not int
             or self.pipeline_parallel_microbatch_size <= 0
@@ -343,7 +340,6 @@ class ParallelismConfig:
             "data_parallel_replicate_degree",
             "tensor_parallel_degree",
             "pipeline_parallel_degree",
-            "context_parallel_degree",
             "expert_parallel_degree",
         ):
             degree = getattr(self, name)
@@ -358,7 +354,7 @@ class ParallelismConfig:
         if degree != -1:
             validate_expert_parallel_degree(
                 dp_shard=degree,
-                cp=self.context_parallel_degree,
+                cp=cp.degree,
                 tp=self.tensor_parallel_degree,
                 ep=self.expert_parallel_degree,
             )

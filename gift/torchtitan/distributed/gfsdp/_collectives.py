@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 import torch.distributed as dist
@@ -40,7 +40,7 @@ def all_gather(
     device: torch.device,
     param_dtype: torch.dtype | None,
     all_gather_dtype: torch.dtype | None,
-    yccl_handle: Optional["yccl.Handle"],
+    yccl_handle: "yccl.Handle | None",
 ) -> AllGatherResult:
     device_handle = _get_device_handle(device.type)
     with device_handle.stream(all_gather_stream):
@@ -53,19 +53,22 @@ def all_gather(
                 with torch.autograd._unsafe_preserve_version_counter(all_gather_input):  # type: ignore[attr-defined]
                     all_gather_input.copy_(padded_sharded_param_data)
             param_group._all_gather_input_set_dtypes.add(all_gather_dtype)
-        if yccl_handle is None:
-            all_gather_work = dist.all_gather_into_tensor(
-                output_tensor=all_gather_output,
-                input_tensor=all_gather_input,
-                group=all_gather_group,
-                async_op=async_op,
-            )
-        else:
-            yccl_handle.all_gather(
-                all_gather_input.view(torch.bfloat16),
-                all_gather_output.view(torch.bfloat16),
-            )
-            all_gather_work = None
+        # Computation parameters alias this shared buffer. Re-gather restores
+        # weights before backward; it must not invalidate saved parameter views.
+        with torch.autograd._unsafe_preserve_version_counter(all_gather_output):
+            if yccl_handle is None:
+                all_gather_work = dist.all_gather_into_tensor(
+                    output_tensor=all_gather_output,
+                    input_tensor=all_gather_input,
+                    group=all_gather_group,
+                    async_op=async_op,
+                )
+            else:
+                yccl_handle.all_gather(
+                    all_gather_input.view(torch.bfloat16),
+                    all_gather_output.view(torch.bfloat16),
+                )
+                all_gather_work = None
         all_gather_event = all_gather_stream.record_event()
     return AllGatherResult(
         all_gather_event,
@@ -137,7 +140,9 @@ def reduce_scatter(
                 reduce_dtype or param_dtype or orig_dtype,
                 factor=gradient_divide_factor,
                 data_parallel_size=data_parallel_size,
-                force_sum_reduction_for_comms=force_sum_reduction_for_comms or is_hsdp,
+                force_sum_reduction_for_comms=(
+                    force_sum_reduction_for_comms or is_hsdp or shard_group_size == 1
+                ),
                 yccl_handle=yccl_handle,
             )
         )
@@ -262,5 +267,5 @@ def _get_gradient_divide_factors(
 
 
 def _div_if_needed(tensor: torch.Tensor, div_factor: float | None) -> None:
-    if div_factor is not None and div_factor > 1:
+    if div_factor is not None and div_factor != 1:
         tensor.div_(div_factor)

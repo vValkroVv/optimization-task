@@ -1,13 +1,14 @@
 """Unit-тесты GigaMetricEvaluator.
 
-Subprocess замокан. On-disk-контракт (схема state.json, расположение
-файла версии) проверяется передачей адаптеру заранее собранного дерева
-``validation_runs/<validation_id>/``.
+Subprocess замокан. Чтение метрик проверяется по отдельному PAM-экспорту,
+который остаётся доступным после архивации state.json и scoring records.
 """
 
 import fcntl
 import json
+import shutil
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -27,7 +28,16 @@ from node_runner.src.metrics.evaluators.gigametric import (
     GigaMetricJudgedEvaluator,
 )
 
+from sber_tests.test_support.helpers import write_gigametric_result as _write_result
+
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _local_runtime_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(GigaMetricEvaluator, "CONFIG_ROOT", tmp_path / "configs")
+    monkeypatch.setattr(GigaMetricEvaluator, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(GigaMetricEvaluator, "RUNTIME_ROOT", tmp_path / "pod/source")
 
 
 # ---------------------------------------------------------------------------
@@ -83,72 +93,20 @@ def _build_evaluator(
     return ev
 
 
-def _write_state(
-    base_dir: Path, validation_id: str, tasks: list[dict[str, Any]]
-) -> None:
-    run_dir = base_dir / validation_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "state.json").write_text(
-        json.dumps(
+def _write_metrics(ev: GigaMetricEvaluator, metrics: dict[str, float]) -> None:
+    tasks = []
+    for key, value in metrics.items():
+        model_prefix, benchmark, metric = key.rsplit("/", 2)
+        tasks.append(
             {
-                "validation_id": validation_id,
-                "validation_name": "test",
-                "config_hash": "sha256:test",
-                "status": "completed_passed",
-                "tasks": tasks,
+                "model_id": model_prefix.partition("/")[2],
+                "benchmark_id": benchmark,
+                "status": "completed",
+                "primary_metric_name": metric,
+                "primary_metric": value,
             }
-        ),
-        encoding="utf-8",
-    )
-
-
-# ---------------------------------------------------------------------------
-# Autouse fake validation.pam_export (gigametric — больше не submodule)
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def _fake_validation_pam_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Подменяет ``validation.pam_export`` фейком, читающим state.json.
-
-    Раньше contrib/papayametric был git-submodule и реальный
-    ``validation.pam_export.get_pam_metrics`` подгружался из сабмодуля.
-    Сейчас gigametric кладётся только в Docker-образ → в CI/локально для
-    юнит-тестов модуль недоступен. Фейк читает on-disk state.json по тому
-    же контракту и отдаёт ключи ``gigametric/<model_id>/<bench>/<metric>``.
-    Тесты, которым нужен свой фейк (skips_empty_bench_tail,
-    finally_swallows_remove_failure), переопределяют sys.modules повторно
-    в своём scope.
-    """
-    import types
-
-    def _get_pam_metrics(validation_id: str, base: Path) -> dict[str, float]:
-        metrics_file = Path(base) / f"{validation_id}.pam_metrics.json"
-        if metrics_file.is_file():
-            return json.loads(metrics_file.read_text(encoding="utf-8"))
-        state_file = Path(base) / validation_id / "state.json"
-        if not state_file.exists():
-            return {}
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        result: dict[str, float] = {}
-        for task in data.get("tasks", []):
-            if task.get("status") != "completed":
-                continue
-            mid = task.get("model_id")
-            bid = task.get("benchmark_id")
-            mname = task.get("primary_metric_name")
-            mval = task.get("primary_metric")
-            if mname is None or mval is None:
-                continue
-            result[f"gigametric/{mid}/{bid}/{mname}"] = mval
-        return result
-
-    fake_module = types.ModuleType("validation.pam_export")
-    fake_module.get_pam_metrics = _get_pam_metrics  # type: ignore[attr-defined]
-    fake_pkg = types.ModuleType("validation")
-    fake_pkg.pam_export = fake_module  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "validation", fake_pkg)
-    monkeypatch.setitem(sys.modules, "validation.pam_export", fake_module)
+        )
+    _write_result(ev.base_dir, ev.validation_id, tasks)
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +201,7 @@ def _write_example_full(path: Path) -> None:
                         "judge_llm_config": {
                             "api_key": "${GIGACHAT_IFT_TOKEN}",
                         },
-                        "fail_fast_consecutive_item_errors": 20,
+                        "max_consecutive_item_errors": 20,
                     }
                 },
                 "benchmarks": {
@@ -598,7 +556,7 @@ def test_setup_materialises_inline_config(
     model_info: ModelInfoConfig,
 ) -> None:
     cfg = GigaMetricEvaluatorConfig(
-        validation_config={"validation_name": "pam_smoke", "strategy": "breadth_first"},
+        validation_config={"validation_name": "pam_smoke"},
         base_dir=base_dir,
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
@@ -713,7 +671,7 @@ def test_run_subprocess_command_shape(
     assert cmd[cmd.index("--validation-id") + 1] == ev.validation_id
     storage_base = cmd[cmd.index("--storage-base-path") + 1]
     assert storage_base == str(
-        Path("/home/user/papayametric_scoring") / ev.validation_id
+        ev.RUNTIME_ROOT.parent / "papayametric_scoring" / ev.validation_id
     )
     instance.start.assert_called_once()
     instance.wait_for_completion.assert_called_once()
@@ -832,27 +790,26 @@ def test_run_exports_metrics_after_success_or_current_run_export(
         ev.run()
 
     instance.log_error.assert_called_once()
-    _write_state(
-        base_dir,
-        ev.validation_id,
-        [
-            {
-                "status": "completed",
-                "model_id": "local",
-                "benchmark_id": "bbh",
-                "primary_metric_name": "accuracy",
-                "primary_metric": 0.5,
-            }
-        ],
-    )
     metrics = {"gigametric/local/bbh/accuracy": 0.5}
+    run_dir = base_dir / ev.validation_id
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text(json.dumps({"metrics": metrics}))
     if export_run is not None:
         export_id = ev.validation_id if export_run == "current" else "pam_previous"
-        (base_dir / f"{export_id}.pam_metrics.json").write_text(
-            json.dumps(metrics), encoding="utf-8"
+        _write_result(
+            base_dir,
+            export_id,
+            [
+                {
+                    "status": "completed",
+                    "model_id": "local",
+                    "benchmark_id": "bbh",
+                    "primary_metric_name": "accuracy",
+                    "primary_metric": 0.5,
+                }
+            ],
         )
-    expected = metrics if exit_code == 0 or export_run == "current" else {}
-    assert ev.get_metrics() == expected
+    assert ev.get_metrics() == (metrics if export_run == "current" else {})
 
 
 @pytest.mark.parametrize(
@@ -910,7 +867,7 @@ def test_run_preserves_archives_but_does_not_reuse_previous_run(
         ).read_bytes() == b"native scoring archive"
         archive.unlink()
 
-    _write_state(
+    _write_result(
         base_dir,
         ev.validation_id,
         [
@@ -923,6 +880,7 @@ def test_run_preserves_archives_but_does_not_reuse_previous_run(
             }
         ],
     )
+    (base_dir / ev.validation_id).mkdir(exist_ok=True)
     (base_dir / ev.validation_id / "control.json").write_text('{"paused": true}')
     (base_dir / f"{ev.validation_id}.pam_metrics.json").write_text(
         '{"gigametric/local/old/accuracy": 0.5}'
@@ -1060,7 +1018,7 @@ def test_run_anonymizes_subprocess_log_when_wait_fails(
 # ---------------------------------------------------------------------------
 
 
-def test_get_metrics_reads_state_via_pam_export(
+def test_get_metrics_reads_export_without_state(
     base_dir: Path,
     artifacts_path: Path,
     hf_checkpoint: Path,
@@ -1071,7 +1029,7 @@ def test_get_metrics_reads_state_via_pam_export(
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
 
-    _write_state(
+    _write_result(
         base_dir,
         ev.validation_id,
         [
@@ -1127,7 +1085,7 @@ def test_get_metrics_scales_selected_metrics(
         local_model_id=local_model_id,
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    _write_state(
+    _write_result(
         base_dir,
         ev.validation_id,
         [
@@ -1220,9 +1178,9 @@ def test_get_metrics_applies_export_allowlist(
         f"{prefix}/{benchmark}/{metric}": value
         for metric, value in expected_metrics.items()
     }
-    with patch("validation.pam_export.get_pam_metrics", return_value=raw):
-        assert ev.get_metrics() == expected
-        assert ev.get_metrics() == expected
+    _write_metrics(ev, raw)
+    assert ev.get_metrics() == expected
+    assert ev.get_metrics() == expected
 
     assert raw == original_raw
 
@@ -1265,8 +1223,8 @@ def test_get_metrics_exports_only_bank_agents_pass_rate(
         f"{prefix}/{benchmark}/mean_factology_pass": pass_rate,
         f"{prefix}/other_benchmark/mean_factology_mistake_count": 2.4,
     }
-    with patch("validation.pam_export.get_pam_metrics", return_value=raw):
-        metrics = ev.get_metrics()
+    _write_metrics(ev, raw)
+    metrics = ev.get_metrics()
 
     assert metrics == expected
     assert JD.generate_metrics_json({0: metrics}) == {0: expected}
@@ -1285,7 +1243,7 @@ def test_get_metrics_reshapes_for_local_model_id(
         local_model_id="qwen_4b_local",
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    _write_state(
+    _write_result(
         base_dir,
         ev.validation_id,
         [
@@ -1343,8 +1301,8 @@ def test_get_metrics_labels_toolathlon_and_sreda_no_api(
         "gigametric/tested_model/toolathlon/pass@1_ru_office_local_TIMEOUT_2000": 0.7,
         "gigametric/tested_model/math500/exact_match_avg": 0.8,
     }
-    with patch("validation.pam_export.get_pam_metrics", return_value=raw):
-        metrics = ev.get_metrics()
+    _write_metrics(ev, raw)
+    metrics = ev.get_metrics()
 
     assert metrics == {
         "gigametric/toolathlon/pass@1_TIMEOUT_2000_no_api": 0.5,
@@ -1387,8 +1345,8 @@ def test_get_metrics_uses_toolathlon_config_timeout(
         "gigametric/tested_model/toolathlon/mean_pass^3_ru_office_local_TIMEOUT_999": 0.2,
         "gigametric/tested_model/math500/mean_exact_match": 0.8,
     }
-    with patch("validation.pam_export.get_pam_metrics", return_value=raw):
-        metrics = ev.get_metrics()
+    _write_metrics(ev, raw)
+    metrics = ev.get_metrics()
     prefix = "gigametric" if local_model_id else "gigametric/tested_model"
     suffix = f"_TIMEOUT_{timeout}" + ("_no_api" if local_model_id else "")
     assert metrics == {
@@ -1473,7 +1431,7 @@ def test_get_metrics_reshape_raises_when_local_model_id_matches_none(
         local_model_id="typo_model_id",
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    _write_state(
+    _write_result(
         base_dir,
         ev.validation_id,
         [
@@ -1504,7 +1462,7 @@ def test_get_metrics_reshape_keeps_multiple_metrics_per_bench(
         local_model_id="qwen_4b_local",
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    _write_state(
+    _write_result(
         base_dir,
         ev.validation_id,
         [
@@ -1537,40 +1495,16 @@ def test_get_metrics_reshape_keeps_multiple_metrics_per_bench(
     }
 
 
-def test_get_metrics_reshape_skips_empty_bench_tail(
-    base_dir: Path,
-    artifacts_path: Path,
-    hf_checkpoint: Path,
-    model_info: ModelInfoConfig,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cfg = GigaMetricEvaluatorConfig(
-        validation_config={"validation_name": "x"},
-        base_dir=base_dir,
-        local_model_id="qwen_4b_local",
-    )
-    ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-
-    def _fake_get_pam_metrics(*_args: Any, **_kwargs: Any) -> dict[str, float]:
-        return {
-            "gigametric/qwen_4b_local/": 0.1,  # empty tail
-            "gigametric/qwen_4b_local/real/x": 0.5,
-        }
-
-    import sys as _sys
-    import types as _types
-
-    fake_module = _types.ModuleType("validation.pam_export")
-    fake_module.get_pam_metrics = _fake_get_pam_metrics  # type: ignore[attr-defined]
-    fake_pkg = _types.ModuleType("validation")
-    monkeypatch.setitem(_sys.modules, "validation", fake_pkg)
-    monkeypatch.setitem(_sys.modules, "validation.pam_export", fake_module)
-
-    metrics = ev.get_metrics()
-    assert metrics == {"gigametric/real/x": 0.5}
+def test_reshape_metrics_skips_empty_bench_tail():
+    ev = GigaMetricEvaluator()
+    assert ev._reshape_metrics(
+        {"gigametric/local/": 0.1, "gigametric/local/real/x": 0.5}, "local"
+    ) == {"gigametric/real/x": 0.5}
 
 
-def test_get_metrics_returns_empty_when_no_state(
+@pytest.mark.parametrize("export_exists", [False, True])
+def test_get_metrics_returns_empty_when_export_missing_or_empty(
+    export_exists: bool,
     base_dir: Path,
     artifacts_path: Path,
     hf_checkpoint: Path,
@@ -1580,8 +1514,134 @@ def test_get_metrics_returns_empty_when_no_state(
         validation_config={"validation_name": "x"}, base_dir=base_dir
     )
     ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    # state.json не записан → get_pam_metrics возвращает {}.
+    if export_exists:
+        _write_metrics(ev, {})
     assert ev.get_metrics() == {}
+
+
+@pytest.mark.parametrize(
+    "diagnostics",
+    [
+        {"errors": 55},
+        {"eval_errors": 55},
+        {"setup_errors": 1},
+        {"inference_errors": 141},
+        {"errors": None},
+        {"eval_errors": None},
+        {"setup_errors": None},
+        {"inference_errors": None},
+        {"status": "failed"},
+        {"status": "interrupted"},
+        {"task_status": "failed"},
+        {"task_status": "pending"},
+        {"aggregation_failed": True},
+        {"aggregation_failed": None},
+        {"answers": 0},
+        {"answers": None},
+    ],
+)
+@pytest.mark.parametrize("include_valid_benchmark", [False, True])
+def test_cached_partial_result_does_not_publish_any_metric_of_failed_benchmark(
+    diagnostics,
+    include_valid_benchmark,
+    base_dir,
+    artifacts_path,
+    hf_checkpoint,
+    model_info,
+):
+    ev = _build_evaluator(
+        GigaMetricEvaluatorConfig(
+            validation_config={"validation_name": "x"},
+            base_dir=base_dir,
+            local_model_id="local",
+        ),
+        artifacts_path,
+        hf_checkpoint,
+        model_info,
+    )
+    raw_metrics = {
+        "gigametric/local/partial/accuracy": 1.0,
+        "gigametric/local/partial/f1": 1.0,
+    }
+    expected = {}
+    if include_valid_benchmark:
+        raw_metrics["gigametric/local/valid/accuracy"] = 0.0
+        raw_metrics["gigametric/other/partial/accuracy"] = 0.75
+        expected["gigametric/valid/accuracy"] = 0.0
+    _write_metrics(ev, raw_metrics)
+    path = base_dir / f"{ev.validation_id}.pam_metrics.json"
+    result = json.loads(path.read_text())
+    result["tasks"][0].update(diagnostics)
+    result["status"] = "failed"
+    result["is_partial"] = True
+    path.write_text(json.dumps(result))
+
+    assert ev.get_metrics() == expected
+    assert json.loads(path.read_text()) == result
+
+
+@pytest.mark.parametrize(
+    "format_case", ["flat", "schema", "validation_id", "tasks", "json"]
+)
+def test_cached_result_accepts_legacy_numbers_and_rejects_invalid_exports(
+    format_case, base_dir, artifacts_path, hf_checkpoint, model_info
+):
+    ev = _build_evaluator(
+        GigaMetricEvaluatorConfig(
+            validation_config={"validation_name": "x"}, base_dir=base_dir
+        ),
+        artifacts_path,
+        hf_checkpoint,
+        model_info,
+    )
+    _write_metrics(ev, {"gigametric/local/bbh/accuracy": 0.5})
+    path = base_dir / f"{ev.validation_id}.pam_metrics.json"
+    result = json.loads(path.read_text())
+    expected = {}
+    if format_case == "flat":
+        result = {
+            "gigametric/local/bbh/accuracy": 0,
+            "gigametric/local/bbac/macro_average": 75,
+        }
+        expected = {
+            "gigametric/local/bbh/accuracy": 0,
+            "gigametric/local/bbac/macro_average": 0.75,
+        }
+    elif format_case == "schema":
+        result["schema_version"] = 2
+    elif format_case == "validation_id":
+        result["validation_id"] = "pam_previous"
+    elif format_case == "tasks":
+        result["tasks"] = None
+    path.write_text("{" if format_case == "json" else json.dumps(result))
+
+    assert ev.get_metrics() == expected
+
+
+def test_result_remains_readable_after_archiving_and_pod_storage_loss(
+    base_dir, artifacts_path, hf_checkpoint, model_info, tmp_path
+):
+    ev = _build_evaluator(
+        GigaMetricEvaluatorConfig(
+            validation_config={"validation_name": "x"}, base_dir=base_dir
+        ),
+        artifacts_path,
+        hf_checkpoint,
+        model_info,
+    )
+    _write_metrics(ev, {"gigametric/local/bbh/accuracy": 0.5})
+    run_dir = base_dir / ev.validation_id
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text('{"private": "raw dialogue"}')
+    with tarfile.open(base_dir / f"{ev.validation_id}.tar.gz", "w:gz") as archive:
+        archive.add(run_dir, arcname=run_dir.name)
+    shutil.rmtree(run_dir)
+    ev.RUNTIME_ROOT.mkdir(parents=True)
+    shutil.rmtree(tmp_path / "pod")
+
+    assert ev.get_metrics() == {"gigametric/local/bbh/accuracy": 0.5}
+    assert not run_dir.exists()
+    assert not ev.RUNTIME_ROOT.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1775,69 +1835,6 @@ def test_registered_in_auto_metrics_manager() -> None:
 
 
 # ---------------------------------------------------------------------------
-# get_metrics() — sys.path branches
-# ---------------------------------------------------------------------------
-
-
-def test_get_metrics_does_not_double_insert_papayametric_root(
-    base_dir: Path,
-    artifacts_path: Path,
-    hf_checkpoint: Path,
-    model_info: ModelInfoConfig,
-) -> None:
-    cfg = GigaMetricEvaluatorConfig(
-        validation_config={"validation_name": "x"}, base_dir=base_dir
-    )
-    ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    papayametric_root = str(GigaMetricEvaluator._papayametric_root())
-    import sys
-
-    sys.path.insert(0, papayametric_root)
-    try:
-        ev.get_metrics()
-        assert sys.path.count(papayametric_root) == 1
-    finally:
-        if papayametric_root in sys.path:
-            sys.path.remove(papayametric_root)
-
-
-def test_get_metrics_finally_swallows_remove_failure(
-    base_dir: Path,
-    artifacts_path: Path,
-    hf_checkpoint: Path,
-    model_info: ModelInfoConfig,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cfg = GigaMetricEvaluatorConfig(
-        validation_config={"validation_name": "x"}, base_dir=base_dir
-    )
-    ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-    import sys
-
-    papayametric_root = str(GigaMetricEvaluator._papayametric_root())
-    if papayametric_root in sys.path:
-        sys.path.remove(papayametric_root)
-
-    # Simulate concurrent mutation: pam_export removes the entry from
-    # sys.path before finally has a chance to do it.
-    def _fake_get_pam_metrics(validation_id: str, base: Path) -> dict[str, float]:
-        if papayametric_root in sys.path:
-            sys.path.remove(papayametric_root)
-        return {}
-
-    import types
-
-    fake_module = types.ModuleType("validation.pam_export")
-    fake_module.get_pam_metrics = _fake_get_pam_metrics  # type: ignore[attr-defined]
-    validation_pkg = types.ModuleType("validation")
-    validation_pkg.pam_export = fake_module  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "validation", validation_pkg)
-    monkeypatch.setitem(sys.modules, "validation.pam_export", fake_module)
-
-    ev.get_metrics()  # must not raise even though sys.path.remove fails
-
-
-# ---------------------------------------------------------------------------
 # _validate_runtime()
 # ---------------------------------------------------------------------------
 
@@ -1936,7 +1933,7 @@ def test_papayametric_root_prefers_runtime_path_when_present(
     # Когда /home/user/papayametric/run_validation.py существует
     # (runtime-unpacked layout) — возвращаем runtime-путь, не сабмодуль.
     monkeypatch.setattr(Path, "exists", lambda self: True)
-    assert GigaMetricEvaluator._papayametric_root() == Path("/home/user/papayametric")
+    assert GigaMetricEvaluator._papayametric_root() == GigaMetricEvaluator.RUNTIME_ROOT
 
 
 def test_papayametric_root_falls_back_to_source_when_runtime_missing(

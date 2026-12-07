@@ -13,7 +13,10 @@ from torchtitan.config import (
     TrainingConfig,
 )
 from torchtitan.distributed import ParallelDims
+from torchtitan.distributed.aux_loss import apply_expert_hidden_z_parallelism
+from torchtitan.distributed.mtp import configure_mtp_embeddings
 from torchtitan.distributed.tensor_parallel import maybe_enable_async_tp
+from torchtitan.models.common.moe.sharding import apply_moe_cp
 from torchtitan.experiments.graph_trainer.common_utils import (
     annotate_module_fqns,
     apply_cp_to_attention,
@@ -76,13 +79,15 @@ def parallelize_qwen3(
     NOTE: The passed-in model preferably should be on meta device. Otherwise,
     the model must fit on GPU or CPU memory.
     """
-    assert training.seq_len % parallel_dims.seq_len_divisor == 0, f"""
-        Sequence length {training.seq_len} must be divisible by the product of TP degree
-        ({parallel_dims.tp}) and 2 * CP degree ({parallel_dims.cp}), i.e. {parallel_dims.seq_len_divisor}.
-        """
+    apply_expert_hidden_z_parallelism(model, parallel_dims=parallel_dims)
 
     if parallel_dims.cp_enabled:
-        apply_cp_to_attention(model, parallel_dims)
+        apply_cp_to_attention(model, parallel_dims, parallelism=parallelism)
+        apply_moe_cp(model, parallel_dims=parallel_dims)
+
+    configure_mtp_embeddings(
+        model, parallel_dims=parallel_dims, parallelism=parallelism
+    )
 
     annotate_qwen3(model)
 

@@ -1,4 +1,5 @@
 import json
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -6,7 +7,13 @@ import pytest
 from node_runner.src.config_model import ModelInfoConfig as ModelInfo
 from node_runner.src.config_model import Tau2EvaluatorConfig
 from node_runner.src.job_dispatcher import JD
+from node_runner.src.metrics.evaluators.interface import EVALUATED, Stage
 from node_runner.src.metrics.evaluators.tau2 import Tau2Evaluator
+from node_runner.src.metrics.metrics_manager import (
+    AutoMetricsManager,
+    DynamicScheduler,
+    Task,
+)
 from sber_tests.test_support import judge_endpoints
 
 pytestmark = pytest.mark.unit
@@ -395,3 +402,125 @@ def test_ci_missing_domain_path_withholds_evidence(tmp_path):
         ).records
         == {}
     )
+
+
+@pytest.mark.parametrize("reward_info", [None, {"reward": 1.0}])
+def test_infrastructure_error_withholds_domain_score_and_ci(tmp_path, reward_info):
+    evaluator = _build_evaluator(tmp_path)
+    evaluator._save_to_by_domain = {"airline": str(tmp_path)}
+    path = tmp_path / "results.json"
+    path.write_text(
+        json.dumps(
+            {
+                "tasks": [{"id": "a"}],
+                "info": {},
+                "simulations": [
+                    {
+                        "task_id": "a",
+                        "trial": 0,
+                        "termination_reason": "infrastructure_error",
+                        "reward_info": reward_info,
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="infrastructure error"):
+        evaluator._parse_mean_reward_from_results(path, "airline")
+    assert (
+        evaluator._cache_scores(
+            {"AIRLINE": 0.0}, {"airline": "AIRLINE"}, "MEAN"
+        ).records
+        == {}
+    )
+
+
+@pytest.mark.usefixtures("scalar_ci_upload")
+@pytest.mark.parametrize("domains", [["airline", "retail"], ["retail", "airline"]])
+def test_scheduler_publishes_valid_domain_after_infrastructure_error(
+    tmp_path, monkeypatch, domains
+):
+    evaluator = _build_evaluator(tmp_path, domains=domains, num_trials=1)
+    evaluator.hf_checkpoint_path = (
+        tmp_path / "model" / "ep1_ba2" / "artifacts" / "hf_checkpoint"
+    )
+    for domain, save_to in evaluator._save_to_by_domain.items():
+        path = Path(save_to)
+        path.mkdir(parents=True)
+        path.joinpath("results.json").write_text(
+            json.dumps(
+                {
+                    "tasks": [{"id": "a"}, {"id": "b"}],
+                    "info": {},
+                    "simulations": [
+                        {
+                            "task_id": uid,
+                            "trial": 0,
+                            "termination_reason": "infrastructure_error"
+                            if domain == "airline"
+                            else "agent_stop",
+                            "reward_info": None
+                            if domain == "airline"
+                            else {"reward": 1.0},
+                        }
+                        for uid in ("a", "b")
+                    ],
+                }
+            )
+        )
+    monkeypatch.setattr(evaluator, "_run_domains", lambda: None)
+    sent = []
+    monkeypatch.setattr(JD, "send_metrics", lambda body, _artifacts: sent.append(body))
+    monkeypatch.setattr(JD, "save_metrics_json", lambda body, step, metrics_dir: None)
+    manager = AutoMetricsManager()
+    monkeypatch.setattr(
+        manager,
+        "save_evaluator_metrics",
+        lambda name, ev: ev._send_metrics_to_jd(ev.get_metrics()),
+    )
+    task = Task(
+        "tau2",
+        Stage(
+            (EVALUATED, "simulator"), partial(evaluator.run_on_model_name, "simulator")
+        ),
+        None,
+    )
+    task.on_end = partial(manager._save_if_measured, "tau2", evaluator, [task])
+    scheduler = object.__new__(DynamicScheduler)
+
+    scheduler._run_task(task)
+
+    assert task.state == "done"
+    assert evaluator.get_metrics() == {"tau/retail/mean": 1.0}
+    assert len(sent) == 1
+    assert sent[0]["metrics"] == {2: {"TAU_RETAIL_MEAN": 1.0}}
+    records = [
+        json.loads(line)
+        for line in (evaluator.metrics_dir / "ci_samples.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert {row["benchmark"] for row in records} == {"TAU_RETAIL_MEAN"}
+    assert [row["score"] for row in records] == [1.0, 1.0]
+
+
+def test_all_failed_domains_publish_no_score(tmp_path, monkeypatch):
+    evaluator = _build_evaluator(tmp_path)
+    path = Path(evaluator._save_to_by_domain["airline"])
+    path.mkdir(parents=True)
+    (path / "results.json").write_text(
+        json.dumps(
+            {
+                "simulations": [
+                    {"termination_reason": "infrastructure_error", "reward_info": None}
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(evaluator, "_run_domains", lambda: None)
+    monkeypatch.setattr(JD, "send_metrics", lambda *args: pytest.fail("no valid score"))
+
+    evaluator.run_on_model_name("simulator")
+    evaluator._send_metrics_to_jd(evaluator.get_metrics())
+
+    assert evaluator.get_metrics() == {}

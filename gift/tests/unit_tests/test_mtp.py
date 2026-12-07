@@ -15,6 +15,7 @@ import unittest
 
 import pytest
 import torch
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
 
 from torchtitan.models.common.attention import (
@@ -146,7 +147,7 @@ class TestMTPContainer(unittest.TestCase):
             torch.randn(_BSZ, _SEQ_LEN, _DIM),
             emb,
             rope_cache=None,
-            batch_metadata=make_batch_metadata(emb),
+            batch_metadata=make_batch_metadata(emb, num_mtp_heads=num_heads),
         )
 
         self.assertEqual(len(captured), num_heads)
@@ -262,18 +263,14 @@ class TestDecoderMTPIntegration(unittest.TestCase):
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
 
         pred = model(
-            tokens,
-            batch_metadata=make_batch_metadata(tokens),
+            tokens, batch_metadata=make_batch_metadata(tokens, num_mtp_heads=num_mtp)
         )
         loss = loss_fn(
             pred,
-            loss_fn.pack_targets(
-                labels, pre_shift_target_counts=(labels != -100).sum(-1)
-            ),
+            labels,
             batch_metadata=make_loss_metadata(
-                loss_fn.pack_targets(
-                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
-                )
+                labels,
+                mtp_targets=(shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2)),
             ),
         )
         self.assertTrue(torch.isfinite(loss))
@@ -308,11 +305,10 @@ class TestMTPLoss(unittest.TestCase):
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
         out = loss(
             pred,
-            loss.pack_targets(labels, pre_shift_target_counts=(labels != -100).sum(-1)),
+            labels,
             batch_metadata=make_loss_metadata(
-                loss.pack_targets(
-                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
-                )
+                labels,
+                mtp_targets=(shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2)),
             ),
         )
         self.assertEqual(out.shape, ())
@@ -341,26 +337,13 @@ class TestMTPLoss(unittest.TestCase):
 
         total = full(
             pred,
-            full.pack_targets(
-                labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
-            ),
+            labels,
             batch_metadata=make_loss_metadata(
-                full.pack_targets(
-                    labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
-                )
+                labels,
+                mtp_targets=(shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2)),
             ),
         )
-        main = main_only(
-            pred[0],
-            main_only.pack_targets(
-                labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
-            ),
-            batch_metadata=make_loss_metadata(
-                main_only.pack_targets(
-                    labels, pre_shift_target_counts=labels.ne(IGNORE_INDEX).sum(-1)
-                )
-            ),
-        )
+        main = main_only(pred[0], labels, batch_metadata=make_loss_metadata(labels))
         torch.testing.assert_close(total, main)
 
     def test_eval_3d_fallback(self) -> None:
@@ -369,46 +352,32 @@ class TestMTPLoss(unittest.TestCase):
         loss = self._make_loss([0.3, 0.3])
         hidden = torch.randn(_BSZ, _SEQ_LEN, _DIM)
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        out = loss(
-            hidden,
-            loss.pack_targets(labels, pre_shift_target_counts=(labels != -100).sum(-1)),
-            batch_metadata=make_loss_metadata(
-                loss.pack_targets(
-                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
-                )
-            ),
-        )
+        out = loss(hidden, labels, batch_metadata=make_loss_metadata(labels))
         self.assertEqual(out.shape, ())
         self.assertTrue(torch.isfinite(out))
 
-    def test_hidden_loss_requires_each_physical_mtp_head_mask(self) -> None:
+    def test_hidden_loss_requires_prepared_hidden_weights(self) -> None:
         from torchtitan.models.common.regularization import declare_aux_loss
 
         loss = self._make_loss([0.3, 0.3])
         declare_aux_loss(loss.lm_head, "hidden_z_loss")
+        loss.set_lm_head(loss.lm_head)
         pred = self._stacked_pred(2)
         labels = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
-        metadata = BatchMetadata(
-            token_mask=torch.ones_like(labels, dtype=torch.bool),
-            pre_shift_target_counts=(labels != IGNORE_INDEX).sum(-1),
-            mtp_heads=(
-                BatchMetadata(token_mask=torch.ones_like(labels, dtype=torch.bool)),
-                BatchMetadata(),
-            ),
-        )
-        targets = loss.pack_targets(
-            labels, pre_shift_target_counts=metadata.pre_shift_target_counts
+        metadata = make_loss_metadata(
+            labels,
+            mtp_targets=(shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2)),
         )
 
         with self.assertRaisesRegex(
-            ValueError, "MTP heads require physical token masks"
+            ValueError, "LM-head hidden-z requires prepared intermediate weights"
         ):
-            loss(pred, targets, batch_metadata=metadata)
+            loss(pred, labels, batch_metadata=metadata)
 
     def test_shift_labels(self) -> None:
         labels = torch.arange(_SEQ_LEN).unsqueeze(0).expand(_BSZ, _SEQ_LEN).contiguous()
         labels[:, -1] = IGNORE_INDEX
-        shifted = MTPLoss._shift_labels(labels, 2)
+        shifted = shift_mtp_labels(labels, 2)
         # Position i now holds the label originally at i+2; last 2 are ignored.
         torch.testing.assert_close(shifted[:, :-2], labels[:, 2:])
         self.assertTrue((shifted[:, -2:] == IGNORE_INDEX).all())
@@ -472,10 +441,8 @@ class TestMTPPipelineParallel(unittest.TestCase):
         model._skip_lm_head = True
         tokens = torch.randint(0, _VOCAB, (_BSZ, _SEQ_LEN))
 
-        reference = model(
-            tokens,
-            batch_metadata=make_batch_metadata(tokens),
-        )  # unsplit stacked output
+        metadata = make_batch_metadata(tokens, num_mtp_heads=num_mtp)
+        reference = model(tokens, batch_metadata=metadata)  # unsplit stacked output
         self.assertEqual(reference.shape, (num_mtp + 1, _BSZ, _SEQ_LEN, _DIM))
 
         stem, body, output, _ = _partition_segments(model)
@@ -489,17 +456,11 @@ class TestMTPPipelineParallel(unittest.TestCase):
             cast(Any, stage)._skip_lm_head = True
 
         # First stage emits the (hidden, input_embeds) carry tuple ...
-        out0 = stage0(
-            tokens,
-            batch_metadata=make_batch_metadata(tokens),
-        )
+        out0 = stage0(tokens, batch_metadata=metadata)
         self.assertIsInstance(out0, tuple)
         self.assertEqual(len(out0), 2)
         # ... which the last stage consumes to produce the stacked output.
-        out1 = stage1(
-            *out0,
-            batch_metadata=make_batch_metadata(out0[0]),
-        )
+        out1 = stage1(*out0, batch_metadata=metadata)
         torch.testing.assert_close(out1, reference)
 
 

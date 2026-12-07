@@ -4,7 +4,7 @@ A gated delta-rule family (see :class:`GatedDeltaAttention`) and so a sibling of
 ``GQAttention`` / ``MLA``, not a softmax inner kernel: it takes no
 ``inner_attention``. Scan kernel and gated norm come from ``fla``, imported
 lazily. RoPE unused.
-TODO: training path only (chunk mode; no SP/CP, no cache).
+Training path only: chunk mode, including a2a and native FLA CP; no TP or cache.
 """
 
 from typing import TypeAlias
@@ -55,6 +55,9 @@ class GatedDeltaNet(GatedDeltaAttention):
         self.A_log = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(self.num_v_heads, dtype=torch.float32))
 
+    def scan(self, *args, **kwargs) -> torch.Tensor:
+        return gdn_chunk_op(*args, **kwargs)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -78,13 +81,13 @@ class GatedDeltaNet(GatedDeltaAttention):
                 )
             assert isinstance(attention_masks, VarlenMetadata)
             cu_seqlens = attention_masks.cu_seq_q
+            cu_seqlens_cpu = attention_masks.cu_seq_q_cpu
             x = flatten_varlen_batch(x)
         else:
-            cu_seqlens = None
+            cu_seqlens = cu_seqlens_cpu = None
         b_, s_, _ = x.shape
-
         # q, k: [.., L, num_k_heads, head_k_dim]; v: [.., L, num_v_heads, head_v_dim].
-        q, k, v = self.qkv(x, cu_seqlens=cu_seqlens)
+        q, k, v = self.qkv(x, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu)
 
         # Decay/gating: ba_proj -> (beta b, decay-input a), each [.., L, num_v_heads].
         ba = self.ba_proj(x).view(
@@ -108,7 +111,7 @@ class GatedDeltaNet(GatedDeltaAttention):
         # Output gate, reshaped per value head for the gated RMSNorm.
         z = self.z_proj(x).view(b_, s_, self.num_v_heads, self.head_v_dim)
 
-        o = gdn_chunk_op(
+        o = self.scan(
             q,
             k,
             v,
@@ -117,6 +120,7 @@ class GatedDeltaNet(GatedDeltaAttention):
             self.A_log,
             self.dt_bias,
             cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
         o = self.o_norm(o, z) * self.o_norm_output_multiplier

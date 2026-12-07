@@ -26,6 +26,7 @@ Homepage: https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro
 #### Groups
 
 * `mmlu_pro`: 'All 14 subjects of the mmlu_pro dataset, evaluated following the methodology in mmlu's original implementation'
+* `mmlu_pro_nll`: loglikelihood variant for base models: 5-shot cloze prompt without letters, each option text is scored as a continuation. Reports `acc`, `acc_norm`, `nll_bytes` (gold answer) and `nll_bytes_margin` (gold minus the mean of the other options, per byte, lower is better). Subtasks `mmlu_pro_nll_<subject>`.
 
 #### Tasks
 

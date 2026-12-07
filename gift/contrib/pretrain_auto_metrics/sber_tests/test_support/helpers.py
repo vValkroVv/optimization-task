@@ -38,6 +38,47 @@ def judge_endpoints(
     return endpoints
 
 
+def write_gigametric_result(
+    base_dir: Path, validation_id: str, tasks: list[dict]
+) -> Path:
+    metrics = {}
+    rows = []
+    for task in tasks:
+        rows.append(
+            {
+                "task_status": task["status"],
+                "answers": 1,
+                "errors": 0,
+                "eval_errors": 0,
+                "setup_errors": 0,
+                "inference_errors": 0,
+                "aggregation_failed": False,
+                **task,
+            }
+        )
+        if task["status"] == "completed":
+            key = (
+                f"gigametric/{task['model_id']}/{task['benchmark_id']}/"
+                f"{task['primary_metric_name']}"
+            )
+            metrics[key] = task["primary_metric"]
+    path = base_dir / f"{validation_id}.pam_metrics.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "validation_id": validation_id,
+                "status": "completed",
+                "is_partial": False,
+                "metrics": metrics,
+                "tasks": rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def compact_metrics(rows: list[dict]) -> str:
     series: dict[tuple, int] = {}
     points = []

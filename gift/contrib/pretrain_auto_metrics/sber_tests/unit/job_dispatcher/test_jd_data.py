@@ -60,6 +60,63 @@ class TestJdData:
         assert jd_data_dict[0]["checkpoint_info"]["id"] == CHECKPOINT_ID
         assert jd_data_dict[0]["history"] == []
 
+    @pytest.mark.parametrize(
+        ("action", "data", "expected"),
+        [
+            pytest.param(
+                "autometrics",
+                {"pipeline_url": "https://af.test/legacy", "run_uuid": "run-1"},
+                {"af_dag_url": "https://af.test/legacy", "run_uuid": "run-1"},
+                id="legacy-url",
+            ),
+            pytest.param(
+                "autometrics",
+                {
+                    "pipeline_url": "https://af.test/legacy",
+                    "af_dag_url": "https://af.test/current",
+                },
+                {"af_dag_url": "https://af.test/current"},
+                id="current-url-takes-precedence",
+            ),
+            pytest.param(
+                "autometrics",
+                {"af_dag_url": "https://af.test/current"},
+                {"af_dag_url": "https://af.test/current"},
+                id="current-url-only",
+            ),
+            pytest.param(
+                "convertation",
+                {"pipeline_url": "https://af.test/legacy"},
+                {"pipeline_url": "https://af.test/legacy"},
+                id="conversion-data-is-unchanged",
+            ),
+        ],
+    )
+    def test_collect_checkpoint_history_normalizes_legacy_af_url(
+        self,
+        tmp_path: Path,
+        action: str,
+        data: dict[str, str],
+        expected: dict[str, str],
+    ) -> None:
+        _write_jd_data(
+            tmp_path / "jd_data.json",
+            [
+                {
+                    "id": RECORD_ID,
+                    "action": action,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "checkpoint_id": CHECKPOINT_ID,
+                    "data": data,
+                }
+            ],
+        )
+
+        collected = JD.collect_checkpoint_jd_data(tmp_path)
+
+        assert collected is not None
+        assert collected[0]["history"][0]["data"] == expected
+
     def test_ensure_autometrics_record_skips_missing_jd_data(self, tmp_path: Path):
         JD.ensure_autometrics_record(tmp_path, "run-1", None, None, None)
         JD.add_evaluator_metrics(tmp_path, "run-1", "bfcl", {"score": 0.5})
@@ -155,6 +212,35 @@ class TestJdData:
             "workspace": expected_workspace,
         }
 
+    @pytest.mark.parametrize(
+        ("environment", "expected"),
+        [
+            pytest.param(None, None, id="missing"),
+            pytest.param("", None, id="empty"),
+            pytest.param(
+                "https://af.example/runs/env",
+                "https://af.example/runs/env",
+                id="env",
+            ),
+        ],
+    )
+    def test_af_dag_url_is_sent_in_checkpoint_history(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        environment: str | None,
+        expected: str | None,
+    ):
+        _write_jd_data(tmp_path / "jd_data.json")
+        monkeypatch.delenv("AF_DAG_URL", raising=False)
+        if environment is not None:
+            monkeypatch.setenv("AF_DAG_URL", environment)
+        JD.ensure_autometrics_record(tmp_path, "run-1", None, None, None)
+        history = JD.collect_checkpoint_jd_data(tmp_path)
+        data = history[0]["history"][0]["data"]
+        assert data.get("af_dag_url") == expected
+        assert ("af_dag_url" in data) == (expected is not None)
+
     def test_ensure_autometrics_record_logs_invalid_checkpoint_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -214,6 +300,7 @@ class TestEnsureAutometricsRecordWithoutJdData:
             "checkpoint_creation_type": "convertation",
             "workspace": "wm-train",
             "parent_id": None,
+            "af_dag_url": None,
         }
         [record] = saved["history"]
         assert record["checkpoint_id"] == checkpoint_id
@@ -661,3 +748,16 @@ class TestMeasurementCachePaths:
         )
 
         assert not (tmp_path / "jd_data.json").exists()
+
+
+class TestTrainingPipelineUrl:
+    @pytest.mark.parametrize("url", [None, "https://af.example/runs/training"])
+    def test_collect_preserves_checkpoint_training_link(self, tmp_path, url):
+        path = tmp_path / "jd_data.json"
+        _write_jd_data(path)
+        payload = json.loads(path.read_text())
+        if url is not None:
+            payload["checkpoint_info"]["af_dag_url"] = url
+        path.write_text(json.dumps(payload))
+        history = JD.collect_checkpoint_jd_data(tmp_path)
+        assert history[0]["checkpoint_info"]["af_dag_url"] == url

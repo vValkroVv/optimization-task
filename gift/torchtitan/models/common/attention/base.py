@@ -1,15 +1,11 @@
 """The contract every attention family declares to the decoder around it."""
 
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TypeAlias
 
 from torchtitan.config.schema.models.common.attention.base import BaseAttentionConfig
 from torchtitan.protocols.module import Module
 
 __all__ = ["BaseAttention"]
-
-
-if TYPE_CHECKING:
-    pass
 
 
 class BaseAttention(Module):

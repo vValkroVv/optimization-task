@@ -56,3 +56,15 @@ process_proverb = partial(_filter_class, label="paremia type; proverb subtype")
 process_quotes = partial(_filter_class, label="quotes")
 process_saying = partial(_filter_class, label="paremia type; saying subtype")
 process_subculture = partial(_filter_class, label="subculture")
+
+
+def nll_doc_to_text(doc):
+    return f"Задание: {doc['instruction']}\nВопрос: {doc['question']}\nОтвет:"
+
+
+def nll_choices(doc):
+    return [str(o) for o in doc["options"]]
+
+
+def nll_target(doc):
+    return LETTERS.index(str(doc["answer"]).strip()[:1])

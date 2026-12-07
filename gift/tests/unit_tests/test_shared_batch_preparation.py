@@ -7,10 +7,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.utils import make_loss_metadata
 from torchtitan.components.batch import prepare_pipeline_inputs
 from torchtitan.callbacks.builtin.seq_length_warmup import SeqLengthWarmup
-from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX
 from torchtitan.components.validate import Validator
+from torchtitan.config import ParallelismConfig
 from torchtitan.config.schema.datasets.streaming.text.dataloader import (
     StreamingTextDataLoaderConfig,
 )
@@ -22,9 +24,7 @@ from torchtitan.trainer import Trainer
 
 def _preparation_owners(model: nn.Module):
     parallel_dims = SimpleNamespace(cp_enabled=False)
-    parallelism = SimpleNamespace(
-        full_dtensor=False, context_parallel_load_balancer="headtail"
-    )
+    parallelism = ParallelismConfig(full_dtensor=False)
 
     trainer = cast(Any, Trainer.__new__(Trainer))
     trainer.parallel_dims = parallel_dims
@@ -33,12 +33,21 @@ def _preparation_owners(model: nn.Module):
         parallelism=parallelism,
     )
     trainer.model_parts = [model]
+    trainer.aux_loss = SimpleNamespace(
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
+        needs_cp_full_token_mask=False,
+    )
+    trainer._batch_pad_token_id = None
     trainer.device = torch.device("cpu")
 
     validator = cast(Any, Validator.__new__(Validator))
     validator.dl_config = StreamingTextDataLoaderConfig(sft_mode=True)
     validator.parallel_dims = parallel_dims
     validator.parallelism = parallelism
+    validator.loss_fn = CrossEntropyLoss.Config().build()
+    validator.aux_loss = None
+    validator._batch_pad_token_id = None
     return trainer, validator
 
 
@@ -157,8 +166,10 @@ def test_train_and_eval_share_callback_truncated_decoder_inputs():
     for kwargs in (train_kwargs, eval_kwargs):
         metadata = kwargs["batch_metadata"]
         torch.testing.assert_close(
-            metadata.pre_shift_target_counts,
-            input_dict["pre_shift_target_counts"],
+            metadata.ce_weights,
+            make_loss_metadata(
+                train_labels, counts=input_dict["pre_shift_target_counts"]
+            ).ce_weights,
             rtol=0,
             atol=0,
         )

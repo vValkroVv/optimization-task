@@ -19,6 +19,7 @@ import torchtitan.trainer as trainer_module
 from torchtitan.components.loss import ChunkedCELoss, CrossEntropyLoss, MTPLoss
 from torchtitan.components.validate import Validator
 from torchtitan.config import ParallelismConfig
+from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 
 IGNORE = -100
 ALIGNED = torch.tensor([[2, IGNORE, 3, IGNORE], [IGNORE] * 4])
@@ -30,6 +31,12 @@ class _CPUModel(torch.nn.Module):
     def __init__(self, mtp=False):
         super().__init__()
         self.mtp = mtp
+        self._num_mtp_heads = int(mtp)
+        self._needs_token_labels_mask = True
+        self._needs_mtp_horizons = False
+        self.attention_config = SimpleNamespace(
+            mask_type=MaskType.CAUSAL, attention_mask_kind=AttentionMaskKind.NONE
+        )
         self.embedding = torch.nn.Embedding(8, 3)
         self.future = torch.nn.Linear(3, 3, bias=False) if mtp else None
         self.lm_head = torch.nn.Linear(3, 7, bias=False)
@@ -65,7 +72,7 @@ def _trainer(loss_config):
     from tests.unit_tests.test_trainer_token_count import _build_trainer
     from torchtitan.components.aux_loss import AuxLossTracker
 
-    trainer = _build_trainer()
+    trainer = _build_trainer(sft_mode=True)
     model = _CPUModel(mtp=isinstance(loss_config, MTPLoss.Config))
     model._skip_lm_head = isinstance(loss_config, ChunkedCELoss.Config)
     trainer.model_parts = [model]

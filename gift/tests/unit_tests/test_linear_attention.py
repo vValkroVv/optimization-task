@@ -281,11 +281,11 @@ class TestGiftHybridConfig(unittest.TestCase):
                 cfg.model_spec.model, config=cfg
             )
 
-    def test_context_parallel_rejected(self):
+    def test_context_parallel_rejects_unpacked_hybrid(self):
         cfg = self._preset()
         assert cfg.model_spec is not None
-        cfg.parallelism.context_parallel_degree = 2
-        with self.assertRaisesRegex(ValueError, "context_parallel_degree"):
+        cfg.parallelism.context_parallel.degree = 2
+        with self.assertRaisesRegex(ValueError, "without BLOCK_CAUSAL/VARLEN"):
             cfg.model_spec.model.owner().prepare_config(
                 cfg.model_spec.model, config=cfg
             )

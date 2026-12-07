@@ -4,10 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any, cast
+from functools import wraps
+from typing import cast
 
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
@@ -19,24 +21,40 @@ from torch.distributed.tensor.experimental._attention import (
 )
 from torch.distributed.tensor.experimental._context_parallel._attention import (
     flex_cp_allgather,
+    set_rotate_method,
 )
 from torch.nn.attention.flex_attention import BlockMask
-from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from torchtitan.config.cp_config import CPConfig
 from torchtitan.models.common.attention import (
     AttentionMasksType,
+    BaseAttention,
     FlexAttention,
+    GatedDeltaNet,
     InnerAttentionConfig,
+    MLA,
     ScaledDotProductAttention,
+    SoftmaxAttention,
+    VarlenAttention,
+    VarlenMetadata,
 )
 from torchtitan.tools.logging import logger
+from torchtitan.models.common.attention.softmax.kernels.flash_fa3 import (
+    FlashVarlenAttention3,
+)
+from torchtitan.protocols.cp_layout import CPModuleLayout
 
-# Kernels CP knows how to wrap. Everything else that *is* an inner kernel must
+# Softmax kernels the shared adapters can wrap. Any other standalone kernel must
 # raise rather than be skipped, so the set of all kernels is derived from the
 # declarative config base instead of listed here — a newly added kernel then
 # cannot be silently left unwrapped (which on a mixed stack would mean CP
 # silently applied to only some layers).
-CP_SUPPORTED_ATTENTION = (FlexAttention, ScaledDotProductAttention)
+CP_SUPPORTED_ATTENTION = (
+    FlexAttention,
+    ScaledDotProductAttention,
+    VarlenAttention,
+    FlashVarlenAttention3,
+)
 
 
 def _inner_attention_classes() -> tuple[type, ...]:
@@ -63,178 +81,253 @@ def _inner_attention_classes() -> tuple[type, ...]:
     return tuple(classes)
 
 
-def apply_cp_to_forward(model: nn.Module, cp_mesh: DeviceMesh) -> None:
-    """Wrap every inner attention ``forward`` in ``model`` with CP logic.
+def sequence_to_heads(
+    x: torch.Tensor,
+    *,
+    group: dist.ProcessGroup,
+    scatter_dim: int = 2,
+    gather_dim: int = 1,
+) -> torch.Tensor:
+    """Exchange [B, S/P, H, ...] for [B, S, H/P, ...] with autograd.
 
-    Sites are found by type, so nested containers (MTP heads, a tower) and blocks
-    with more than one attention (flux double-stream) need no per-model wiring.
-
-    Must be called **before** ``Module.parallelize()`` so the CP wrapper
-    is captured inside parallelize's ``local_map`` wrapping.
-
-    TODO: This is a temporary workaround that manually allgathers K/V
-    (FlexAttention) or wraps inputs as CP-sharded DTensors (SDPA).
-    Once all models adopt config-based sharding with full DTensor,
-    CP redistribution should be expressed declaratively via
-    ShardingConfig and this function should be removed.
-
-    Args:
-        model: The model whose attention kernels get CP forward wrapping.
-        cp_mesh: Device mesh for context parallel dimension.
+    Swapping scatter_dim and gather_dim restores the sequence-sharded layout.
+    The third dimension can also contain grouped packed QKV channels or gates.
+    All ranks must provide equal local shapes.
     """
-    attention_modules = [
-        m for m in model.modules() if isinstance(m, _inner_attention_classes())
-    ]
-    if not attention_modules:
+    size = dist.get_world_size(group)
+    if x.ndim not in (3, 4) or (scatter_dim, gather_dim) not in ((2, 1), (1, 2)):
+        raise ValueError("Ulysses expects [B, S, H, ...] and sequence/head dimensions")
+    if isinstance(x, DTensor):
+        raise ValueError("Ulysses expects local tensors inside the CP boundary")
+    if x.shape[scatter_dim] % size:
         raise ValueError(
-            "Context Parallel found no inner attention module to wrap in "
-            f"{type(model).__name__}."
+            f"Ulysses tensor dimension {scatter_dim} ({x.shape[scatter_dim]}) "
+            f"must be divisible by CP={size}"
         )
-    kinds = {type(m) for m in attention_modules}
-    if unsupported := {k for k in kinds if not issubclass(k, CP_SUPPORTED_ATTENTION)}:
-        raise NotImplementedError(
-            "Context Parallel is not implemented for "
-            f"{sorted(k.__name__ for k in unsupported)}; supported kernels are "
-            f"{[c.__name__ for c in CP_SUPPORTED_ATTENTION]}."
+    if size == 1:
+        return x
+    packed = x.unflatten(scatter_dim, (size, x.shape[scatter_dim] // size))
+    packed = packed.movedim(scatter_dim, 0).contiguous()
+    received = funcol.all_to_all_single_autograd(packed, None, None, group)
+    return received.movedim(0, gather_dim).flatten(gather_dim, gather_dim + 1)
+
+
+def _apply_ulysses_to_forward(
+    module: nn.Module, cp_mesh: DeviceMesh, *, use_latent: bool = False
+) -> None:
+    group = cp_mesh.get_group()
+    size = cp_mesh.size()
+    if size == 1:
+        return
+    original_forward = module.forward
+
+    @wraps(original_forward)
+    def cp_forward(q, k, v, **kwargs):
+        if isinstance(
+            module, (VarlenAttention, FlashVarlenAttention3)
+        ) and not isinstance(kwargs.get("attention_masks"), VarlenMetadata):
+            raise ValueError("VARLEN a2a requires global document metadata")
+        # Validate every input before starting any collective.
+        exchanged = (("q", q),) if use_latent else (("q", q), ("k", k), ("v", v))
+        for name, value in exchanged:
+            if isinstance(value, DTensor) or value.ndim != 4:
+                raise ValueError(f"Ulysses {name} must be a local [B, S, H, D] tensor")
+            if value.shape[2] % size:
+                raise ValueError(
+                    f"Ulysses {name} head count {value.shape[2]} "
+                    f"must be divisible by CP={size}"
+                )
+        if not use_latent and (
+            q.shape[:2] != k.shape[:2] or k.shape[:2] != v.shape[:2]
+        ):
+            raise ValueError(
+                "Ulysses Q/K/V must have matching batch and sequence lengths"
+            )
+        q = sequence_to_heads(q, group=group)
+        if not use_latent:
+            k = sequence_to_heads(k, group=group)
+            v = sequence_to_heads(v, group=group)
+        output = original_forward(q, k, v, **kwargs)
+        return sequence_to_heads(output, group=group, scatter_dim=1, gather_dim=2)
+
+    module.forward = cp_forward
+    if use_latent:
+        module._cp_activation_layout = CPModuleLayout(inputs={1: Shard(2), 2: Shard(2)})
+
+
+def _apply_flex_to_forward(module: nn.Module, cp_mesh: DeviceMesh) -> None:
+    original_forward = module.forward
+    pg_name = dist._get_process_group_name(cp_mesh.get_group())
+
+    def cp_forward(q, k, v, **kwargs):
+        global_k, global_v = flex_cp_allgather(
+            k.contiguous(), v.contiguous(), 1, pg_name
         )
-    if len(kinds) > 1:
-        # Wrapping below is per-family; a mixed stack would silently take the
-        # first module's branch for all of them.
-        raise NotImplementedError(
-            "Context Parallel requires one attention kernel family across the "
-            f"model, got {sorted(k.__name__ for k in kinds)}."
-        )
-    first = attention_modules[0]
-    if isinstance(first, FlexAttention):
-        for mod in attention_modules:
-            original_forward = mod.forward
+        return original_forward(q, global_k, global_v, **kwargs)
 
-            def _make_cp_forward(orig_fn, mesh):
-                pg_name = dist._get_process_group_name(mesh.get_group())
+    module.forward = cp_forward
 
-                def cp_forward(q, k, v, **kwargs):
-                    k = k.contiguous()
-                    v = v.contiguous()
-                    global_k, global_v = flex_cp_allgather(k, v, 1, pg_name)
-                    return orig_fn(q, global_k, global_v, **kwargs)
 
-                return cp_forward
+def _apply_sdpa_to_forward(module: nn.Module, cp_mesh: DeviceMesh) -> None:
+    original_forward = module.forward
+    # The wrapper receives [B, S, H, D] before the kernel's transpose.
+    placement = [Shard(1)]
 
-            mod.forward = _make_cp_forward(original_forward, cp_mesh)
+    def cp_forward(q, k, v, **kwargs):
+        if not isinstance(q, DTensor):
+            q = DTensor.from_local(q, cp_mesh, placement, run_check=False)
+        if not isinstance(k, DTensor):
+            k = DTensor.from_local(k, cp_mesh, placement, run_check=False)
+        if not isinstance(v, DTensor):
+            v = DTensor.from_local(v, cp_mesh, placement, run_check=False)
+        output = original_forward(q, k, v, **kwargs)
+        return output.to_local() if isinstance(output, DTensor) else output
 
-    elif isinstance(first, ScaledDotProductAttention):
-        _enable_context_parallel_dispatcher()
+    module.forward = cp_forward
 
-        for mod in attention_modules:
-            original_forward = mod.forward
 
-            def _make_cp_forward(orig_fn, mesh):
-                # seq axis: the module is wrapped before its own
-                # transpose, so it still sees (bs, seq, heads, dim).
-                placement = [Shard(1)]
+def apply_cp_to_forward(
+    model: nn.Module,
+    cp_mesh: DeviceMesh,
+    *,
+    config: CPConfig,
+) -> None:
+    """Install CP attention adapters in one traversal of the model.
 
-                def cp_forward(q, k, v, **kwargs):
-                    if not isinstance(q, DTensor):
-                        q = DTensor.from_local(q, mesh, placement, run_check=False)
-                    if not isinstance(k, DTensor):
-                        k = DTensor.from_local(k, mesh, placement, run_check=False)
-                    if not isinstance(v, DTensor):
-                        v = DTensor.from_local(v, mesh, placement, run_check=False)
-                    output = orig_fn(q, k, v, **kwargs)
-                    return output.to_local() if isinstance(output, DTensor) else output
+    GDN and latent MLA own their subtrees. Other containers expose their
+    children. Shared modules are installed once.
+    Call before Module.parallelize(), AC and compile; schema validates algorithm
+    and model compatibility before installation.
+    """
+    if cp_mesh.ndim != 1 or cp_mesh.mesh_dim_names != ("cp",):
+        raise ValueError("CP requires a one-dimensional mesh with axis 'cp'")
+    from torchtitan.models.common.attention.linear.sharding import apply_gdn_cp
+    from torchtitan.models.common.attention.softmax.sharding import apply_mla_latent_cp
+    from torchtitan.models.common.decoder_blocks.decoder import Decoder
 
-                return cp_forward
+    mode = config.attention_mode
+    use_heads = mode in ("a2a", "a2a_ag")
+    inner_classes = _inner_attention_classes()
+    has_gdn_adapter = False
+    sequence_kernel: type | None = None
+    # For inner kernels, record whether the installed wrapper uses latent CP.
+    seen: dict[int, bool] = {}
+    pending = [model]
+    while pending:
+        module = pending.pop()
+        module_id = id(module)
+        if module_id in seen:
+            continue
+        seen[module_id] = False
+        if isinstance(module, GatedDeltaNet):
+            if config.load_balancer is not None:
+                raise ValueError(
+                    "GDN CP requires contiguous shards (load_balancer=null)"
+                )
+            apply_gdn_cp(
+                module,
+                cp_mesh=cp_mesh,
+                mode=config.gdn_mode,
+                save_received_qkv=config.save_gdn_received_qkv,
+            )
+            has_gdn_adapter = True
+            continue
 
-            mod.forward = _make_cp_forward(original_forward, cp_mesh)
+        is_softmax = isinstance(module, SoftmaxAttention)
+        use_latent = mode == "a2a_ag" and is_softmax
+        if use_latent:
+            if not isinstance(module, MLA):
+                raise ValueError("a2a_ag requires MLA's latent CP adapter")
+            inner = module.inner_attention
+            previous_mode = seen.get(id(inner))
+            if previous_mode is False:
+                raise ValueError("Shared kernel already uses a different CP mode")
+            apply_mla_latent_cp(module, cp_mesh=cp_mesh)
+            if previous_mode:
+                continue
+            seen[id(inner)] = True
+            module = inner
+        elif isinstance(module, BaseAttention) and not is_softmax:
+            raise NotImplementedError(f"No CP installer for {type(module).__name__}")
 
+        if use_latent or isinstance(module, inner_classes):
+            kernel = type(module)
+            if not isinstance(module, CP_SUPPORTED_ATTENTION):
+                raise NotImplementedError(
+                    f"Context Parallel is not implemented for {kernel.__name__}; "
+                    "supported kernels are "
+                    f"{[cls.__name__ for cls in CP_SUPPORTED_ATTENTION]}."
+                )
+            if use_heads:
+                _apply_ulysses_to_forward(module, cp_mesh, use_latent=use_latent)
+                continue
+
+            if sequence_kernel is None:
+                sequence_kernel = kernel
+                if isinstance(module, ScaledDotProductAttention):
+                    set_rotate_method(config.sdpa_rotate_method)
+                    _enable_context_parallel_dispatcher()
+            elif kernel is not sequence_kernel:
+                raise NotImplementedError(
+                    "Context Parallel requires one attention kernel family across "
+                    f"the model, got "
+                    f"{sorted((sequence_kernel.__name__, kernel.__name__))}."
+                )
+            if isinstance(module, FlexAttention):
+                _apply_flex_to_forward(module, cp_mesh)
+            elif isinstance(module, ScaledDotProductAttention):
+                _apply_sdpa_to_forward(module, cp_mesh)
+            else:
+                raise NotImplementedError(
+                    f"No sequence CP kernel for {kernel.__name__}"
+                )
+            continue
+
+        pending.extend(reversed(tuple(module.children())))
+
+    # A Decoder pipeline stage can contain only embeddings or the output head.
+    if (
+        not use_heads
+        and not has_gdn_adapter
+        and sequence_kernel is None
+        and not isinstance(model, Decoder)
+    ):
+        raise NotImplementedError(f"No sequence CP kernel for {type(model).__name__}")
     logger.info("Applied Context Parallel (forward wrapping) to the model")
 
 
-# TODO (veveselov): optimize this
-def prepare_context_parallel_input(
-    inputs: torch.Tensor | None,
-    labels: torch.Tensor,
-    extra_kwargs: dict[str, Any],
+def shard_cp_batch(
+    tensors: dict[str, torch.Tensor | None],
+    attention_masks: AttentionMasksType | None,
     cp_mesh: DeviceMesh,
-    device: torch.device,
-    load_balancer_type: str | None = "headtail",
-) -> tuple[torch.Tensor | None, torch.Tensor, dict[str, Any]]:
+    load_balancer_type: str | None = None,
+) -> tuple[dict[str, torch.Tensor | None], AttentionMasksType | None]:
+    """Shard a batch's named token tensors and attention masks across CP ranks.
+
+    Shared tensors are sharded once so MAIN/MTP masks retain their aliases.
+    VARLEN document descriptors stay global; block-mask queries follow shards.
     """
-    Shard inputs, labels, and all token-aligned batch metadata for Context Parallel.
-
-    The caller provides positions and optional physical validity through required
-    batch metadata. Position resolution (per-document vs sequential) is handled
-    upstream in ``post_dataloading_process``.
-
-    Args:
-        inputs: Input tensor of shape [batch_size, seq_len], or None on PP ranks w/o first stage.
-        labels: Label tensor of shape [batch_size, seq_len]
-        extra_kwargs: Required batch metadata and optional attention masks.
-        cp_mesh: Device mesh for context parallel dimension
-        device: Device for the tensors
-        load_balancer_type: Type of load balancer to use for sharding.
-            Options: "headtail", "ptrr", or "disable" / None. Defaults to "headtail".
-
-    Returns:
-        Tuple of (sharded_inputs, sharded_labels, updated_extra_kwargs) where:
-            - sharded_inputs: Inputs sharded along sequence dimension
-            - sharded_labels: Labels sharded along sequence dimension
-            - updated_extra_kwargs: Sharded root/MTP token tensors, preserving row counts,
-              aliases and original int64 [B] source counts.
-    """
-    attention_masks = extra_kwargs.get("attention_masks", None)
-    metadata = extra_kwargs["batch_metadata"]
-    metadata_leaves, metadata_spec = tree_flatten(metadata)
-    buffers: list[torch.Tensor] = []
-    buffer_indices: dict[int, int] = {}
-
-    def add_buffer(tensor: torch.Tensor) -> int:
-        index = buffer_indices.get(id(tensor))
-        if index is None:
-            index = len(buffers)
-            buffer_indices[id(tensor)] = index
-            buffers.append(tensor)
-        return index
-
-    input_index = None if inputs is None else add_buffer(inputs)
-    label_index = add_buffer(labels)
-    # Metadata tensors are token-aligned [B, S, ...], per-row [B], or scalars.
-    # Flattening includes every MTP head; identity deduplication preserves aliases.
-    for value in metadata_leaves:
-        if isinstance(value, torch.Tensor) and value.ndim >= 2:
-            if value.shape[:2] != labels.shape[:2]:
-                raise ValueError(
-                    "Batch metadata sequence tensors must match labels [B, S]"
-                )
-            add_buffer(value)
-    sharded_buffers, attention_masks = cp_shard(
+    unique = {id(tensor): tensor for tensor in tensors.values() if tensor is not None}
+    global_varlen = isinstance(attention_masks, VarlenMetadata)
+    sharded, local_masks = cp_shard(
         cp_mesh,
-        tuple(buffers),
-        attention_masks,
+        tuple(unique.values()),
+        None if global_varlen else attention_masks,
         load_balancer_type,
     )
-    inputs = None if input_index is None else sharded_buffers[input_index]
-    labels = sharded_buffers[label_index]
-    extra_kwargs["batch_metadata"] = tree_unflatten(
-        [
-            sharded_buffers[buffer_indices[id(value)]]
-            if isinstance(value, torch.Tensor) and value.ndim >= 2
-            else value
-            for value in metadata_leaves
-        ],
-        metadata_spec,
-    )
-    if attention_masks is not None:
-        extra_kwargs["attention_masks"] = attention_masks
-
-    return inputs, labels, extra_kwargs
+    by_id = dict(zip(unique, sharded, strict=True))
+    result = {
+        name: by_id[id(tensor)] if tensor is not None else None
+        for name, tensor in tensors.items()
+    }
+    return result, attention_masks if global_varlen else local_masks
 
 
 def cp_shard(
     cp_mesh: DeviceMesh,
     inputs: tuple[torch.Tensor, ...],
     attention_masks: AttentionMasksType | None,
-    load_balancer_type: str | None = "headtail",
+    load_balancer_type: str | None = None,
     input_seq_dim: int = 1,
 ) -> tuple[tuple[torch.Tensor, ...], AttentionMasksType | None]:
     """
@@ -253,8 +346,7 @@ def cp_shard(
         load_balancer_type: Type of load balancer to use. Options:
             - "headtail": Use HeadTailLoadBalancer (for SDPA)
             - "ptrr": Use PTRRLoadBalancer (for FlexAttention)
-            - "disable" or None: Disable load balancing
-            Defaults to "headtail".
+            - None: Keep contiguous shards (default)
         input_seq_dim: Sequence dimension index for sharding. Defaults to 1,
             which covers most use cases where tensors have shape
             [batch_size, seq_len]. Can be changed by passing a
@@ -269,14 +361,25 @@ def cp_shard(
               dict[str, BlockMask]) or None
 
     Raises:
-        ValueError: If load_balancer_type is "ptrr" and attention_masks
-            is None or a dict
+        ValueError: If the CP mesh, token layout or load balancer is unsupported.
     """
+    if cp_mesh.ndim != 1 or cp_mesh.mesh_dim_names != ("cp",):
+        raise ValueError("Context Parallel requires a mesh with one axis 'cp'")
+    if not inputs:
+        raise ValueError("Context Parallel requires at least one input tensor")
     seq_len = inputs[0].size(input_seq_dim)
     cp_world_size = cp_mesh.size(0)
+    if (
+        seq_len < 1
+        or seq_len % cp_world_size
+        or any(tensor.size(input_seq_dim) != seq_len for tensor in inputs)
+    ):
+        raise ValueError(
+            "CP inputs must share a positive sequence length divisible by CP size"
+        )
 
     load_balancer = None
-    if load_balancer_type not in (None, "disable"):
+    if load_balancer_type is not None:
         match load_balancer_type:
             case "headtail":
                 # For SDPA, we use the _HeadTailLoadBalancer.
@@ -302,7 +405,7 @@ def cp_shard(
             case _:
                 raise ValueError(
                     f"Invalid load_balancer_type '{load_balancer_type}'. "
-                    f"Must be one of: 'headtail', 'ptrr', 'disable' or None"
+                    f"Must be one of: 'headtail', 'ptrr' or None"
                 )
 
     inputs = cast(

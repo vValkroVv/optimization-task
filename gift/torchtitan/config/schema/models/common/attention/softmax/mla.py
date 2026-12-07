@@ -13,6 +13,12 @@ from torchtitan.config.schema.models.common.attention.softmax.kernels.base impor
 from torchtitan.config.schema.models.common.attention.softmax.kernels.sdpa import (
     ScaledDotProductAttentionConfig,
 )
+from torchtitan.config.schema.models.common.attention.softmax.kernels.varlen import (
+    VarlenAttentionConfig,
+)
+from torchtitan.config.schema.models.common.attention.softmax.kernels.flash_fa3 import (
+    FlashVarlenAttention3Config,
+)
 from torchtitan.config.schema.models.common.embeddings.rope.scaling import YarnScaling
 from torchtitan.config.schema.models.common.nn_modules import LinearConfig
 from torchtitan.config.schema.models.common.norms.rmsnorm import RMSNormConfig
@@ -23,8 +29,10 @@ from torchtitan.config.schema.models.common.validation import resolve_child
 @config(type="mla")
 class MLAConfig(SoftmaxAttentionConfig):
     _owner_spec: ClassVar[str] = "torchtitan.models.common.attention.softmax.mla:MLA"
-    context_parallel_kernels: ClassVar[tuple[type, ...] | None] = (
+    context_parallel_kernels: ClassVar[tuple[type, ...]] = (
         ScaledDotProductAttentionConfig,
+        VarlenAttentionConfig,
+        FlashVarlenAttention3Config,
     )
 
     n_heads: int

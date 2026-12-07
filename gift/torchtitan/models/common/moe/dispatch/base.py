@@ -6,6 +6,7 @@ parameter of the base rather than something each backend widens away.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Generic, TypeAlias, TypeVar
 
 import torch
@@ -18,7 +19,7 @@ from torchtitan.config import Configurable
 
 from torchtitan.protocols.moe_monitoring import DispatchObservation, DispatchObserver
 
-from .capacity import select_capacity_routes
+from .capacity import local_capacity_keep_mask
 
 __all__ = ["BaseEPTokenDispatcher", "BaseTokenDispatcher"]
 
@@ -42,6 +43,9 @@ class BaseTokenDispatcher(Configurable, ABC, Generic[M]):
         config.__post_init__()
         self.token_drop = config.token_drop
         self._capacity_num_tokens = config._capacity_num_tokens
+        self.prepare_capacity_keep_mask: Callable[..., torch.Tensor] = (
+            local_capacity_keep_mask
+        )
         self.dispatch_monitor: DispatchObserver | None = None
 
     @property
@@ -59,7 +63,7 @@ class BaseTokenDispatcher(Configurable, ABC, Generic[M]):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if self.token_drop is None:
             return scores, expert_ids, None
-        keep = select_capacity_routes(
+        keep = self.prepare_capacity_keep_mask(
             scores,
             expert_ids,
             num_experts=num_experts,

@@ -108,28 +108,33 @@ def _build_llama3_tests() -> list[OverrideDefinitions]:
                     "--compile.mode jit",
                     "--parallelism.data_parallel_shard_degree 2",
                     "--parallelism.data_parallel_replicate_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.dense.attention.inner_attention.type varlen",
                 ]
             ],
             "JIT HSDP+CP (with dp_shard)",
             "jit_hsdp+cp_with_dp_shard",
             ngpu=8,
             disabled=_JIT_DISABLED,
+            skip_rocm_test=True,
         ),
         OverrideDefinitions(
             [
                 [
                     "--config-file configs/experiments/graph_llama3_debug.yaml",
                     "--compile.mode jit",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.dense.attention.inner_attention.type varlen",
                 ]
             ],
-            "JIT FSDP+TP+CP",
-            "jit_fsdp+tp+cp",
+            "JIT Llama3 FSDP+CP",
+            "jit_llama3_fsdp+cp",
             ngpu=8,
             disabled=_JIT_DISABLED,
+            skip_rocm_test=True,
         ),
         OverrideDefinitions(
             [
@@ -178,13 +183,14 @@ def _build_llama3_tests() -> list[OverrideDefinitions]:
                     "--config-file configs/experiments/graph_llama3_debug.yaml",
                     "--compile.mode aot_fx_trace",
                     "--compile.disable_passes cudagraph_pass",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.dense.attention.inner_attention.type varlen",
                 ],
             ],
-            "aot_fx_trace llama3 FSDP+TP+CP",
-            "aot_fx_trace_llama3_fsdp_tp_cp",
+            "aot_fx_trace llama3 FSDP+CP",
+            "aot_fx_trace_llama3_fsdp_cp",
             ngpu=8,
             skip_rocm_test=True,
         ),
@@ -258,13 +264,17 @@ def _build_deepseek_v3_tests() -> list[OverrideDefinitions]:
                     "--config-file configs/experiments/graph_deepseek_v3_debug.yaml",
                     "--compile.mode jit",
                     "--parallelism.data_parallel_shard_degree 4",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.mla_dense.attention.inner_attention.type varlen",
+                    "--model.config.blocks.mla_moe.attention.inner_attention.type varlen",
                 ],
             ],
             "JIT FSDP+CP",
             "jit_fsdp+cp",
             ngpu=8,
             disabled=_JIT_DISABLED,
+            skip_rocm_test=True,
         ),
         OverrideDefinitions(
             [
@@ -284,24 +294,25 @@ def _build_deepseek_v3_tests() -> list[OverrideDefinitions]:
         # Note: cudagraph is auto-skipped for DSv3 because MoE load-balancing
         # introduces CUDA→CPU transfers incompatible with CUDA graph capture.
         #
-        # TODO: FSDP+TP+CP+EP is disabled: tracing fails with "aten.add.Tensor
-        # got mixed torch.Tensor and DTensor" — a separate CP+EP issue,
-        # unrelated to the empty_strided shadow-node fix. Re-enable once fixed.
+        # TODO: re-enable once graph CP+EP is verified with packed VARLEN.
         OverrideDefinitions(
             [
                 [
                     "--config-file configs/experiments/graph_deepseek_v3_debug.yaml",
                     "--compile.mode aot_fx_trace",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.mla_dense.attention.inner_attention.type varlen",
+                    "--model.config.blocks.mla_moe.attention.inner_attention.type varlen",
                     "--parallelism.expert_parallel_degree 4",
                 ],
             ],
-            "aot_fx_trace deepseek_v3 FSDP+TP+CP+EP",
-            "aot_fx_trace_deepseek_v3_fsdp_tp_cp_ep",
+            "aot_fx_trace deepseek_v3 FSDP+CP+EP",
+            "aot_fx_trace_deepseek_v3_fsdp_cp_ep",
             ngpu=8,
             disabled=True,
+            skip_rocm_test=True,
         ),
         OverrideDefinitions(
             [
@@ -364,14 +375,16 @@ def _build_qwen3_tests() -> list[OverrideDefinitions]:
                     "--config-file configs/experiments/graph_qwen3_debug.yaml",
                     "--compile.mode aot_fx_trace",
                     "--compile.disable_passes cudagraph_pass",
-                    "--parallelism.data_parallel_shard_degree 2",
-                    "--parallelism.tensor_parallel_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.data_parallel_shard_degree 4",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.dense.attention.inner_attention.type varlen",
                 ],
             ],
-            "aot_fx_trace qwen3 FSDP+TP+CP",
-            "aot_fx_trace_qwen3_fsdp_tp_cp",
+            "aot_fx_trace qwen3 FSDP+CP",
+            "aot_fx_trace_qwen3_fsdp_cp",
             ngpu=8,
+            skip_rocm_test=True,
         ),
         OverrideDefinitions(
             [

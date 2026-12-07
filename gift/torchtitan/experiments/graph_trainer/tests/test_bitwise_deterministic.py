@@ -133,10 +133,14 @@ class BitwiseDeterministicBase(unittest.TestCase):
 
         if not isinstance(self.model_config, Decoder.Config):
             return {}
-        from tests.utils import make_batch_metadata
+        from tests.utils import make_batch_metadata, make_loss_metadata
 
         kwargs = {
-            "batch_metadata": make_batch_metadata(self.inputs, positions=self.positions)
+            "batch_metadata": make_batch_metadata(
+                self.inputs,
+                positions=self.positions,
+                num_mtp_heads=self.model_config.num_mtp if model.training else 0,
+            )._replace(ce_weights=make_loss_metadata(self.labels).ce_weights)
         }
         layer = self.model_config.layers[0]
         inner_attention = getattr(layer.attention, "inner_attention", None)

@@ -32,9 +32,10 @@ TORCHCOMMS_TESTS = (
     (
         "torchcomms_3d_dp+cp+pp+compile",
         "FSDP+CP+PP+compile with torchcomms",
-        "configs/experiments/llama3_debug_flex_attn.yaml",
+        "configs/experiments/llama3_debug_varlen_attn.yaml",
         "--comm.mode torchcomms "
-        "--parallelism.context_parallel_degree 2 "
+        "--parallelism.context_parallel.degree 2 "
+        "--parallelism.context_parallel.attention_mode a2a "
         "--parallelism.pipeline_parallel_degree 2 "
         "--compile.enable",
     ),

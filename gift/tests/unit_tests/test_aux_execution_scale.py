@@ -16,7 +16,7 @@ from torchtitan.models.common.final_hidden_z_loss import (
     capture_final_hidden_z_loss,
 )
 from torchtitan.models.common.regularization import attach_hidden_z_loss
-from torchtitan.protocols.batch import BatchMetadata
+from tests.utils import make_hidden_z_metadata, make_loss_metadata
 
 
 class _Dims:
@@ -75,8 +75,8 @@ def test_execution_scale_precedes_every_backward(num_chunks, use_ac):
         labels = torch.tensor([[1, -100, 2, -100, 3], [-100] * 5])
         physical = torch.tensor([[True, True, True, False, True], [False] * 5])
         raw_counts = torch.tensor([4, 0])
-        metadata = BatchMetadata(
-            token_mask=physical, pre_shift_target_counts=raw_counts
+        metadata = make_hidden_z_metadata(physical, raw_counts=raw_counts)._replace(
+            ce_weights=make_loss_metadata(labels, counts=raw_counts).ce_weights
         )
         hidden = model(x, batch_metadata=metadata)
         actual = loss(hidden, labels, batch_metadata=metadata)

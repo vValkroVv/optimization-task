@@ -7,11 +7,13 @@ from pydantic import ValidationError
 from node_runner.src.config_model import (
     DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE,
     DEFAULT_REQUEST_TIMEOUT,
+    WIDESEARCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE,
     JudgeEndpoint,
     ModelInfoConfig,
     WideSearchEvaluatorConfig,
 )
 from node_runner.src.metrics.evaluators import widesearch as ws
+from node_runner.src.obm_proxy.obm_proxy_manager import ObmProxyManager
 
 pytestmark = pytest.mark.unit
 
@@ -32,7 +34,6 @@ def evaluator(tmp_path, monkeypatch):
         tmp_path / "checkpoint",
         ModelInfoConfig(model_class="sft", size="test", username="test"),
     )
-    result.apply_scoring_defaults(inference_instances=1, base_url="http://judge")
     monkeypatch.setattr(
         ws.JD, "parse_checkpoint_path", lambda path: ("nfs", "candidate", 0, 1)
     )
@@ -64,7 +65,9 @@ def test_defaults_and_request_overrides(evaluator):
     )
     assert config.secondary_model_names == ["judge"]
     assert evaluator.judge_model_name == "judge"
-    assert evaluator.offered_load == 2 * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+    assert (
+        evaluator.offered_load == 2 * WIDESEARCH_DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
+    )
     assert payload["judge_thread_num"] == 2 * DEFAULT_PARALLEL_PER_INFERENCE_INSTANCE
     assert payload["model"]["api_base"] == "http://candidate/v1"
     assert payload["judge"]["api_base"] == "http://judge/v1"
@@ -74,12 +77,97 @@ def test_defaults_and_request_overrides(evaluator):
     assert payload["dataset_dir"] == "/home/user/widesearch/dataset"
     assert payload["search_backend"] == "gateway"
     assert payload["gw_base"] == "http://search-proxy"
+    assert payload["gw_rps"] == 2.0
+    assert payload["gw_num_retries"] == 10
     assert (
         not {"gw_fetchers", "gw_search_providers", "gw_search_routes"} & payload.keys()
     )
     assert "dataset_dir" not in type(config).model_fields
     assert "base_url" not in payload
     assert "judge_api_base" not in payload
+
+
+def test_gateway_runtime_settings_do_not_change_result_identity(evaluator):
+    config = evaluator.autometric_runs_config
+    identity = config.result_identity()
+    config.gw_rps = 1.0
+    config.gw_num_retries = 4
+    payload = config.build_overrides(
+        out_dir=evaluator.metrics_dir,
+        checkpoint_path=evaluator.hf_checkpoint_path,
+        checkpoint_model_name="candidate",
+    )
+    assert (payload["gw_rps"], payload["gw_num_retries"]) == (1.0, 4)
+    assert config.result_identity() == identity
+
+
+@pytest.mark.parametrize("use_defaults", [True, False])
+def test_proxy_settings_do_not_change_runtime_or_identity(
+    evaluator, monkeypatch, use_defaults
+):
+    config = evaluator.autometric_runs_config
+    identity = config.result_identity()
+    overrides = config.build_overrides(
+        out_dir=evaluator.metrics_dir,
+        checkpoint_path=evaluator.hf_checkpoint_path,
+        checkpoint_model_name="candidate",
+    )
+    proxy = ObmProxyManager()
+    proxy.use_default_sampling_params = use_defaults
+    proxy.sampling_params = {"temperature": 0.25, "max_tokens": 4096}
+    register = MagicMock(return_value=config.egress_root_urls)
+    monkeypatch.setattr(proxy, "add_egress_targets", register)
+    evaluator.register_egress("widesearch", proxy)
+    register.assert_called_once_with(
+        "widesearch", evaluator.egress_targets(), config.egress_verify_ssl
+    )
+    assert config.result_identity() == identity
+    assert (
+        config.build_overrides(
+            out_dir=evaluator.metrics_dir,
+            checkpoint_path=evaluator.hf_checkpoint_path,
+            checkpoint_model_name="candidate",
+        )
+        == overrides
+    )
+    assert "proxy_generation_policy" not in overrides
+
+
+def test_proxy_template_changes_do_not_invalidate_widesearch(
+    evaluator, tmp_path, monkeypatch
+):
+    config = evaluator.autometric_runs_config
+    template = tmp_path / "template.jinja"
+    template.write_text("first template")
+    proxy = ObmProxyManager()
+    proxy.chat_template = str(template)
+    monkeypatch.setattr(
+        proxy, "add_egress_targets", MagicMock(return_value=config.egress_root_urls)
+    )
+    evaluator.register_egress("widesearch", proxy)
+    identity = config.result_identity()
+    template.write_text("second template")
+    evaluator.register_egress("widesearch", proxy)
+    assert config.result_identity() == identity
+    template.unlink()
+    evaluator.register_egress("widesearch", proxy)
+    assert config.result_identity() == identity
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"gw_rps": 0},
+        {"gw_rps": -1},
+        {"gw_rps": float("nan")},
+        {"gw_rps": float("inf")},
+        {"gw_num_retries": 0},
+        {"gw_num_retries": True},
+    ],
+)
+def test_invalid_gateway_request_settings(overrides):
+    with pytest.raises(ValidationError):
+        WideSearchEvaluatorConfig(judge={"model_name": "judge"}, **overrides)
 
 
 @pytest.mark.parametrize("internet", [False, True])
@@ -302,14 +390,10 @@ def test_request_overrides_preserve_user_limits(tmp_path):
     )
     config.judge_endpoints = {config.judge.model_name: JudgeEndpoint("http://judge", 2)}
     config.apply_defaults(inference_instances=5, base_url="http://candidate")
-    initial = config.build_overrides(
-        out_dir=tmp_path, checkpoint_path=tmp_path, checkpoint_model_name="candidate"
-    )
-    assert initial["judge"]["api_base"] == "http://judge/v1"
-    config.apply_scoring_defaults(inference_instances=5, base_url="http://judge")
     payload = config.build_overrides(
         out_dir=tmp_path, checkpoint_path=tmp_path, checkpoint_model_name="candidate"
     )
+    assert payload["judge"]["api_base"] == "http://judge/v1"
     assert payload["thread_num"] == 3
     assert payload["judge_thread_num"] == 2
     assert payload["model"]["timeout"] == 42

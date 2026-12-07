@@ -31,6 +31,8 @@ def _trainer(*, accumulation=1, pipeline=False, explicit_counts=False, sft_mode=
                 attention_mask_kind=AttentionMaskKind.VARLEN,
             )
             self._num_mtp_heads = 2
+            self._needs_token_labels_mask = True
+            self._needs_mtp_horizons = True
             self.logits = torch.nn.Parameter(torch.arange(56).reshape(8, 7) / 17)
             self.calls = []
             self.backward_calls = []
@@ -38,7 +40,7 @@ def _trainer(*, accumulation=1, pipeline=False, explicit_counts=False, sft_mode=
                 lambda grad: self.backward_calls.append(grad.clone())
             )
 
-        def forward(self, inputs, *, positions=None, batch_metadata=None):
+        def forward(self, inputs, *, attention_masks=None, batch_metadata=None):
             self.calls.append(batch_metadata)
             return F.embedding(inputs, self.logits)
 
@@ -216,14 +218,15 @@ def test_single_answer_and_empty_accumulation_piece_preserve_selected_objective(
     torch.testing.assert_close(model.logits, initial.detach() - 0.05 * initial.grad)
     trainer.optimizers.step.assert_called_once()
     trainer.lr_schedulers.step.assert_called_once()
-    assert model.calls[0].pre_shift_target_counts.tolist() == [1]
+    assert not model.calls[0].ce_weights.any()
     assert trainer.loss_fn.label_calls[0].tolist() == [[-100, -100, -100, -100]]
     assert trainer.loss_fn.label_calls[1].tolist() == [[-100, 3, -100]]
     assert model.calls[0].token_labels_mask.tolist() == [[False, False, True, False]]
     for call in trainer.loss_fn.loss_calls:
         assert call["execution_scale"] == 0.5
-        metadata = call["batch_metadata"]
-        assert metadata.pre_shift_target_counts.tolist() == [1]
+    torch.testing.assert_close(
+        model.calls[1].ce_weights, torch.tensor([[0.0, 1.0, 0.0]])
+    )
 
 
 @pytest.mark.parametrize("explicit_counts", [False, True])
@@ -293,9 +296,7 @@ def test_counting_follows_all_callback_replacements_and_collection_order(
     assert [value.item() for value in forward_token_counts] == [1, 1]
     assert [value.item() for value in optimizer_token_counts] == [1]
     assert trainer.ntokens_seen.item() == 1
-    assert trainer.model_parts[0].calls[0].pre_shift_target_counts.tolist() == (
-        expected_raw_counts.tolist()
-    )
+    assert not trainer.model_parts[0].calls[0].ce_weights.any()
     assert trainer.loss_fn.label_calls[0].tolist() == [[-100, -100, -100, -100]]
     assert trainer.loss_fn.label_calls[1].tolist() == [[-100, 3, -100]]
     assert callback_events == [
@@ -344,8 +345,9 @@ def test_pipeline_row_splitting_uses_final_count_and_preserves_raw_metadata(
     _run(trainer, [(data, labels)])
     assert trainer.ntokens_seen.item() == 2
     first, second = trainer.model_parts[0].calls
-    assert first.pre_shift_target_counts.tolist() == [2, 1]
-    assert second.pre_shift_target_counts.tolist() == [3, 1]
+    expected_weights = torch.tensor([[0, 0, 0, 0], [0, 0.5, 0, 0]])
+    torch.testing.assert_close(first.ce_weights, expected_weights)
+    torch.testing.assert_close(second.ce_weights, expected_weights)
     expected_answer_labels = [-100, 3, -100, -100]
     assert len(trainer.loss_fn.label_calls) == 2
     for label_mbatch in trainer.loss_fn.label_calls:

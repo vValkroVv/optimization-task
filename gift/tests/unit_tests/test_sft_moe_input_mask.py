@@ -138,10 +138,11 @@ def test_mtp_forwards_input_validity_instead_of_head_supervision() -> None:
         )
     )
     hidden = F.one_hot(torch.tensor([[0, 0, 0, 0, 1, 1, 0, 0]]), 2).float()
+    metadata = BatchMetadata(token_mask=inputs["token_mask"])
     model(
         hidden,
         hidden,
         torch.empty(0),
-        batch_metadata=BatchMetadata(token_mask=inputs["token_mask"]),
+        batch_metadata=metadata._replace(mtp_heads=(metadata,)),
     )
     assert head.moe.tokens_per_expert_E.tolist() == [5, 2]

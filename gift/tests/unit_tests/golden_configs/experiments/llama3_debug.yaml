@@ -924,8 +924,15 @@ trainer:
     weight_decay: 0.1
   parallelism:
     __type__: torchtitan.config.configs.ParallelismConfig
-    context_parallel_degree: 1
-    context_parallel_load_balancer: headtail
+    context_parallel:
+      __type__: torchtitan.config.cp_config.CPConfig
+      attention_mode: sequence
+      degree: 1
+      gdn_mode: fla
+      load_balancer: null
+      mtp_mode: extra_tokens
+      save_gdn_received_qkv: false
+      sdpa_rotate_method: allgather
     data_parallel_replicate_degree: 1
     data_parallel_shard_degree: -1
     disable_loss_parallel: false

@@ -122,6 +122,13 @@ def type_name_of(cls: type) -> str | None:
     return next((n for n, c in family.types.items() if c is cls), None)
 
 
+def serialized_fields(value: Any) -> Iterator[dataclasses.Field]:
+    """Skip fields marked as inapplicable when their value is None."""
+    for f in fields(value):
+        if not f.metadata.get("omit_if_none") or getattr(value, f.name) is not None:
+            yield f
+
+
 def to_plain(value: Any, *, require_reloadable: bool = True) -> Any:
     """Convert *value* to plain YAML / JSON data the decoder reads back.
 
@@ -160,7 +167,7 @@ def to_plain(value: Any, *, require_reloadable: bool = True) -> Any:
             f.name: to_plain(
                 getattr(value, f.name), require_reloadable=require_reloadable
             )
-            for f in fields(value)
+            for f in serialized_fields(value)
             if f.init
         }
         return result

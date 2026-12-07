@@ -10,7 +10,7 @@ import json
 import torch
 from torch.distributed.tensor import DTensor
 
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import BatchMetadata, HiddenZWeights, MTPLossInputs
 
 
 def _hash_model_impl(
@@ -125,7 +125,10 @@ def hash_gradient(
 
 
 def make_batch_metadata(
-    tokens: torch.Tensor, *, positions: torch.Tensor | None = None
+    tokens: torch.Tensor,
+    *,
+    positions: torch.Tensor | None = None,
+    num_mtp_heads: int = 0,
 ) -> BatchMetadata:
     """Build required context for direct callers whose inputs have no padding."""
     batch_size, seq_len = tokens.shape[:2]
@@ -134,32 +137,76 @@ def make_batch_metadata(
         positions = torch.arange(
             seq_len, dtype=torch.int32, device=tokens.device
         ).expand(batch_size, -1)
-    return BatchMetadata(
+    metadata = BatchMetadata(
         positions=positions,
         token_mask=physical,
         token_labels_mask=physical,
-        pre_shift_target_counts=torch.full(
-            (batch_size,), seq_len, dtype=torch.int64, device=tokens.device
+        sequence_shape=(batch_size, seq_len),
+    )
+    return metadata._replace(mtp_heads=(metadata,) * num_mtp_heads)
+
+
+def make_hidden_z_metadata(
+    token_mask: torch.Tensor, *, raw_counts: torch.Tensor | None = None
+) -> BatchMetadata:
+    """Prepare physical-row and optional final-hidden weights for hook fixtures."""
+    from torchtitan.components.batch import row_loss_weights
+
+    return BatchMetadata(
+        token_mask=token_mask,
+        hidden_z_weights=HiddenZWeights(
+            intermediate=row_loss_weights(token_mask, token_mask.sum(dim=-1)),
+            final=row_loss_weights(token_mask, raw_counts)
+            if raw_counts is not None
+            else None,
         ),
     )
 
 
-def make_loss_metadata(targets: torch.Tensor) -> BatchMetadata:
-    """Borrow explicit row counts and positions from a direct loss fixture."""
-    from torchtitan.components.loss import unpack_language_targets
+def make_loss_metadata(
+    targets: torch.Tensor,
+    *,
+    counts: torch.Tensor | None = None,
+    mtp_targets: tuple[torch.Tensor, ...] = (),
+) -> BatchMetadata:
+    """Prepare CE weights for direct loss fixtures that bypass the decoder."""
+    from torchtitan.components.batch import row_loss_weights
+    from torchtitan.components.loss import IGNORE_INDEX
 
-    _, positions, counts = unpack_language_targets(targets)
-    return BatchMetadata(positions=positions, pre_shift_target_counts=counts)
+    eligible = targets != IGNORE_INDEX
+    weights = row_loss_weights(
+        eligible, eligible.sum(dim=-1) if counts is None else counts
+    )
+    if not mtp_targets:
+        return BatchMetadata(ce_weights=weights)
+    head_weights = [weights]
+    for head_targets in mtp_targets:
+        eligible = head_targets != IGNORE_INDEX
+        head_weights.append(row_loss_weights(eligible, eligible.sum(dim=-1)))
+    return BatchMetadata(
+        ce_weights=weights,
+        mtp_loss=MTPLossInputs(
+            targets=torch.stack((targets, *mtp_targets), dim=-1),
+            ce_weights=torch.stack(head_weights, dim=-1),
+        ),
+    )
 
 
 def build_mtp_loss_with_target_metadata(config):
     """Bind per-microbatch context in standalone native PP loss fixtures."""
+    from torchtitan.components.batch import shift_mtp_labels
     from torchtitan.components.loss import MTPLoss
 
     class TargetMetadataMTPLoss(MTPLoss):
         def __call__(self, pred, targets, *args, **kwargs):
             if "batch_metadata" not in kwargs:
-                kwargs["batch_metadata"] = make_loss_metadata(targets)
+                kwargs["batch_metadata"] = make_loss_metadata(
+                    targets,
+                    mtp_targets=tuple(
+                        shift_mtp_labels(targets, head)
+                        for head in range(1, len(self.loss_weights) + 1)
+                    ),
+                )
             return super().__call__(pred, targets, *args, **kwargs)
 
     return TargetMetadataMTPLoss(config)

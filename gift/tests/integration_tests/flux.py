@@ -28,7 +28,9 @@ def build_flux_test_list() -> list[OverrideDefinitions]:
                 [
                     "--parallelism.data_parallel_shard_degree 2",
                     "--parallelism.data_parallel_replicate_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode sequence",
+                    "--parallelism.context_parallel.sdpa_rotate_method allgather",
                     "--validator.enable",
                     "--validator.steps 5",
                     "--checkpoint.enable",

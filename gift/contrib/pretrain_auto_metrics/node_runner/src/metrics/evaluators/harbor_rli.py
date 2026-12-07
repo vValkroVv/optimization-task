@@ -78,6 +78,17 @@ class HarborRliEvaluator(MetricsEvaluator):
                 version_file = str(
                     Path(self.runtime_root) / package / f"{package}_version.txt"
                 )
+        if autometric_runs_config.backend in {"yt", "auto"}:
+            profile = (
+                Path(self.runtime_root)
+                / autometric_runs_config.YT_PACKAGE
+                / "configs/yt/pretrain-ai-agent"
+                / autometric_runs_config.YT_PROFILES[autometric_runs_config.benchmark]
+            )
+            if autometric_runs_config.yt_config == str(profile) and self.internet:
+                autometric_runs_config.yt_config = str(
+                    profile.parent / "direct" / profile.name
+                )
         self.shooter_version = JD.get_shooter_version(version_file)
         if self.runtime_root != self.ENV_ROOT and self.shooter_version == "PAM_FILE":
             self._version_error = True

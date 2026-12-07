@@ -550,8 +550,8 @@ def dispatch_tokens(
         expert_weights: This rank's expert weights, quantized here rather than in
             the experts. The result reaches them as
             ``FP8DispatchState.fp8_expert_weights``; None means they quantize the
-            weights themselves. Note that this backend does not yet overlap the
-            quantization with its all-to-all -- see the TODO at the call site.
+            weights themselves. Weight quantization can overlap dispatch layout
+            preparation on the communication stream.
 
     Returns:
         (permuted_tokens, tokens_per_expert, state_for_combine)
@@ -573,18 +573,24 @@ def dispatch_tokens(
     with _disable_current_modes():
         buffer = get_buffer(group, get_hidden_bytes(hidden_states))
 
-        # Calculate dispatch layout before actual dispatch
+        # Allocate layout outputs on their writing stream. With deterministic
+        # algorithms, torch.empty fills on the allocation stream; allocating on
+        # compute would race the native layout kernel on the comm stream.
         (
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
             num_tokens_per_expert_dispatch,
             is_token_in_rank,
-            _,
+            layout_event,
         ) = buffer.get_dispatch_layout(
-            topk_idx=selected_experts_indices, num_experts=num_experts
+            topk_idx=selected_experts_indices,
+            num_experts=num_experts,
+            previous_event=EventOverlap(EventHandle()),
+            async_finish=True,
+            allocate_on_comm_stream=True,
         )
 
-    # TODO (veveselov): need to overlap quantize weights with comm
+    # TODO (veveselov): overlap weight quantization with the dispatch all-to-all as well.
     fp8_expert_weights = None
     if expert_weights and use_fp8_dispatch:
         from torchtitan.ops.float8.quantize_expert_weights import (
@@ -593,7 +599,7 @@ def dispatch_tokens(
 
         fp8_expert_weights = [quantize_expert_weight(w) for w in expert_weights]
 
-    # Dispatch tokens to experts
+    layout_event.current_stream_wait()
     (
         hidden_states,
         dispatched_indices,

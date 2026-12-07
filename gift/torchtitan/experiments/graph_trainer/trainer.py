@@ -54,7 +54,11 @@ def make_fwd_bwd_step(model, loss_fn):
         # annotate_module_fqns won't tag it. Annotate it here so that
         # downstream passes (bucketing, SAC, kernel annotations) can
         # attribute loss nodes in the traced graph.
-        loss = annotate_fn({_MODULE_FQN: "loss"})(loss_fn)(pred, labels)
+        loss = annotate_fn({_MODULE_FQN: "loss"})(loss_fn)(
+            pred,
+            labels,
+            batch_metadata=extra_kwargs.get("batch_metadata"),
+        )
         params = [
             p
             for _, p in model.named_parameters(remove_duplicate=False)
@@ -111,9 +115,9 @@ class GraphTrainer(Trainer):
         assert len(self.model_parts) == 1
         model = self.model_parts[0]
 
-        inputs, labels, extra_inputs, extra_kwargs = self.post_dataloading_process(
-            input_dict, labels
-        )
+        prepared = self.post_dataloading_process(input_dict, labels)
+        self._emit_batch_prepared((prepared,))
+        inputs, labels, extra_inputs, extra_kwargs = prepared
         # remove_duplicate=False to preserve duplicate parameter entries
         # from weight tying (e.g. shared embedding/output weights).
         params = [

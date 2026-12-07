@@ -1,5 +1,3 @@
-from contextlib import nullcontext
-from types import SimpleNamespace
 from typing import Any
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -8,6 +6,8 @@ from typing import Any
 # LICENSE file in the root directory of this source tree.
 
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -15,20 +15,23 @@ import torch
 
 
 import torch.nn as nn
+from tests.utils import make_loss_metadata
 from torchtitan.components.loss import (
     ChunkedCELoss,
+    _ce_gradient_scales,
+    _cross_entropy_per_token,
     cross_entropy_loss,
+    CrossEntropyLoss,
     GradAccumulator,
     IGNORE_INDEX,
     MSELoss,
-    _ce_gradient_scales,
-    _cross_entropy_per_token,
-    unpack_language_targets,
+    MTPLoss,
 )
 from torchtitan.distributed._lm_head_hooks import head_exposes_logits
-from torchtitan.distributed.gfsdp.fully_shard import GFSDPModule
+from torchtitan.distributed.gfsdp import GFSDPModule
 from torchtitan.models.common import Linear, Unembedding
 from torchtitan.models.common.regularization import apply_softcap
+from torchtitan.protocols.batch import current_sequence_chunk
 
 
 class TestLoss(unittest.TestCase):
@@ -56,32 +59,10 @@ class TestLoss(unittest.TestCase):
         with self.assertRaises(TypeError):
             loss_fn(predictions, targets, global_valid_tokens=torch.tensor(denominator))
 
-    def test_unpack_language_targets(self) -> None:
+    def test_ce_requires_prepared_weights(self) -> None:
         labels = torch.arange(6).reshape(2, 3)
-        aligned, positions, counts = unpack_language_targets(labels)
-        self.assertIs(aligned, labels)
-        self.assertIsNone(positions)
-        self.assertIsNone(counts)
-
-        count_plane = torch.tensor([2, 1]).view(2, 1).expand_as(labels)
-        packed_two = torch.stack((labels, count_plane), dim=1)
-        aligned, positions, counts = unpack_language_targets(packed_two)
-        torch.testing.assert_close(aligned, labels)
-        self.assertIsNone(positions)
-        torch.testing.assert_close(counts, count_plane[:, 0])
-
-        position_plane = torch.arange(6, 12).reshape_as(labels)
-        packed_three = torch.stack((labels, count_plane, position_plane), dim=1)
-        aligned, positions, counts = unpack_language_targets(packed_three)
-        torch.testing.assert_close(aligned, labels)
-        torch.testing.assert_close(positions, position_plane)
-        torch.testing.assert_close(counts, count_plane[:, 0])
-
-        for num_planes in (1, 4):
-            with self.subTest(num_planes=num_planes):
-                malformed = torch.zeros(2, num_planes, 3, dtype=torch.int64)
-                with self.assertRaisesRegex(ValueError, "two or three dense planes"):
-                    unpack_language_targets(malformed)
+        with self.assertRaisesRegex(ValueError, "requires weights prepared"):
+            CrossEntropyLoss.Config().build()(torch.randn(2, 3, 6), labels)
 
     def test_row_loss_ignores_masked_positions_and_scales_with_rows(self) -> None:
         torch.manual_seed(42)
@@ -90,25 +71,32 @@ class TestLoss(unittest.TestCase):
         labels[0, 1:] = IGNORE_INDEX
         labels[1, 3:] = IGNORE_INDEX
         counts = (labels != IGNORE_INDEX).sum(-1)
-        actual = cross_entropy_loss(predictions, labels, counts)
-        expected = sum(
-            torch.nn.functional.cross_entropy(
-                predictions[row].float(),
-                labels[row],
-                reduction="sum",
-                ignore_index=IGNORE_INDEX,
+        loss = CrossEntropyLoss.Config().build()
+        actual = loss(predictions, labels, batch_metadata=make_loss_metadata(labels))
+        expected = (
+            sum(
+                torch.nn.functional.cross_entropy(
+                    predictions[row].float(),
+                    labels[row],
+                    reduction="sum",
+                    ignore_index=IGNORE_INDEX,
+                )
+                / counts[row]
+                for row in range(4)
             )
-            / counts[row]
-            for row in range(4)
+            / labels.shape[0]
         )
         torch.testing.assert_close(actual, expected)
         actual.backward()
         assert predictions.grad is not None
         assert predictions.grad[0, 1:].count_nonzero() == 0
-        doubled = cross_entropy_loss(
-            predictions.detach().repeat(2, 1, 1), labels.repeat(2, 1), counts.repeat(2)
+        repeated_labels = labels.repeat(2, 1)
+        doubled = loss(
+            predictions.detach().repeat(2, 1, 1),
+            repeated_labels,
+            batch_metadata=make_loss_metadata(repeated_labels),
         )
-        torch.testing.assert_close(doubled, actual * 2)
+        torch.testing.assert_close(doubled, actual)
 
     def test_row_loss_accumulation_preserves_enclosing_sample_denominator(self) -> None:
         torch.manual_seed(123)
@@ -116,10 +104,10 @@ class TestLoss(unittest.TestCase):
         labels = torch.randint(0, 100, (3, 5))
         labels[0, 1:] = IGNORE_INDEX
         labels[1, 3:] = IGNORE_INDEX
-        counts = (labels != IGNORE_INDEX).sum(-1)
-        whole = cross_entropy_loss(predictions, labels, counts) / 3
+        weights = make_loss_metadata(labels).ce_weights
+        whole = cross_entropy_loss(predictions, labels, weights=weights)
         accumulated = sum(
-            cross_entropy_loss(predictions[rows], labels[rows], counts[rows]) / 3
+            cross_entropy_loss(predictions[rows], labels[rows], weights=weights[rows])
             for rows in (slice(0, 2), slice(2, 3))
         )
         torch.testing.assert_close(accumulated, whole)
@@ -211,6 +199,120 @@ class _FakeDecoder(nn.Module):
 
 
 class TestChunkedCELoss(unittest.TestCase):
+    def test_cuda_ce_scales_match_autograd_for_prepared_token_weights(self) -> None:
+        weights = torch.randn(2, 5, 3).abs()
+        weights[:, 0, 1] = 0.0
+        token_losses = torch.ones_like(weights, requires_grad=True)
+        execution_scale = 0.137
+        mtp_weights = (0.32, 0.0)
+        loss = sum(
+            ((head_losses * head_weights).sum() * execution_scale) * multiplier
+            for head_losses, head_weights, multiplier in zip(
+                token_losses.unbind(-1),
+                weights.unbind(-1),
+                (1.0, *mtp_weights),
+                strict=True,
+            )
+        )
+        (expected,) = torch.autograd.grad(loss, token_losses)
+        actual = _ce_gradient_scales(weights, execution_scale, mtp_weights)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_cuda_ce_preserves_mtp_loss_acceptance_and_chunk_lifetime(self) -> None:
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        head = (
+            Unembedding.Config(in_features=4, out_features=16, logit_softcap=0.25)
+            .build()
+            .to(dtype=torch.bfloat16)
+        )
+        rng = torch.Generator().manual_seed(7)
+        with torch.no_grad():
+            head.weight.copy_(torch.randn(16, 4, generator=rng))
+        hidden = torch.randn(3, 2, 7, 4, dtype=torch.bfloat16, generator=rng)
+        labels = torch.randint(0, 16, (2, 7), generator=rng)
+        labels[0, 1] = IGNORE_INDEX
+        targets = tuple(torch.roll(labels, -head, dims=1) for head in (1, 2))
+        metadata = make_loss_metadata(
+            labels, counts=torch.tensor([20, 7]), mtp_targets=targets
+        )
+        future = torch.tensor([[2, 3], [4, 5]])
+
+        def run(use_cuda_ce: bool, *, probe: bool = False):
+            loss = MTPLoss.Config(
+                num_chunks=3, loss_weights=[0.35, 0.1], use_cuda_ce=use_cuda_ce
+            ).build()
+            loss.execution_scale = 0.63
+            loss.set_lm_head(head)
+            acceptance = []
+            loss.acceptance_sinks.append(acceptance)
+            loss.gather_acceptance_tail = lambda base, horizon: future
+            hidden_leaf = hidden.detach().requires_grad_()
+            head.zero_grad(set_to_none=True)
+            with loss.metadata_probe() if probe else nullcontext():
+                objective = loss(hidden_leaf, labels, batch_metadata=metadata)
+            objective.backward()
+            return (
+                objective,
+                hidden_leaf.grad,
+                head.weight.grad,
+                loss.components(),
+                acceptance,
+            )
+
+        hidden_storage = logits_storage = None
+        consumed = 0
+        original_linear = torch.nn.functional.linear
+
+        def project(hidden_chunk, *args, **kwargs):
+            nonlocal hidden_storage
+            if hidden_storage is not None:
+                self.assertTrue(hidden_storage.expired())
+                self.assertTrue(logits_storage.expired())
+            hidden_storage = StorageWeakRef(hidden_chunk.untyped_storage())
+            return original_linear(hidden_chunk, *args, **kwargs)
+
+        def consume(logits, targets, scales, cap):
+            nonlocal consumed, logits_storage
+            consumed += 1
+            # Acceptance must use the public BF16 softcap's tie behavior.
+            self.assertEqual(cap, 0.0)
+            self.assertEqual(logits.ndim, 4)
+            self.assertEqual(logits.shape[:3], targets.shape)
+            self.assertEqual(scales.shape, targets.shape)
+            self.assertTrue(scales.is_contiguous())
+            self.assertIsNotNone(current_sequence_chunk())
+            logits_storage = StorageWeakRef(logits.untyped_storage())
+            differentiable = logits.clone().requires_grad_()
+            token_losses = torch.nn.functional.cross_entropy(
+                differentiable.float().reshape(-1, logits.shape[-1]),
+                targets.reshape(-1),
+                reduction="none",
+                ignore_index=IGNORE_INDEX,
+            ).view_as(targets)
+            (grad,) = torch.autograd.grad((token_losses * scales).sum(), differentiable)
+            logits.copy_(grad)
+            return token_losses.detach()
+
+        expected = run(False)
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch("torchtitan.components.loss.prepare_cuda_ce"),
+            patch("torchtitan.components.loss.cuda_ce", new=consume),
+        ):
+            probe = run(True, probe=True)
+            self.assertEqual(consumed, 0)
+            with patch.object(torch.nn.functional, "linear", new=project):
+                actual = run(True)
+            self.assertEqual(consumed, 3)
+
+        self.assertIsNone(probe[2])
+        self.assertEqual(probe[4], [])
+        self.assertTrue(hidden_storage.expired())
+        self.assertTrue(logits_storage.expired())
+        torch.testing.assert_close(actual, expected)
+
     def test_consuming_ce_with_native_gfsdp_weight_backward(self) -> None:
         class State:
             _state_ctx = SimpleNamespace(is_last_backward=True)
@@ -250,9 +352,7 @@ class TestChunkedCELoss(unittest.TestCase):
             self.assertEqual(cap, 0.0)
             inputs = logits.clone().requires_grad_()
             token_losses = _cross_entropy_per_token(inputs.float(), targets)
-            (grad,) = torch.autograd.grad(
-                (token_losses * scales[:, None]).sum(), inputs
-            )
+            (grad,) = torch.autograd.grad((token_losses * scales).sum(), inputs)
             logits.copy_(grad)
             return token_losses.detach()
 
@@ -261,7 +361,7 @@ class TestChunkedCELoss(unittest.TestCase):
             loss.set_lm_head(head)
             inputs = hidden.clone().requires_grad_()
             head.zero_grad(set_to_none=True)
-            result = loss(inputs, labels)
+            result = loss(inputs, labels, batch_metadata=make_loss_metadata(labels))
             result.backward()
             return result, inputs.grad, head.weight.grad
 
@@ -344,7 +444,7 @@ class TestChunkedCELoss(unittest.TestCase):
             loss.set_lm_head(head)
             inputs = hidden.clone().requires_grad_()
             head.zero_grad(set_to_none=True)
-            result = loss(inputs, labels)
+            result = loss(inputs, labels, batch_metadata=make_loss_metadata(labels))
             result.backward()
             return result, inputs.grad, head.weight.grad
 
@@ -384,30 +484,6 @@ class TestChunkedCELoss(unittest.TestCase):
                 for got, want in zip(actual, reference, strict=True):
                     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
-    def test_cuda_ce_scales_use_mtp_weights_and_full_row_counts(self) -> None:
-        weights = (0.3, 0.1, 0.9, 0.0, 0.5, 0.13, 0.26, 0.01, 0.77, 0.08)
-        all_counts = torch.tensor(
-            [25, 7, 11, 6, 8, 3, 8, 1, 4, 0, 3, 0, 2, 0, 2, 0, 1, 0, 1, 0, 0, 0]
-        )
-        scale = 0.137
-        for num_mtp in range(len(weights) + 1):
-            with self.subTest(num_mtp=num_mtp):
-                mtp_weights = weights[:num_mtp]
-                counts = all_counts[: 2 * (num_mtp + 1)]
-                token_losses = torch.ones((counts.numel(), 3), requires_grad=True)
-                row_losses = token_losses.sum(dim=-1) / counts.clamp_min(1)
-                loss = sum(
-                    (head_rows.sum() * scale) * weight
-                    for head_rows, weight in zip(
-                        row_losses.split(2), (1.0, *mtp_weights), strict=True
-                    )
-                )
-                (expected,) = torch.autograd.grad(loss, token_losses)
-                scales = _ce_gradient_scales(counts, scale, mtp_weights)
-                torch.testing.assert_close(
-                    scales[:, None].expand_as(expected), expected, atol=0, rtol=0
-                )
-
     def test_opt_in_assembles_bfloat16_gradients_for_short_last_chunk(self) -> None:
         torch.manual_seed(42)
         model, baseline = self._make_model_and_loss(16, 32, 4)
@@ -415,14 +491,14 @@ class TestChunkedCELoss(unittest.TestCase):
         optimized.set_lm_head(model.output)
         hidden = torch.randn(2, 13, 16, dtype=torch.bfloat16, requires_grad=True)
         labels = torch.randint(0, 32, (2, 13))
-        counts = (labels != IGNORE_INDEX).sum(dim=-1)
+        weights = make_loss_metadata(labels).ce_weights
 
         with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
             expected_loss, expected_grad = baseline._chunked_loss_and_grad(
-                hidden, labels, valid_target_counts=counts
+                hidden, labels, ce_weights=weights
             )
             actual_loss, actual_grad = optimized._chunked_loss_and_grad(
-                hidden, labels, valid_target_counts=counts
+                hidden, labels, ce_weights=weights
             )
 
         torch.testing.assert_close(actual_loss, expected_loss, atol=0, rtol=0)
@@ -448,7 +524,7 @@ class TestChunkedCELoss(unittest.TestCase):
         with self.assertRaisesRegex(
             AssertionError, "Set lm_head before calling ChunkedCELoss"
         ):
-            loss_fn(hidden_states, labels)
+            loss_fn(hidden_states, labels, batch_metadata=make_loss_metadata(labels))
 
         self.assertEqual(loss_fn.components(), {})
         self.assertEqual(loss_fn._calls, [])
@@ -476,26 +552,28 @@ class TestChunkedCELoss(unittest.TestCase):
         hidden_states.requires_grad_()
         labels = torch.randint(0, vocab_size, (batch, seq))
         labels[0, 1] = IGNORE_INDEX
-        counts = (labels != IGNORE_INDEX).sum(dim=-1)
+        weights = make_loss_metadata(labels).ce_weights
 
         with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
             _, accumulated_grad = chunked_loss._chunked_loss_and_grad(
                 hidden_states,
                 labels,
-                valid_target_counts=counts,
+                ce_weights=weights,
+                hidden_weights=None,
             )
 
         assert accumulated_grad is not None
         expected_chunks = []
-        for hidden_chunk, label_chunk in zip(
+        for hidden_chunk, label_chunk, weight_chunk in zip(
             torch.chunk(hidden_states.detach(), num_chunks, dim=1),
             torch.chunk(labels, num_chunks, dim=1),
+            torch.chunk(weights, num_chunks, dim=1),
         ):
             hidden_chunk = hidden_chunk.contiguous().requires_grad_()
             with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
                 logits = model.output(hidden_chunk)
-                chunk_loss = (
-                    cross_entropy_loss(logits, label_chunk.contiguous(), counts) / batch
+                chunk_loss = cross_entropy_loss(
+                    logits, label_chunk.contiguous(), weights=weight_chunk
                 )
             (chunk_grad,) = torch.autograd.grad(chunk_loss, hidden_chunk)
             expected_chunks.append(chunk_grad)
@@ -526,14 +604,13 @@ class TestChunkedCELoss(unittest.TestCase):
         labels = torch.randint(0, V, (B, L))
         labels[0, 1] = IGNORE_INDEX
         labels[1, 3] = IGNORE_INDEX
-        sample_counts = (labels != IGNORE_INDEX).sum(dim=-1)
+        metadata = make_loss_metadata(labels)
 
         # Standard path: lm_head + ce_loss + backward
         hidden_std = hidden_states.detach().requires_grad_(True)
         logits_std = model_std.output(hidden_std)
-        loss_std = cross_entropy_loss(logits_std, labels, sample_counts)
-        scaled_loss_std = loss_std / B
-        scaled_loss_std.backward()
+        loss_std = cross_entropy_loss(logits_std, labels, weights=metadata.ce_weights)
+        loss_std.backward()
         assert hidden_std.grad is not None
         grad_std = hidden_std.grad.clone()
         assert model_std.output.weight.grad is not None
@@ -544,9 +621,8 @@ class TestChunkedCELoss(unittest.TestCase):
 
         loss_chunked = chunked_loss(
             hidden_chunked,
-            chunked_loss.pack_targets(
-                labels, pre_shift_target_counts=(labels != -100).sum(-1)
-            ),
+            labels,
+            batch_metadata=metadata,
         )
         loss_chunked.backward()
         assert hidden_chunked.grad is not None
@@ -557,7 +633,7 @@ class TestChunkedCELoss(unittest.TestCase):
         # Verify loss values match
         torch.testing.assert_close(
             loss_chunked,
-            scaled_loss_std,
+            loss_std,
             atol=1e-5,
             rtol=1e-5,
             msg="Chunked and standard loss values should match",
@@ -602,9 +678,8 @@ class TestChunkedCELoss(unittest.TestCase):
 
             loss = chunked_loss(
                 h,
-                chunked_loss.pack_targets(
-                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
-                ),
+                labels,
+                batch_metadata=make_loss_metadata(labels),
             )
             loss.backward()
             losses.append(loss.item())
@@ -633,9 +708,8 @@ class TestChunkedCELossSoftcappedHead(unittest.TestCase):
         h = hidden.detach().requires_grad_(True)
         return loss_fn(
             h,
-            loss_fn.pack_targets(
-                labels, pre_shift_target_counts=(labels != -100).sum(-1)
-            ),
+            labels,
+            batch_metadata=make_loss_metadata(labels),
         )
 
     def _fixtures(self, logit_softcap: float) -> Any:
@@ -665,9 +739,8 @@ class TestChunkedCELossSoftcappedHead(unittest.TestCase):
 
         logits = plain(hidden)
         capped = (self._CAP * torch.tanh(logits.float() / self._CAP)).to(logits.dtype)
-        expected = (
-            cross_entropy_loss(capped, labels, (labels != IGNORE_INDEX).sum(dim=-1))
-            / labels.shape[0]
+        expected = cross_entropy_loss(
+            capped, labels, weights=make_loss_metadata(labels).ce_weights
         )
 
         actual = self._run(head, hidden, labels)

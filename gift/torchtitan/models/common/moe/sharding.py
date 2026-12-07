@@ -7,7 +7,10 @@
 """Config-based sharding helpers for MoE submodules."""
 
 from collections.abc import Mapping
+from functools import partial
+from typing import TYPE_CHECKING
 
+import torch
 
 from torchtitan.config.schema.protocols.sharding import (
     Partial,
@@ -21,6 +24,9 @@ from torchtitan.models.common.decoder_blocks.sharding import (
 )
 from torchtitan.protocols.sharding import LocalMapConfig, NamedPlacement, ShardingConfig
 from torchtitan.config.schema.protocols.types import MeshAxisName
+
+if TYPE_CHECKING:
+    from torchtitan.distributed import ParallelDims
 
 
 DP_REPLICATE = MeshAxisName.DP_REPLICATE
@@ -300,3 +306,24 @@ def set_moe_sharding_config(
             ),
         ),
     )
+
+
+def apply_moe_cp(
+    model: torch.nn.Module,
+    *,
+    parallel_dims: "ParallelDims",
+) -> None:
+    """Install router CP losses and joint capacity selection before parallelization."""
+    from torchtitan.distributed.aux_loss import router_z_loss_cp, sequence_aux_loss_cp
+    from torchtitan.distributed.moe_capacity import configure_capacity_parallelism
+    from torchtitan.models.common.moe import MoE
+
+    cp_mesh = parallel_dims.get_mesh("cp")
+    for module in model.modules():
+        if isinstance(module, MoE):
+            module.sequence_aux_loss = partial(sequence_aux_loss_cp, cp_mesh=cp_mesh)
+            module.router_z_loss = partial(router_z_loss_cp, cp_mesh=cp_mesh)
+            configure_capacity_parallelism(
+                module.experts.token_dispatcher,
+                parallel_dims=parallel_dims,
+            )

@@ -187,7 +187,7 @@ def test_h100_compile_row_uses_expected_hybridep_config(branchless):
 @pytest.mark.parametrize("group_gate", [False, True])
 def test_compiled_conditional_skips_sort_at_runtime(group_gate):
     from torch._dynamo.testing import CompileCounterWithBackend
-    from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+    from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 
     policy = TokenDropConfig(
         strategy="fixed_capacity",
@@ -196,7 +196,7 @@ def test_compiled_conditional_skips_sort_at_runtime(group_gate):
     )
 
     def route(scores, ids):
-        return select_capacity_routes(scores, ids, num_experts=4, policy=policy)
+        return local_capacity_keep_mask(scores, ids, num_experts=4, policy=policy)
 
     torch._dynamo.reset()
     backend = CompileCounterWithBackend("inductor")
@@ -229,7 +229,7 @@ def test_compiled_conditional_skips_sort_at_runtime(group_gate):
 @pytest.mark.parametrize("zero_quota", [False, True])
 @pytest.mark.parametrize("branchless", [False, True])
 def test_compiled_empty_inputs_and_quota_edges(num_tokens, zero_quota, branchless):
-    from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+    from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 
     policy = (
         TokenDropConfig(expert_capacity_factor=0.125)
@@ -240,7 +240,7 @@ def test_compiled_empty_inputs_and_quota_edges(num_tokens, zero_quota, branchles
     policy.branchless_capacity_drop = branchless
 
     def route(scores, ids):
-        keep = select_capacity_routes(scores, ids, num_experts=4, policy=policy)
+        keep = local_capacity_keep_mask(scores, ids, num_experts=4, policy=policy)
         return scores * keep, keep
 
     torch._dynamo.reset()
@@ -284,12 +284,12 @@ def test_conditional_operator_schema_fake_and_autograd(needs_drop):
 )
 def test_compiled_conditional_checkpoint_matches_eager_gradients(device):
     from torch.utils.checkpoint import checkpoint
-    from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+    from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 
     policy = TokenDropConfig(strategy="fixed_capacity", expert_capacity_tokens=1)
 
     def route(scores, ids):
-        keep = select_capacity_routes(scores, ids, num_experts=4, policy=policy)
+        keep = local_capacity_keep_mask(scores, ids, num_experts=4, policy=policy)
         return scores * keep
 
     def forward(scores, ids):

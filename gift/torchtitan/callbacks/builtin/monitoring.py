@@ -14,7 +14,7 @@ from torchtitan.callbacks.metrics.sample import MetricRecord
 from torchtitan.callbacks.metrics.stats import apply_post_stats
 from torchtitan.callbacks.metrics.stores import MetricStore
 from torchtitan.callbacks.metrics.timers import callback_timer
-from torchtitan.callbacks.sources import MonitorSource
+from torchtitan.callbacks.sources import ModellingSource, MonitorSource
 from torchtitan.config import Configurable
 from torchtitan.distributed.compile import EagerWindow
 from torchtitan.protocols.sharding_backend import ShardingBackend
@@ -42,6 +42,15 @@ class MonitoringCallback(Configurable, Observer):
         for source in self.sources:
             states.update(source.stateful_objects())
         return states
+
+    @property
+    def needs_activation_token_masks(self) -> bool:
+        return any(
+            isinstance(source, ModellingSource)
+            and source.active
+            and bool(source.config.metrics)
+            for source in self.sources
+        )
 
     def fit_start(self, state: ObserverState) -> None:
         hooked = any(
@@ -73,7 +82,6 @@ class MonitoringCallback(Configurable, Observer):
             self.store = MetricStore(self.config.store)
         for source in self.sources:
             source.reducer = self.reducer
-            source.debug_full_tensor = self.config.debug_full_tensor
             source.log_interval = self.config.log_interval
             source.fit_start(state)
 
@@ -90,6 +98,10 @@ class MonitoringCallback(Configurable, Observer):
     def microbatch_start(self, state: ObserverState) -> None:
         for source in self.sources:
             source.microbatch_start(state)
+
+    def batch_prepared(self, state: ObserverState) -> None:
+        for source in self.sources:
+            source.batch_prepared(state)
 
     def after_load(self, state: ObserverState) -> None:
         for source in self.sources:

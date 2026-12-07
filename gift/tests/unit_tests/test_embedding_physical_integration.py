@@ -103,10 +103,9 @@ def test_actual_pp_split_carries_masked_mtp_embeddings_without_remasking_hidden(
     tokens, physical = _inputs()
     seen = []
     final.layers["1"].register_forward_pre_hook(lambda _, args: seen.append(args[0]))
-    hidden, carried = first(
-        tokens,
-        batch_metadata=BatchMetadata(token_mask=physical),
-    )
+    metadata = BatchMetadata(token_mask=physical)
+    metadata = metadata._replace(mtp_heads=(metadata,) * len(model.mtp.layers))
+    hidden, carried = first(tokens, batch_metadata=metadata)
     expected = F.embedding(tokens, first.tok_embeddings.weight).masked_fill(
         ~physical[..., None], 0
     )
@@ -116,13 +115,10 @@ def test_actual_pp_split_carries_masked_mtp_embeddings_without_remasking_hidden(
     actual = final(
         hidden,
         carried,
-        batch_metadata=BatchMetadata(token_mask=physical),
+        batch_metadata=metadata,
     )
     torch.testing.assert_close(seen[0], hidden, rtol=0, atol=0)
-    reference = model(
-        tokens,
-        batch_metadata=BatchMetadata(token_mask=physical),
-    )
+    reference = model(tokens, batch_metadata=metadata)
     torch.testing.assert_close(actual, reference)
     actual.square().sum().backward()
     assert first.tok_embeddings.weight.grad[EOS].count_nonzero() > 0
@@ -142,7 +138,8 @@ def test_explicit_physical_padding_requires_producer_mask_only():
             [final],
             parallel_dims=SimpleNamespace(cp_enabled=False),
             parallelism=ParallelismConfig(),
-            device=torch.device("cpu"),
+            needs_hidden_z_weights=False,
+            needs_final_hidden_z_weights=False,
             sft_mode=True,
         )
     torch.testing.assert_close(

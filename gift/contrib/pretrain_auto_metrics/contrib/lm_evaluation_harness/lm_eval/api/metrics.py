@@ -223,6 +223,16 @@ def nll_bytes_fn(items):  # This is a passthrough function
 
 
 @register_metric(
+    metric="nll_bytes_margin",
+    higher_is_better=False,
+    output_type="multiple_choice",
+    aggregation="mean",
+)
+def nll_bytes_margin_fn(items):  # This is a passthrough function
+    return items
+
+
+@register_metric(
     metric="nll_pmi",
     higher_is_better=False,
     output_type="multiple_choice",

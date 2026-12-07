@@ -1,5 +1,5 @@
 """Checks of the materialized model config against its sibling sections
-(parallelism, training, loss, dataloader).
+(parallelism, training, loss, dataloader, callbacks).
 
 Torch-free, so both validation stages run them, and
 runtime model preparation raises on their errors: one implementation,
@@ -25,7 +25,27 @@ from torchtitan.config.validation import Issue, issue_for_field
 def model_fits_parallelism(model_config, parallelism) -> list[Issue]:
     """Check heads, experts, the token dispatcher and vocab against the TP/EP
     degrees."""
+    from torchtitan.config.schema.models.common.decoder_blocks.decoder import (
+        DecoderConfig,
+    )
+
     issues: list[Issue] = model_config.validate_parallelism(parallelism)
+    cp = parallelism.context_parallel
+    if cp.degree > 1 and not isinstance(model_config, DecoderConfig):
+        from torchtitan.config.schema.models.common.attention.softmax.kernels.varlen import (
+            VarlenAttentionConfig,
+        )
+
+        if cp.attention_mode in ("a2a", "a2a_ag"):
+            issues.append(
+                Issue(path="model", message="a2a CP currently requires a Decoder")
+            )
+        else:
+            issues.extend(
+                Issue(path=f"model.{path}", message="VARLEN CP requires a2a or a2a_ag")
+                for path, module in iter_module_configs(model_config)
+                if isinstance(module, VarlenAttentionConfig)
+            )
     tp = parallelism.tensor_parallel_degree
     ep = parallelism.expert_parallel_degree
     if parallelism.pipeline_parallel_degree > 1 and (
@@ -93,7 +113,24 @@ def model_fits_parallelism(model_config, parallelism) -> list[Issue]:
                     f"parallelism.expert_parallel_degree {ep}",
                 )
             )
-        dispatcher_type = type(moe.experts.token_dispatcher)
+        dispatcher = moe.experts.token_dispatcher
+        if (
+            parallelism.context_parallel.degree > 1
+            and isinstance(dispatcher, HybridEPTokenDispatcherConfig)
+            and dispatcher.non_blocking_capacity_factor is not None
+        ):
+            issues.append(
+                issue_for_field(
+                    dispatcher,
+                    key="non_blocking_capacity_factor",
+                    path=f"model.{fqn}.experts.token_dispatcher.non_blocking_capacity_factor",
+                    message=(
+                        "HybridEP with CP>1 requires blocking dispatch. "
+                        "Set non_blocking_capacity_factor to null."
+                    ),
+                )
+            )
+        dispatcher_type = type(dispatcher)
         if (
             ep == 1
             and issubclass(
@@ -133,6 +170,61 @@ def seq_len_fits_model(
                 path=path,
                 message=f"must be divisible by sequence partition size {divisor}",
             )
+        )
+    return issues
+
+
+def seq_length_warmup_issues(model_config, trainer_config) -> list[Issue]:
+    from torchtitan.config.schema.callbacks.builtin.seq_length_warmup import (
+        SeqLengthWarmupConfig,
+    )
+    from torchtitan.config.schema.distributed.parallelism import sequence_length_divisor
+    from torchtitan.config.schema.models.common.decoder_blocks.decoder import (
+        DecoderConfig,
+    )
+
+    parallelism = trainer_config.parallelism
+    issues: list[Issue] = []
+    for name, callback in trainer_config.callbacks.items():
+        if not isinstance(callback, SeqLengthWarmupConfig):
+            continue
+        path = f"callbacks.{name}"
+        if parallelism.pipeline_parallel_degree > 1:
+            issues.append(
+                Issue(
+                    path=path,
+                    message="SeqLengthWarmup does not support pipeline parallelism: "
+                    "changing sequence length breaks pipeline stage IO buffers.",
+                )
+            )
+            continue
+        if (
+            isinstance(model_config, DecoderConfig)
+            and parallelism.context_parallel.degree > 1
+        ):
+            # Decoder CP pads the flattened batch before sequence sharding.
+            continue
+        divisor = sequence_length_divisor(
+            tp=parallelism.tensor_parallel_degree,
+            cp=parallelism.context_parallel.degree,
+            attention_mode=parallelism.context_parallel.attention_mode,
+        )
+
+        lengths = []
+        if callback.warmup_steps > 0:
+            lengths.append(("min_seq_len", callback.min_seq_len))
+        if (
+            callback.max_seq_len is not None
+            and callback.max_seq_len < trainer_config.training.seq_len
+        ):
+            lengths.append(("max_seq_len", callback.max_seq_len))
+        issues.extend(
+            Issue(
+                path=f"{path}.{field}",
+                message=f"must be a multiple of the TP/CP sequence length divisor {divisor}",
+            )
+            for field, value in lengths
+            if value % divisor
         )
     return issues
 

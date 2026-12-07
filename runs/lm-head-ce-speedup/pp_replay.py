@@ -18,7 +18,8 @@ from torch import nn
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
 from torchtitan.components import loss as loss_module
-from torchtitan.components.batch import prepare_batch_metadata
+from torchtitan.components.batch import shift_mtp_labels
+from benchmark import replay_metadata
 from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
 from torchtitan.config import CompileConfig, ParallelismConfig
 from torchtitan.config.schema.protocols.sharding import Replicate, Shard
@@ -99,7 +100,6 @@ def load_workload(args, dims, device, indices, last):
     microbatches = 2 * dims.pp
     start = dp_rank * microbatches * args.seq
     targets, metadata, inputs, windows = [], [], [], []
-    model = SimpleNamespace(training=True, _num_mtp_heads=1)
     for mb in range(microbatches):
         begin = start + mb * args.seq
         end = begin + args.seq
@@ -109,12 +109,9 @@ def load_workload(args, dims, device, indices, last):
         labels[:, -1] = IGNORE_INDEX
         labels.masked_fill_(labels >= args.vocab, IGNORE_INDEX)
         main_counts = labels.ne(IGNORE_INDEX).sum(-1)
-        mtp_counts = MTPLoss._shift_labels(labels, 1, positions).ne(IGNORE_INDEX).sum(-1)
+        mtp_counts = shift_mtp_labels(labels, 1, positions).ne(IGNORE_INDEX).sum(-1)
         assert main_counts.min().item() > 0 and mtp_counts.min().item() > 0
-        metadata.append(prepare_batch_metadata(
-            {"positions": positions, "pre_shift_target_counts": main_counts}, labels,
-            [model], positions=positions, token_mask=None,
-        ))
+        metadata.append(replay_metadata(labels, main_counts, positions, 1))
         targets.append(labels)
         inputs.append(
             (record["hidden"][:, :, tokens].permute(1, 2, 0, 3).contiguous().to(device),)
@@ -221,7 +218,7 @@ def make_arm(args, parallelism, dims, device, data, indices, candidate):
         schedule.step(
             arg_mbs=data.inputs, kwarg_mbs=data.kwargs,
             target_mbs=data.targets if tail is not None else None, losses=losses,
-            loss_kwargs={"document_aware_loss": True}, return_outputs=False,
+            return_outputs=False,
         )
         return losses
 

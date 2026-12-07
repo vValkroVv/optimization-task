@@ -3,7 +3,7 @@ task: evalplus_mbpp
 dataset_path: evalplus/mbppplus
 dataset_name: null
 doc_to_text: "\"\"\"\n{{prompt if prompt is defined else text}}\n{{test_list[0]}}\n\"\"\"\n"
-doc_to_target: "{{test_list | join('\n')}}"
+doc_to_target: "{{test_imports | join('\n')}}\n{{test_list | join('\n')}}"
 num_fewshot: 0
 repeats: 1
 metric_list:

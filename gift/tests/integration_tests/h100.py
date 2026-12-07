@@ -67,7 +67,9 @@ def build_h100_tests_list() -> list[OverrideDefinitions]:
                     "--compile.enable",
                     "--parallelism.data_parallel_shard_degree 2",
                     "--parallelism.data_parallel_replicate_degree 2",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.context_parallel.degree 2",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                    "--model.config.blocks.dense.attention.inner_attention.type varlen",
                 ]
             ],
             "HSDP+CP+torch.compile+Float8",

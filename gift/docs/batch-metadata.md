@@ -69,8 +69,10 @@ on exceptions. Shape probes use the model/loss `metadata_probe` contexts.
 
 The decoder passes metadata through transformer blocks, MTP heads and MoE. Final
 hidden-z consumes explicit counts before final norm. Training and validation
-pass explicit metadata on the supported CP and PP paths. Direct callers can
-still use `pack_targets` where supported by the loss interface.
+pass explicit metadata on the supported CP and PP paths. Call language losses
+with `loss(pred, labels, batch_metadata=metadata)`. Ordinary CE reads its
+prepared token weights from `metadata.ce_weights` and passes the tensor to the
+loss kernel.
 
 Fully supervised HF text rows, including interleaved text, emit an int64 raw
 count equal to their input width. CP recursively splits sequence tensors in

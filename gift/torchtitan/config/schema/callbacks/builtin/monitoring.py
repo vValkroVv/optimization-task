@@ -15,7 +15,6 @@ class MonitoringCallbackConfig(CallbackConfig):
     requires: ClassVar[tuple[str, ...]] = ("sharding_backend",)
 
     log_interval: int = 100
-    debug_full_tensor: bool = False
     empty_cuda_cache_before_optimizer: bool = True
     sources: dict[str, MonitorSourceConfig] = field(default_factory=dict)
     store: MetricStoreConfig = field(default_factory=MetricStoreConfig)

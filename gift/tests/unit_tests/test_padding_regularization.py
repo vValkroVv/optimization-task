@@ -10,11 +10,12 @@ from torchtitan.config.schema.models.common.regularization import (
     HiddenZLoss,
     set_hidden_z_loss,
 )
-from torchtitan.models.common.final_hidden_z_loss import final_hidden_z_loss
+from torchtitan.models.common.aux_loss_math import final_hidden_z_loss
+from torchtitan.models.common.final_hidden_z_loss import attach_final_hidden_z_loss
 from torchtitan.models.common.regularization import attach_hidden_z_loss, hidden_z_loss
 
-from tests.utils import make_batch_metadata
-from torchtitan.protocols.batch import BatchMetadata
+from tests.utils import make_batch_metadata, make_hidden_z_metadata
+from torchtitan.protocols.batch import batch_metadata_scope, current_batch_metadata
 
 
 def _helper_masked_spec(coef, *, on="output"):
@@ -93,7 +94,9 @@ def test_empty_physical_mask_has_finite_zero_penalty_and_gradient(kind):
     result = (
         hidden_z_loss(hidden, coef=0.02, token_mask=mask)
         if kind == "hidden"
-        else final_hidden_z_loss(hidden, torch.zeros(2), coef=0.02, token_mask=mask)
+        else final_hidden_z_loss(
+            hidden, torch.zeros(2, dtype=torch.int64), coef=0.02, token_mask=mask
+        )
     )
     result.backward()
     assert result.item() == 0.0
@@ -102,10 +105,9 @@ def test_empty_physical_mask_has_finite_zero_penalty_and_gradient(kind):
 
 
 @pytest.mark.parametrize("on", ["input", "output"])
-def test_hook_masks_are_rebound_for_each_forward_and_checkpoint(on):
+def test_hooks_use_each_forward_mask_during_checkpoint_replay(on):
     from torch.utils.checkpoint import checkpoint
     from torchtitan.models.common.nn_modules import Linear
-    from torchtitan.models.common.regularization import bind_hidden_token_mask
 
     class Owner(torch.nn.Module):
         def __init__(self):
@@ -119,10 +121,10 @@ def test_hook_masks_are_rebound_for_each_forward_and_checkpoint(on):
             with torch.no_grad():
                 self.linear.weight.copy_(torch.eye(3))
             attach_hidden_z_loss(_helper_masked_spec(0.02, on=on), self.linear)
-            bind_hidden_token_mask(self)
 
         def forward(self, x, *, batch_metadata):
-            return self.linear(x)
+            with batch_metadata_scope(batch_metadata):
+                return self.linear(x)
 
     owner = Owner()
     hidden, physical = _inputs()
@@ -130,7 +132,7 @@ def test_hook_masks_are_rebound_for_each_forward_and_checkpoint(on):
     masks = [physical, ~physical]
     outputs = [
         checkpoint(
-            owner, x, batch_metadata=BatchMetadata(token_mask=mask), use_reentrant=False
+            owner, x, batch_metadata=make_hidden_z_metadata(mask), use_reentrant=False
         )
         for x, mask in zip(inputs, masks)
     ]
@@ -146,15 +148,12 @@ def test_hook_masks_are_rebound_for_each_forward_and_checkpoint(on):
     torch.testing.assert_close(evaluated.grad, torch.ones_like(hidden))
     owner.train()
     trained = hidden.clone().requires_grad_()
-    owner(trained, batch_metadata=BatchMetadata(token_mask=physical)).sum().backward()
+    owner(trained, batch_metadata=make_hidden_z_metadata(physical)).sum().backward()
     assert trained.grad[physical].gt(1).any()
 
 
 @pytest.mark.parametrize("on", ["input", "output"])
 def test_named_hook_context_prefers_metadata_mask(on):
-    from torchtitan.models.common.regularization import bind_hidden_token_mask
-    from torchtitan.protocols.batch import BatchMetadata
-
     class Owner(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -162,14 +161,14 @@ def test_named_hook_context_prefers_metadata_mask(on):
             with torch.no_grad():
                 self.linear.weight.copy_(torch.eye(3))
             attach_hidden_z_loss(_helper_masked_spec(0.02, on=on), self.linear)
-            bind_hidden_token_mask(self)
 
         def forward(self, value, *, batch_metadata):
-            return self.linear(value)
+            with batch_metadata_scope(batch_metadata):
+                return self.linear(value)
 
     model = Owner()
     hidden, physical = _inputs()
-    metadata = BatchMetadata(token_mask=physical)
+    metadata = make_hidden_z_metadata(physical)
     actual = hidden.clone().requires_grad_()
     model(
         actual,
@@ -178,7 +177,7 @@ def test_named_hook_context_prefers_metadata_mask(on):
     reference = hidden.clone().requires_grad_()
     (reference.sum() + _row_penalty(reference, physical)).backward()
     torch.testing.assert_close(actual.grad, reference.grad)
-    assert model.linear._hidden_token_mask is None
+    assert current_batch_metadata() is None
 
 
 def test_unmasked_reductions_keep_exact_reference_operations():
@@ -213,19 +212,10 @@ def test_invalid_capacity_rows_cannot_poison_masked_regularizer(kind):
     assert hidden.grad[~mask].count_nonzero() == 0
 
 
-def test_owner_mask_policy_is_known_before_config_attaches_its_hook():
-    from torchtitan.models.common.regularization import (
-        attach_hidden_z_loss,
-        bind_hidden_token_mask,
-    )
-
+def test_owner_input_hook_uses_explicit_metadata():
     spec = _helper_masked_spec(0.02, on="input")
 
     class Owner(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            bind_hidden_token_mask(self, own_spec=spec)
-
         def forward(self, x, *, batch_metadata):
             return x * 2
 
@@ -233,16 +223,15 @@ def test_owner_mask_policy_is_known_before_config_attaches_its_hook():
     attach_hidden_z_loss(spec, owner)
     hidden, mask = _inputs()
     hidden.requires_grad_()
-    owner(hidden, batch_metadata=BatchMetadata(token_mask=mask)).sum().backward()
+    owner(hidden, batch_metadata=make_hidden_z_metadata(mask)).sum().backward()
     reference = hidden.detach().clone().requires_grad_()
     (2 * reference.sum() + _row_penalty(reference, mask)).backward()
     torch.testing.assert_close(hidden.grad, reference.grad)
 
 
-def test_copied_pipeline_owner_binds_only_its_retained_modules():
+def test_copied_pipeline_stage_uses_metadata_in_retained_layers():
     from copy import deepcopy
     from torchtitan.models.common.nn_modules import Linear
-    from torchtitan.models.common.regularization import bind_hidden_token_mask
 
     class Owner(torch.nn.Module):
         def __init__(self):
@@ -262,60 +251,50 @@ def test_copied_pipeline_owner_binds_only_its_retained_modules():
                 with torch.no_grad():
                     layer.weight.copy_(torch.eye(3))
                 attach_hidden_z_loss(_helper_masked_spec(0.02), layer)
-            bind_hidden_token_mask(self)
 
         def forward(self, x, *, batch_metadata):
-            for layer in self.layers.values():
-                x = layer(x)
-            return x
+            with batch_metadata_scope(batch_metadata):
+                for layer in self.layers.values():
+                    x = layer(x)
+                return x
 
     original = Owner()
     stage = deepcopy(original)
     del stage.layers["0"]
     hidden, mask = _inputs()
     hidden.requires_grad_()
-    stage(hidden, batch_metadata=BatchMetadata(token_mask=mask)).sum().backward()
+    stage(hidden, batch_metadata=make_hidden_z_metadata(mask)).sum().backward()
     reference = hidden.detach().clone().requires_grad_()
     (reference.sum() + _row_penalty(reference, mask)).backward()
     torch.testing.assert_close(hidden.grad, reference.grad)
-    assert original.layers["1"]._hidden_token_mask is None
+    assert all(parameter.grad is None for parameter in original.parameters())
 
 
-def test_final_unmasked_policy_preserves_a_masked_generic_norm_hook():
-    from torchtitan.models.common.regularization import (
-        attach_hidden_z_loss,
-        bind_hidden_token_mask,
-    )
-    from torchtitan.models.common.final_hidden_z_loss import attach_final_hidden_z_loss
-
+def test_final_and_generic_norm_hooks_use_distinct_weights():
     class Owner(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.norm = torch.nn.Identity()
             attach_hidden_z_loss(_helper_masked_spec(0.02), self.norm)
             attach_final_hidden_z_loss(self.norm, coef=0.03)
-            self.norm.pre_shift_target_counts = torch.tensor([1, 2])
-            bind_hidden_token_mask(self)
 
         def forward(self, x, *, batch_metadata):
-            return self.norm(x)
+            with batch_metadata_scope(batch_metadata):
+                return self.norm(x)
 
     owner = Owner()
     hidden, mask = _inputs()
     hidden.requires_grad_()
+    counts = torch.tensor([1, 2])
     output = owner(
-        hidden,
-        batch_metadata=BatchMetadata(
-            token_mask=mask, pre_shift_target_counts=owner.norm.pre_shift_target_counts
-        ),
+        hidden, batch_metadata=make_hidden_z_metadata(mask, raw_counts=counts)
     )
     (output.sum() + owner.norm.final_hidden_z_loss_value).backward()
     reference = hidden.detach().clone().requires_grad_()
-    unmasked = (
-        (0.03 * reference.abs().logsumexp(-1).square() * mask).sum(-1)
-        / torch.tensor([1, 2])
+    final = (
+        (0.03 * reference.abs().logsumexp(-1).square() * mask).sum(-1) / counts
     ).mean()
-    expected = reference.sum() + _row_penalty(reference, mask) + unmasked
+    expected = reference.sum() + _row_penalty(reference, mask) + final
     expected.backward()
     torch.testing.assert_close(hidden.grad, reference.grad)
 
@@ -335,11 +314,11 @@ def test_qk_norm_mask_tracks_batch_and_sequence_axes(shape):
         reference.weight.copy_(norm.weight)
     physical = torch.zeros(batch, length, dtype=torch.bool)
     physical[0, 0] = True
-    norm._hidden_token_mask = physical
     values = torch.arange(batch * length * heads * dim).reshape(shape).float() / 10 + 1
     inputs = values.clone().requires_grad_()
     expected_inputs = values.clone().requires_grad_()
-    output = norm(inputs)
+    with batch_metadata_scope(make_hidden_z_metadata(physical)):
+        output = norm(inputs)
     expected_output = reference(expected_inputs)
     expected = expected_output.sum() + _row_penalty(expected_output, physical)
     output.sum().backward()
@@ -353,26 +332,26 @@ def test_qk_norm_mask_tracks_batch_and_sequence_axes(shape):
 def test_mtp_output_mask_keeps_its_leading_head_axis(consumer):
     import copy
     from tests.unit_tests.test_mtp import _make_tiny_decoder
-    from torchtitan.models.common.regularization import (
-        attach_hidden_z_loss,
-        bind_hidden_token_mask,
-    )
 
     torch.manual_seed(188)
     model = _make_tiny_decoder(1, n_layers=1)
     reference = copy.deepcopy(model)
     spec = _helper_masked_spec(0.02)
     attach_hidden_z_loss(spec, model if consumer == "decoder" else model.mtp)
-    bind_hidden_token_mask(model, own_spec=spec if consumer == "decoder" else None)
     tokens = torch.tensor([[1, 2, 3], [4, 5, 6]])
     physical = torch.tensor([[True, False, True], [False, True, False]])
+    metadata = make_batch_metadata(tokens)._replace(
+        token_mask=physical,
+        hidden_z_weights=make_hidden_z_metadata(physical).hidden_z_weights,
+    )
+    metadata = metadata._replace(mtp_heads=(metadata,))
     output = model(
         tokens,
-        batch_metadata=BatchMetadata(token_mask=physical),
+        batch_metadata=metadata,
     )
     expected_output = reference(
         tokens,
-        batch_metadata=BatchMetadata(token_mask=physical),
+        batch_metadata=metadata,
     )
     penalty_source = expected_output if consumer == "decoder" else expected_output[1:]
     penalty = _row_penalty(penalty_source.permute(1, 2, 0, 3), physical)

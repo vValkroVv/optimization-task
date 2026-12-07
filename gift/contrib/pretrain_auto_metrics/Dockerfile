@@ -99,7 +99,7 @@ RUN --mount=type=secret,id=gpqa_hf_token,uid=1000,gid=1000,mode=0400 \
         export HF_TOKEN="$(cat /run/secrets/gpqa_hf_token)" && \
         /home/user/lm_eval/bin/python /home/user/build_utils/lm_eval_prefetch.py \
             --python-bin /home/user/lm_eval/bin/python \
-            --tasks truthfulqa,agieval,piqa,triviaqa,mmlu,mmlu_pro,mmlu_redux_generative,hellaswag,gpqa,winogrande,supergpqa,arc_challenge,bbh,mmmlu'
+            --tasks truthfulqa,agieval,piqa,triviaqa,mmlu,mmlu_pro,mmlu_pro_nll,mmlu_redux_generative,hellaswag,gpqa,winogrande,supergpqa,arc_challenge,bbh,mmmlu'
 
 RUN --mount=type=secret,id=gpqa_hf_token,uid=1000,gid=1000,mode=0400 \
     bash -lc ' \
@@ -197,6 +197,20 @@ RUN --mount=type=secret,id=gpqa_hf_token,uid=1000,gid=1000,mode=0400 \
             --python-bin /home/user/lm_eval/bin/python \
             --tasks agieval_deepseek_card,evalplus_official,gpqa_diamond_cot_official,gpqa_main_cot_official,gpqa_extended_cot_official,supergpqa_cot,supergpqa_cot_official'
 
+RUN --mount=type=secret,id=gpqa_hf_token,uid=1000,gid=1000,mode=0400 \
+    bash -lc ' \
+        export HF_TOKEN="$(cat /run/secrets/gpqa_hf_token)" && \
+        /home/user/lm_eval/bin/python /home/user/build_utils/lm_eval_prefetch.py \
+            --python-bin /home/user/lm_eval/bin/python \
+            --tasks race_high,race_middle,commonsense_qa_cloze,social_iqa,boolq,lambada_openai'
+
+RUN --mount=type=secret,id=sage_hf_token,uid=1000,gid=1000,mode=0400 \
+    bash -lc ' \
+        export HF_TOKEN="$(cat /run/secrets/sage_hf_token)" && \
+        /home/user/lm_eval/bin/python /home/user/build_utils/lm_eval_prefetch.py \
+            --python-bin /home/user/lm_eval/bin/python \
+            --tasks ru_culture_code_nll,ru_culture_code_sber_nll,finance_ru_bench_nll,legal_ru,legal_en,ege'
+
 RUN rm -rf /home/user/lm-evaluation-harness
 
 RUN bash -lc '\
@@ -269,7 +283,7 @@ RUN cd /home/user/one-button-metrics && \
     /home/user/obm_env/bin/python -m obm.versions_cli check
 
 # new_obm: тот же OBM после рефакторинга, свой venv (constraints разошлись),
-# данные не пуллим второй раз — хардлинки на данные one-button-metrics ниже
+# общие данные переиспользуем через хардлинки и общий DVC-кэш ниже
 RUN /home/user/.local/bin/uv venv --python 3.10.19 /home/user/new_obm_env
 
 COPY --chown=user:user ./new_obm /home/user/new_obm
@@ -305,12 +319,20 @@ RUN --mount=type=secret,id=obm_s3_access_key,uid=1000,gid=1000,mode=0400 \
         /home/user/obm_env/bin/dvc remote modify --local remote-obm secret_access_key "$DVC_S3_SECRET_ACCESS_KEY" && \
         /home/user/obm_env/bin/dvc remote modify --local remote-obm jobs 8 && \
         /home/user/obm_env/bin/dvc pull && \
-        rm -rf /home/user/one-button-metrics/.dvc/cache /home/user/one-button-metrics/.dvc/config.local && \
+        cd /home/user/new_obm && \
+        cp /home/user/one-button-metrics/.dvc/config.local .dvc/config.local && \
+        /home/user/new_obm_env/bin/dvc config --local cache.dir /home/user/one-button-metrics/.dvc/cache && \
+        /home/user/new_obm_env/bin/dvc pull && \
+        rm -rf /home/user/one-button-metrics/.dvc/cache /home/user/one-button-metrics/.dvc/config.local \
+            /home/user/new_obm/.dvc/cache /home/user/new_obm/.dvc/config.local && \
         cd /home/user && \
         find one-button-metrics -name "*.dvc" -type f | while read -r ptr; do \
-            rel="${ptr#one-button-metrics/}"; rel="${rel%.dvc}"; \
-            mkdir -p "new_obm/$(dirname "$rel")" && \
-            cp -al "one-button-metrics/$rel" "new_obm/$(dirname "$rel")/" || exit 1; \
+            if cmp -s "$ptr" "new_obm/${ptr#one-button-metrics/}"; then \
+                rel="${ptr#one-button-metrics/}"; rel="${rel%.dvc}"; \
+                rm -rf "new_obm/$rel" && \
+                mkdir -p "new_obm/$(dirname "$rel")" && \
+                cp -al "one-button-metrics/$rel" "new_obm/$(dirname "$rel")/" || exit 1; \
+            fi; \
         done && \
         tar --zstd -cf obm.tar.zst one-button-metrics new_obm && \
         rm -rf one-button-metrics new_obm'
@@ -378,6 +400,7 @@ RUN set -eux; \
     gigavision_eval_version="${release_tag##*+gv.}"; \
     /home/user/lmms_eval/bin/python -m pip install \
         --extra-index-url https://gitlab.ai.cloud.ru/api/v4/projects/1859/packages/pypi/simple \
+        "filelock==3.29.0" \
         "lmms_eval[transformers]==${lmms_eval_version}" \
         "gigavision-eval[integrations]==${gigavision_eval_version}" \
     && /home/user/lmms_eval/bin/python -c "import lmms_eval; import transformers; import gigavision_eval.cli.main; import shooters.models.obm_proxy"
@@ -751,56 +774,14 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/home/user/.local/bin:${PATH}" \
     VIRTUAL_ENV="/home/user/sglang"
 
-COPY --chown=user:user ./build_utils/cuda-cu13-exclude-list.txt /tmp/excludes-cu13.txt
-
+# The nixl stub declares nixl-cu12 even when paired with its CUDA 13 backend.
 RUN uv venv --seed "$VIRTUAL_ENV" && \
-    uv pip install --excludes /tmp/excludes-cu13.txt "sglang[all]==0.5.14"
-
-RUN uv pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu129 \
-        torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0
-
-COPY --from=nccl_bundle --chown=user:user /home/user/nccl /home/user/nccl
-RUN NCCL_LIB_DIR="$("$VIRTUAL_ENV/bin/python" -c 'import nvidia.nccl; print(nvidia.nccl.__path__[0] + "/lib")')" && \
-    test -f "$NCCL_LIB_DIR/libnccl.so.2" && \
-    cp -a /home/user/nccl/lib/libnccl.so* "$NCCL_LIB_DIR/" && \
-    echo "NCCL from $(cat /home/user/nccl/nccl_version.txt)" && \
-    "$VIRTUAL_ENV/bin/python" -c "import ctypes, sys; v = ctypes.c_int(); ctypes.CDLL(sys.argv[1]).ncclGetVersion(ctypes.byref(v)); print('NCCL', v.value)" \
-        "$NCCL_LIB_DIR/libnccl.so.2"
-
-RUN uv pip install --force-reinstall --no-deps \
-        "https://github.com/sgl-project/whl/releases/download/v0.4.4/sglang_kernel-0.4.4+cu129-cp310-abi3-manylinux2014_$(uname -m).whl" && \
-    uv pip install --force-reinstall \
-        "https://github.com/sgl-project/whl/releases/download/v0.1.3/sgl_deep_gemm-0.1.3+cu129-py3-none-manylinux2014_$(uname -m).whl"
-
-RUN uv pip install --force-reinstall cuda-python==12.9.0 cuda-bindings==12.9.4
-
-RUN uv pip install --force-reinstall --no-deps \
-        flash-attn-4==4.0.0b15 torch-c-dlpack-ext==0.1.5 \
-        tilelang==0.1.8 z3-solver==4.15.4.0 ml-dtypes==0.5.4 \
-        quack-kernels==0.5.0 cuda-tile==1.3.0 \
-        nvidia-cutlass-dsl==4.5.2 nvidia-cutlass-dsl-libs-base==4.5.2
-
-ARG DEEPEP_COMMIT=9af0e0d0e74f3577af1979c9b9e1ac2cad0104ee
-ARG DEEPEP_BUILD_JOBS=3
-RUN curl --retry 3 --retry-delay 2 -fsSL -o /tmp/deepep.tar.gz \
-        "https://github.com/deepseek-ai/DeepEP/archive/${DEEPEP_COMMIT}.tar.gz" && \
-    mkdir -p /tmp/DeepEP /tmp/deepep_wheels && \
-    tar -xzf /tmp/deepep.tar.gz --strip-components=1 -C /tmp/DeepEP && \
-    cd /tmp/DeepEP && \
-    sed -i 's/#define NUM_CPU_TIMEOUT_SECS 100/#define NUM_CPU_TIMEOUT_SECS 1000/' csrc/kernels/configs.cuh && \
-    sed -i 's/#define NUM_TIMEOUT_CYCLES 200000000000ull/#define NUM_TIMEOUT_CYCLES 2000000000000ull/' csrc/kernels/configs.cuh && \
-    uv pip install wheel && \
-    TORCH_CUDA_ARCH_LIST="9.0" MAX_JOBS=${DEEPEP_BUILD_JOBS} \
-        "$VIRTUAL_ENV/bin/python" setup.py bdist_wheel -d /tmp/deepep_wheels && \
-    uv pip install /tmp/deepep_wheels/*.whl && \
-    rm -rf /tmp/DeepEP /tmp/deepep.tar.gz /tmp/deepep_wheels
-
-RUN uv pip install sglang-router==0.3.2 mooncake-transfer-engine==0.3.13.post1 nixl==1.4.1
-
-RUN "$VIRTUAL_ENV/bin/python" -c "import sglang" && \
-    "$VIRTUAL_ENV/bin/python" -c "import deep_ep" && \
-    uv pip list && \
-    "$VIRTUAL_ENV/bin/python" -c "import torch; print('TORCH', torch.__version__, torch.version.cuda)"
+    uv pip install --only-binary=:all: \
+        "sglang[all]==0.5.23" "cuda-toolkit[nvcc]==13.0.3.0" \
+        "https://download.pytorch.org/whl/cu130/torchvision-0.29.1%2Bcu130-cp312-cp312-manylinux_2_28_$(uname -m).whl" \
+        sglang-router==0.3.2 mooncake-transfer-engine==0.3.13.post1 nixl-cu13==1.4.1 && \
+    uv pip install --no-deps nixl==1.4.1 && \
+    uv pip install --no-deps --index-url https://flashinfer.ai/whl flashinfer-cubin==0.7.2
 
 
 FROM os_base AS sglang_router_bundle
@@ -1034,7 +1015,21 @@ USER user
 
 FROM final_common AS opensource
 
+# The benchmark stages and the custom SGLang fork still build against CUDA 12.9.
+# NVIDIA Container Toolkit looks for forward-compatibility libraries in /usr/local/cuda/compat.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cuda-compiler-13-0=13.0.3-1 cuda-libraries-dev-13-0=13.0.3-1 \
+        cuda-gdb-13-0 cuda-compat-13-0=580.196.11-1ubuntu1 && \
+    rm -rf /var/lib/apt/lists/* && \
+    update-alternatives --set cuda /usr/local/cuda-13.0
+USER user
+ENV CUDA_HOME=/usr/local/cuda-13.0 \
+    CUDA_VERSION=13.0.3 \
+    NVIDIA_REQUIRE_CUDA="cuda>=13.0 brand=tesla,driver>=570,driver<571 brand=nvidia,driver>=570,driver<571"
+
 COPY --from=sglang_opensource_bundle --chown=user:user /home/user/sglang /home/user/sglang
+RUN /home/user/sglang/bin/python -c "import torch, sglang; assert (sglang.__version__, torch.version.cuda) == ('0.5.23', '13.0')"
 WORKDIR /home/user/node_runner
 
 

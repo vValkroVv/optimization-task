@@ -22,7 +22,7 @@ from torchtitan.distributed.activation_checkpoint import (
     _apply_op_sac,
     _get_save_ops,
 )
-from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 from torchtitan.models.common.moe.router import TokenChoiceTopKRouter
 from torchtitan.models.common.nn_modules import Linear
 from torchtitan.ops.router import router_topk_indices
@@ -332,7 +332,7 @@ class CapacitySelection(nn.Module):
         self.group = group
 
     def forward(self, x, scores, ids):
-        keep = select_capacity_routes(
+        keep = local_capacity_keep_mask(
             scores, ids, num_experts=4, policy=self.policy, ep_group=self.group
         )
         return (x[:, None, :] * (scores * keep)[:, :, None]).sin().sum()

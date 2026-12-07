@@ -80,6 +80,7 @@ class ObmCacheScoresBuilder(CacheScoresBuilder):
         )
         self._cache_files = obm_cache_files(self._glob(f"{self.cache_subdir}/*"))
         self._metric_name_map = self._build_metric_name_map()
+        self._historical_keys: set[tuple[str]] = set()
         self._variants = self._build_variants()
         if self.run_files is not None:
             self._variants = [v for v in self._variants if v.stem in self._cache_files]
@@ -92,9 +93,11 @@ class ObmCacheScoresBuilder(CacheScoresBuilder):
         return list(self._cache_files.values())
 
     def covered_keys(self):
-        return {(stem,) for stem in self._cache_files} | {
-            (variant.key,) for variant in self._variants
-        }
+        return (
+            {(stem,) for stem in self._cache_files}
+            | {(variant.key,) for variant in self._variants}
+            | self._historical_keys
+        )
 
     def derived_fields(self, source_file: Path) -> dict:
         benchmark = Path(decoded_name(source_file)).stem
@@ -218,20 +221,36 @@ class ObmCacheScoresBuilder(CacheScoresBuilder):
 
     def _build_variants(self) -> list[FullKeyVariant]:
         all_metrics_path = self._all_metrics_path()
-        variants: list[FullKeyVariant] = []
+        latest_variants: dict[str, list[FullKeyVariant]] = {}
         if not all_metrics_path.is_file():
-            return variants
+            return []
         for entry in iter_jsonl(all_metrics_path):
             name = entry.get("name")
             if not name:
                 continue
+            variants: list[FullKeyVariant] = []
+            latest_variants[name] = variants
             metrics = ([entry["metric"]] if entry.get("metric") else []) + [
                 metric
                 for metric in entry.get("metrics") or []
                 if isinstance(metric, dict)
             ]
-            for metric in metrics:
+            metrics = [
+                result_metric
+                for metric in metrics
+                for result_metric in [metric, *metric.get("extra_metrics", [])]
+            ]
+            unique_metrics = {
+                metric["name"]: metric
+                for metric in metrics
+                if metric.get("name") is not None
+            }
+            for metric in unique_metrics.values():
                 metric_name, value = metric.get("name"), metric.get("value")
+                if metric_name is not None and (
+                    self.run_files is None or name in self._cache_files
+                ):
+                    self._historical_keys.add((f"{name}/{metric_name}",))
                 if metric_name is not None and isinstance(value, (int, float)):
                     # arxiv_math reports a macro mean across subsets, not a task mean.
                     if "accuracy_ci_95" in (metric.get("additional") or {}):
@@ -247,7 +266,9 @@ class ObmCacheScoresBuilder(CacheScoresBuilder):
                             self._comparison_identity(entry),
                         )
                     )
-        return variants
+        return [
+            variant for variants in latest_variants.values() for variant in variants
+        ]
 
     @staticmethod
     def _comparison_identity(entry: dict) -> dict:

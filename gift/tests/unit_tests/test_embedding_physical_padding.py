@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from torchtitan.components.batch import get_token_mask
 from torchtitan.config.schema.components.lora import FrozenConfig
 from torchtitan.config.schema.protocols.module import Normal
 from tests.unit_tests.config_parity import structural_dump
@@ -275,10 +276,7 @@ def test_mask_helper_requires_a_valid_physical_mask_only_when_needed():
     assert mask_embedding_output(hidden, None, required=False) is hidden
 
     assert mask_embedding_output(hidden, None, required=True) is hidden
-    with pytest.raises(ValueError, match="boolean dtype"):
-        mask_embedding_output(hidden, torch.ones(2, 3), required=True)
-    with pytest.raises(ValueError, match="shape must match"):
-        mask_embedding_output(hidden, torch.ones(2, 2, dtype=torch.bool), required=True)
-    with pytest.raises(ValueError, match="same device"):
-        meta_mask = torch.empty(2, 3, dtype=torch.bool, device="meta")
-        mask_embedding_output(hidden, meta_mask, required=True)
+    labels = torch.zeros(2, 3, dtype=torch.long)
+    for mask in (torch.ones(2, 3), torch.ones(2, 2, dtype=torch.bool)):
+        with pytest.raises(ValueError, match="bool tensor with the same shape"):
+            get_token_mask({"token_mask": mask}, labels=labels)

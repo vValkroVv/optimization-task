@@ -15,12 +15,15 @@ from torchtitan.config import (
 )
 from torchtitan.tools.utils import TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelDims
+from torchtitan.distributed.aux_loss import apply_expert_hidden_z_parallelism
+from torchtitan.distributed.mtp import configure_mtp_embeddings
 from torchtitan.distributed.activation_checkpoint import apply_ac
 from torchtitan.distributed.compile import apply_compile
 from torchtitan.distributed.context_parallel import apply_cp_to_forward
 from torchtitan.distributed.fsdp import apply_fsdp
 from torchtitan.distributed.full_dtensor import resolve_fsdp_mesh, validate_config
 from torchtitan.distributed.tensor_parallel import maybe_enable_async_tp
+from torchtitan.models.common.moe.sharding import apply_moe_cp
 from torchtitan.models.llama3.model import Llama3Model
 from torchtitan.tools.logging import logger
 
@@ -42,17 +45,19 @@ def parallelize_llama(
     NOTE: The passed-in model preferably should be on meta device. Otherwise,
     the model must fit on GPU or CPU memory.
     """
-    assert training.seq_len % parallel_dims.seq_len_divisor == 0, f"""
-        Sequence length {training.seq_len} must be divisible by the product of TP degree
-        ({parallel_dims.tp}) and 2 * CP degree ({parallel_dims.cp}).
-        """
+    apply_expert_hidden_z_parallelism(model, parallel_dims=parallel_dims)
 
     if parallelism.full_dtensor:
         validate_config(parallel_dims, model)
         model.parallelize(parallel_dims)
     else:
         if parallel_dims.cp_enabled:
-            apply_cp_to_forward(model, parallel_dims.get_mesh("cp"))
+            apply_cp_to_forward(
+                model,
+                parallel_dims.get_mesh("cp"),
+                config=parallelism.context_parallel,
+            )
+            apply_moe_cp(model, parallel_dims=parallel_dims)
         if parallel_dims.tp_enabled:
             model.parallelize(parallel_dims)
     if parallel_dims.tp_enabled:
@@ -60,6 +65,10 @@ def parallelize_llama(
 
     model_compile_enabled = (
         compile_config.enable and "model" in compile_config.components
+    )
+
+    configure_mtp_embeddings(
+        model, parallel_dims=parallel_dims, parallelism=parallelism
     )
 
     if ac_config.mode != "none":

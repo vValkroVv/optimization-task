@@ -8,6 +8,7 @@ from torchtitan.config.schema.callbacks.builtin.seq_length_warmup import (
 from torchtitan.callbacks.base import MutableState, Mutation, Mutator
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config import Configurable
+from torchtitan.models.common.decoder_blocks import Decoder
 
 
 class SeqLengthWarmup(Configurable, Mutator):
@@ -42,27 +43,6 @@ class SeqLengthWarmup(Configurable, Mutator):
         self.config = config
         self._reset_step_counters()
 
-    def fit_start(self, state: MutableState) -> None:
-        if state.trainer.parallel_dims.pp_enabled:
-            raise ValueError(
-                "SeqLengthWarmup does not support pipeline parallelism: "
-                "changing the sequence length between steps breaks pipeline "
-                "stage IO buffers."
-            )
-        divisor = state.trainer.parallel_dims.seq_len_divisor
-        max_seq_len = self._max_seq_len(state.trainer.config.training.seq_len)
-
-        if self.config.min_seq_len % divisor:
-            raise ValueError(
-                f"SeqLengthWarmup min_seq_len {self.config.min_seq_len} must be "
-                f"a multiple of the TP/CP sequence length divisor {divisor}."
-            )
-        if max_seq_len % divisor:
-            raise ValueError(
-                f"SeqLengthWarmup max sequence length {max_seq_len} must be "
-                f"a multiple of the TP/CP sequence length divisor {divisor}."
-            )
-
     def _max_seq_len(self, default_seq_len: int) -> int:
         if self.config.max_seq_len is None:
             return default_seq_len
@@ -87,10 +67,16 @@ class SeqLengthWarmup(Configurable, Mutator):
         if state.input_dict is None or state.labels is None:
             return
         trainer = state.trainer
+        dims = trainer.parallel_dims
+        seq_len_divisor = dims.seq_len_divisor
+        model_parts = getattr(trainer, "model_parts", ())
+        if model_parts and isinstance(model_parts[0], Decoder):
+            # Keep the existing warmup increments for contiguous Decoder shards.
+            seq_len_divisor = dims.tp * dims.cp
         seq_len = self.current_seq_len(
             step=state.step,
             default_seq_len=trainer.config.training.seq_len,
-            seq_len_divisor=trainer.parallel_dims.seq_len_divisor,
+            seq_len_divisor=seq_len_divisor,
         )
         state.input_dict, state.labels = self.truncate(
             seq_len, state.input_dict, state.labels
@@ -145,7 +131,9 @@ class SeqLengthWarmup(Configurable, Mutator):
             }
             labels = labels[:, :seq_len].clone()
             if cutoff_continues_document is not None:
-                labels[:, -1].masked_fill_(~cutoff_continues_document, IGNORE_INDEX)
+                labels[:, -1].masked_fill_(
+                    ~cutoff_continues_document.to(labels.device), IGNORE_INDEX
+                )
             if retained_source_counts is not None:
                 input_dict["pre_shift_target_counts"] = retained_source_counts
 

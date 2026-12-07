@@ -6,8 +6,6 @@ defaults.benchmark_config.judge_llm_config (аналог llm_judge_shooter в ob
 GigaMetric применяет его ко всем бенчам среза.
 """
 
-import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +19,18 @@ from node_runner.src.config_model import (
 from node_runner.src.metrics.evaluators.gigametric import GigaMetricJudgedEvaluator
 from sber_tests.test_support import judge_endpoints
 
+from sber_tests.test_support.helpers import write_gigametric_result as _write_result
+
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _local_runtime_paths(tmp_path, monkeypatch):
+    from node_runner.src.metrics.evaluators.gigametric import GigaMetricEvaluator
+
+    monkeypatch.setattr(GigaMetricEvaluator, "CONFIG_ROOT", tmp_path / "configs")
+    monkeypatch.setattr(GigaMetricEvaluator, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(GigaMetricEvaluator, "RUNTIME_ROOT", tmp_path / "pod/source")
 
 
 # ---------------------------------------------------------------------------
@@ -53,38 +62,6 @@ def hf_checkpoint(tmp_path: Path) -> Path:
     p = tmp_path / "ep1_ba100" / "artifacts" / "huggingface"
     p.mkdir(parents=True)
     return p
-
-
-@pytest.fixture(autouse=True)
-def _fake_validation_pam_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Фейковый ``validation.pam_export``, читающий state.json (как в тестах
-    GigaMetricEvaluator — gigametric доступен только в Docker-образе)."""
-    import types
-
-    def _get_pam_metrics(validation_id: str, base: Path) -> dict[str, float]:
-        state_file = Path(base) / validation_id / "state.json"
-        if not state_file.exists():
-            return {}
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        result: dict[str, float] = {}
-        for task in data.get("tasks", []):
-            if task.get("status") != "completed":
-                continue
-            mid = task.get("model_id")
-            bid = task.get("benchmark_id")
-            mname = task.get("primary_metric_name")
-            mval = task.get("primary_metric")
-            if mname is None or mval is None:
-                continue
-            result[f"gigametric/{mid}/{bid}/{mname}"] = mval
-        return result
-
-    fake_module = types.ModuleType("validation.pam_export")
-    fake_module.get_pam_metrics = _get_pam_metrics  # type: ignore[attr-defined]
-    fake_pkg = types.ModuleType("validation")
-    fake_pkg.pam_export = fake_module  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "validation", fake_pkg)
-    monkeypatch.setitem(sys.modules, "validation.pam_export", fake_module)
 
 
 # ---------------------------------------------------------------------------
@@ -172,25 +149,6 @@ def _build_evaluator(
         model_info=model_info,
     )
     return ev
-
-
-def _write_state(
-    base_dir: Path, validation_id: str, tasks: list[dict[str, Any]]
-) -> None:
-    run_dir = base_dir / validation_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "state.json").write_text(
-        json.dumps(
-            {
-                "validation_id": validation_id,
-                "validation_name": "test",
-                "config_hash": "sha256:test",
-                "status": "completed_passed",
-                "tasks": tasks,
-            }
-        ),
-        encoding="utf-8",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +415,35 @@ class TestGigaMetricJudgedRunOnModelName:
 
 
 class TestGigaMetricJudgedGetMetrics:
+    def test_incomplete_judge_result_keeps_other_benchmarks_and_judges(
+        self, artifacts_path, base_dir, hf_checkpoint, model_info
+    ):
+        cfg = _make_cfg(
+            base_dir, judges={"judge-a": ["bbh", "hle"], "judge-b": ["tau2"]}
+        )
+        ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
+        for judge, benchmarks in cfg.judges.items():
+            _write_result(
+                base_dir,
+                ev._judge_validation_id(judge),
+                [
+                    {
+                        "status": "completed",
+                        "model_id": "local",
+                        "benchmark_id": bench,
+                        "primary_metric_name": "score",
+                        "primary_metric": 0.5,
+                        "eval_errors": 55 if bench == "bbh" else 0,
+                    }
+                    for bench in benchmarks
+                ],
+            )
+
+        assert ev.get_metrics() == {
+            "gigametric/hle/score": 0.5,
+            "gigametric/tau2/score": 0.5,
+        }
+
     def test_merges_metrics_across_judge_runs(
         self, artifacts_path, base_dir, hf_checkpoint, model_info
     ):
@@ -465,7 +452,7 @@ class TestGigaMetricJudgedGetMetrics:
         )
         ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
 
-        _write_state(
+        _write_result(
             base_dir,
             f"{ev.validation_id}_judge_a",
             [
@@ -485,7 +472,7 @@ class TestGigaMetricJudgedGetMetrics:
                 },
             ],
         )
-        _write_state(
+        _write_result(
             base_dir,
             f"{ev.validation_id}_judge_b",
             [
@@ -512,7 +499,7 @@ class TestGigaMetricJudgedGetMetrics:
     ):
         cfg = _make_cfg(base_dir, judges={"judge-a": ["bbh"]}, local_model_id=None)
         ev = _build_evaluator(cfg, artifacts_path, hf_checkpoint, model_info)
-        _write_state(
+        _write_result(
             base_dir,
             f"{ev.validation_id}_judge_a",
             [

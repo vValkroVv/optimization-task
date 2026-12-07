@@ -240,6 +240,14 @@ def synthetic_fixture(args):
     return record, valid
 
 
+def replay_metadata(labels, counts, positions, depth):
+    from tests.utils import make_loss_metadata
+    from torchtitan.components.batch import shift_mtp_labels
+
+    targets = tuple(shift_mtp_labels(labels, h, positions) for h in range(1, depth + 1))
+    return make_loss_metadata(labels, counts=counts, mtp_targets=targets)._replace(positions=positions)
+
+
 def fixture(args, device):
     path = args.fixtures / f"{args.model}.pt" if args.fixtures else None
     if path:
@@ -251,11 +259,11 @@ def fixture(args, device):
         record, valid = resize_inputs(record, args.batch, args.seq, device)
     else:
         record, valid = synthetic_fixture(args)
-    from torchtitan.components.loss import MTPLoss
+    from torchtitan.components.batch import shift_mtp_labels
 
     main = record["labels"].to(device)
     pos = record["positions"].to(device)
-    shifted = MTPLoss._shift_labels(main, 1, pos)
+    shifted = shift_mtp_labels(main, 1, pos)
     y = torch.cat((main, shifted))
     valid_mtp = int(shifted.ne(IGNORE).sum())
     record["labels"], record["positions"] = main, pos
@@ -351,11 +359,6 @@ def kindulov_ce(donor, logits, targets, counts, cap):
 
 
 def ce_route(arm, targets, weights, counts, cap):
-    from torchtitan.components.loss import (
-        _ce_gradient_scales,
-        _sum_row_normalized_losses,
-    )
-
     batches = targets.size(0) // len(weights)
     scale = 1.0 / batches
     target_heads = targets.chunk(len(weights))
@@ -368,13 +371,16 @@ def ce_route(arm, targets, weights, counts, cap):
     if arm == "cuda":
         from torchtitan.ops.cuda_ce import cuda_ce
 
-        scales = _ce_gradient_scales(counts, scale, tuple(weights[1:]))
+        scales = torch.cat([
+            torch.full_like(k, scale * w, dtype=torch.float32) / k.clamp_min(1)
+            for k, w in zip(count_heads, weights, strict=True)
+        ])
 
         def consume(logits):
             consumed = logits.detach()
             row_losses = cuda_ce(consumed, targets, scales, cap)
             terms = [
-                _sum_row_normalized_losses(head_losses, head_counts)
+                (head_losses.sum(dim=-1) / head_counts.clamp_min(1)).sum()
                 for head_losses, head_counts in zip(
                     row_losses.chunk(len(weights)), count_heads, strict=True
                 )
@@ -392,7 +398,7 @@ def ce_route(arm, targets, weights, counts, cap):
         if arm == "baseline":
             values = logits if cap == 0 else softcap(logits, cap)
             terms = [
-                ce(x, y, k)
+                ce(x, y, weights=y.ne(IGNORE).float() / k.clamp_min(1).unsqueeze(-1))
                 for x, y, k in zip(
                     values.chunk(len(weights)), target_heads, count_heads, strict=True
                 )
@@ -554,7 +560,6 @@ def create_head_call(
     from torchtitan.config import CompileConfig
     from torchtitan.models.common.embeddings import token_debeddings
     from torchtitan.models.common.regularization import apply_softcap, hidden_z_loss
-    from torchtitan.protocols.batch import BatchMetadata
 
     token_debeddings.apply_softcap = (
         compiled_softcap() if arm == "baseline" and args.cap > 0 else apply_softcap
@@ -583,15 +588,17 @@ def create_head_call(
     if arm == "kindulov":
         donor = load_kindulov()
 
-        def donor_ce(logits, labels, counts):
-            return kindulov_ce(donor, logits, labels, counts, args.cap)
+        def donor_ce(logits, labels, *, weights):
+            terms = [donor(row, target, args.cap) * w.amax()
+                     for row, target, w in zip(logits, labels, weights, strict=True)]
+            return torch.stack(terms).sum()
 
         loss.fn = donor_ce
 
     if batch_metadata is None:
-        batch_metadata = BatchMetadata(
-            positions=record["positions"],
-            pre_shift_target_counts=record["pre_shift_target_counts"],
+        batch_metadata = replay_metadata(
+            record["labels"], record["pre_shift_target_counts"], record["positions"],
+            len(record["head_weights"]) - 1,
         )
 
     def call(reset=False):
@@ -603,7 +610,7 @@ def create_head_call(
             z.grad = None
             z_value = hidden_z_loss(z, coef=1.0e-7)
         value = loss(
-            h, record["labels"], batch_metadata=batch_metadata, document_aware_loss=True
+            h, record["labels"], batch_metadata=batch_metadata
         )
         if z is not None:
             torch.autograd.backward((value, z_value))

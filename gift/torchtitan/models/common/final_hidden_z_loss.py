@@ -3,10 +3,10 @@
 import torch
 from torch import nn
 
-from torchtitan.models.common.aux_loss_math import final_hidden_z_loss
+from torchtitan.models.common.aux_loss_math import hidden_z_loss
 from torchtitan.models.common.regularization import (
     declare_aux_loss,
-    hidden_token_mask,
+    resolve_hidden_batch_metadata,
 )
 from torchtitan.protocols.batch import BatchMetadata
 
@@ -44,23 +44,13 @@ def capture_final_hidden_z_loss(
     coef: float,
 ) -> None:
     """Capture the deferred penalty without binding batch tensors to the norm."""
-    counts = (
-        batch_metadata.pre_shift_target_counts
-        if batch_metadata is not None
-        else getattr(module, "pre_shift_target_counts", None)
-    )
-    token_mask = (
-        batch_metadata.token_mask
-        if batch_metadata is not None
-        else hidden_token_mask(module)
-    )
-    if counts is None:
-        raise ValueError("Final hidden z-loss requires raw pre-shift target counts")
-    if counts.shape != hidden.shape[:1]:
-        raise ValueError("Final hidden z-loss requires one raw count per input row")
-    module.final_hidden_z_loss_value = final_hidden_z_loss(
+    metadata = resolve_hidden_batch_metadata(batch_metadata)
+    weights = metadata.hidden_z_weights.final
+    if weights is None:
+        raise ValueError("Final hidden z-loss requires weights prepared with the batch")
+    module.final_hidden_z_loss_value = hidden_z_loss(
         hidden,
-        counts,
         coef=coef,
-        token_mask=token_mask,
+        token_mask=metadata.token_mask,
+        weights=weights,
     )

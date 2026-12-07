@@ -119,7 +119,6 @@ autometrics:
 
       validation_config:
         validation_name: pam_10b_math500
-        strategy: breadth_first
 
         storage:
           type: local
@@ -127,9 +126,9 @@ autometrics:
 
         scheduler:
           max_parallel_runs: auto
-          model_capacity_mode: tokens
+          model_capacity_mode: max_concurrency
           prewarm_environments: false
-          fail_fast: true
+          stop_after_first_failed_task: true
 
         defaults:
           llm_config:

@@ -21,8 +21,19 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
-from torchtitan.components.loss import ChunkedCELoss, cross_entropy_loss, MTPLoss
+from torchtitan.components.batch import shift_mtp_labels
+from torchtitan.components.loss import ChunkedCELoss, IGNORE_INDEX, MTPLoss
 from tests.utils import make_loss_metadata
+
+
+def _row_sum_ce(logits, labels):
+    per_token = nn.functional.cross_entropy(
+        logits.flatten(0, 1),
+        labels.flatten(),
+        reduction="none",
+        ignore_index=IGNORE_INDEX,
+    ).view_as(labels)
+    return (per_token.sum(-1) / labels.ne(IGNORE_INDEX).sum(-1).clamp_min(1)).sum()
 
 
 class _TiedHead(nn.Module):
@@ -64,7 +75,11 @@ class TestChunkedLossFSDP(DTensorTestBase):
             torch.randn(len(weights) + 1, 2, 4, 8, generator=generator)
             for _ in range(2)
         ]
-        labels = torch.randint(16, (2, 4), generator=generator)
+        labels = torch.randint(16, (2, 4), generator=generator).to(self.device_type)
+        future_targets = tuple(
+            shift_mtp_labels(labels, head) for head in range(1, len(weights) + 1)
+        )
+        metadata = make_loss_metadata(labels, mtp_targets=future_targets)
         # Match the reference's row sum when testing the SUM reduction policy.
         criterion.execution_scale = labels.shape[0]
         expected_inputs = []
@@ -72,15 +87,12 @@ class TestChunkedLossFSDP(DTensorTestBase):
             # detach: on CPU ``.to`` is a no-op and ``requires_grad_`` would
             # mutate the shared input, breaking the no-grad eval pass below
             value = value.to(self.device_type).detach().requires_grad_(True)
-            objective = cross_entropy_loss(
-                reference(value[0]),
-                labels.to(self.device_type),
-                (labels != -100).sum(dim=-1).to(self.device_type),
-            )
-            for k, weight in enumerate(weights, 1):
-                shifted = MTPLoss._shift_labels(labels, k).to(self.device_type)
-                objective = objective + weight * cross_entropy_loss(
-                    reference(value[k]), shifted, (shifted != -100).sum(dim=-1)
+            objective = _row_sum_ce(reference(value[0]), labels)
+            for k, (weight, target) in enumerate(
+                zip(weights, future_targets, strict=True), 1
+            ):
+                objective = objective + weight * _row_sum_ce(
+                    reference(value[k]), target
                 )
             objective.backward()
             expected_inputs.append(value.grad)
@@ -95,19 +107,12 @@ class TestChunkedLossFSDP(DTensorTestBase):
         ):
             for index, value in enumerate(inputs):
                 value = value.to(self.device_type)
-                target = labels.to(self.device_type)
                 value = value.detach().requires_grad_(True)
                 result = criterion(
                     value if weights else value[0],
-                    criterion.pack_targets(
-                        target, pre_shift_target_counts=(target != -100).sum(-1)
-                    ),
+                    labels,
                     sync_all_reduce=index == 1,
-                    batch_metadata=make_loss_metadata(
-                        criterion.pack_targets(
-                            target, pre_shift_target_counts=(target != -100).sum(-1)
-                        )
-                    ),
+                    batch_metadata=metadata,
                 )
                 result.backward()
                 observed.append(value.grad)
@@ -133,17 +138,10 @@ class TestChunkedLossFSDP(DTensorTestBase):
         saved_grad = sharded_weight.grad.clone()
         with torch.no_grad():
             hidden = inputs[0][0].to(self.device_type)
-            target = labels.to(self.device_type)
             result = criterion(
                 hidden,
-                criterion.pack_targets(
-                    target, pre_shift_target_counts=(target != -100).sum(-1)
-                ),
-                batch_metadata=make_loss_metadata(
-                    criterion.pack_targets(
-                        target, pre_shift_target_counts=(target != -100).sum(-1)
-                    )
-                ),
+                labels,
+                batch_metadata=make_loss_metadata(labels),
             )
         self.assertFalse(result.requires_grad)
         torch.testing.assert_close(sharded_weight.grad, saved_grad, rtol=0, atol=0)
@@ -184,24 +182,16 @@ class TestChunkedLossFSDP(DTensorTestBase):
         labels = torch.randint(16, (2, 4), generator=generator).to(self.device_type)
         criterion.execution_scale = labels.shape[0]
         ref_hidden = reference(tokens)
-        shifted = MTPLoss._shift_labels(labels, 1)
-        expected = cross_entropy_loss(
-            reference.head(ref_hidden[0]), labels, (labels != -100).sum(dim=-1)
-        ) + 0.3 * cross_entropy_loss(
-            reference.head(ref_hidden[1]), shifted, (shifted != -100).sum(dim=-1)
-        )
+        shifted = shift_mtp_labels(labels, 1)
+        expected = _row_sum_ce(
+            reference.head(ref_hidden[0]), labels
+        ) + 0.3 * _row_sum_ce(reference.head(ref_hidden[1]), shifted)
         expected.backward()
         result = criterion(
             model(tokens),
-            criterion.pack_targets(
-                labels, pre_shift_target_counts=(labels != -100).sum(-1)
-            ),
+            labels,
             sync_all_reduce=False,
-            batch_metadata=make_loss_metadata(
-                criterion.pack_targets(
-                    labels, pre_shift_target_counts=(labels != -100).sum(-1)
-                )
-            ),
+            batch_metadata=make_loss_metadata(labels, mtp_targets=(shifted,)),
         )
         result.backward()
         torch.testing.assert_close(

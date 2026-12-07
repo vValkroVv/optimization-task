@@ -237,3 +237,28 @@ def test_all_subject_configs_match_mcq_originals():
         assert cloze["description"] == mcq["description"].replace(
             "multiple choice ", ""
         ), target
+
+
+def test_nll_bytes_margin(abstract_algebra_task, monkeypatch):
+    task = abstract_algebra_task
+    monkeypatch.setitem(task._metric_fn_list, "nll_bytes_margin", lambda items: items)
+    cases = [
+        (["a", "éé", "日本", "dddd"], 1, [-0.6, -1.0, -1.4, -3.0]),
+        (["", "a", "éé", "日本"], 0, [-0.6, -1.0, -1.4, -3.0]),
+    ]
+    for choices, gold, lls in cases:
+        unc = [-0.5] * len(choices)
+        doc = {"question": "q", "choices": choices, "answer": gold}
+        got = task.process_results(doc, [(ll, False) for ll in lls + unc])
+        per_byte = [
+            ll / max(float(len(c.encode("utf-8"))), 1.0) for ll, c in zip(lls, choices)
+        ]
+        others = [x for i, x in enumerate(per_byte) if i != gold]
+        assert got["nll_bytes_margin"] == pytest.approx(
+            sum(others) / len(others) - per_byte[gold], abs=1e-9
+        )
+        assert got["nll_bytes_margin"] != pytest.approx(got["nll_bytes"], abs=1e-6)
+
+    doc = {"question": "q", "choices": ["a"], "answer": 0}
+    got = task.process_results(doc, [(-0.6, False), (-0.5, False)])
+    assert "nll_bytes_margin" not in got

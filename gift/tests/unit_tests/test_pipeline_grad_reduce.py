@@ -34,8 +34,9 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
+from tests.utils import make_loss_metadata
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import ChunkedCELoss, MTPLoss, cross_entropy_loss
-from tests.utils import build_mtp_loss_with_target_metadata
 from torchtitan.config import ParallelismConfig
 from torchtitan.distributed.fsdp import _build_shard_units
 from torchtitan.distributed.pipeline_grad_reduce import (
@@ -89,7 +90,7 @@ class _StageLayer(nn.Module):
             self.norm = nn.LayerNorm(DIM)
             self.lm_head = nn.Linear(DIM, DIM, bias=False)
 
-    def forward(self, x: Any) -> Any:
+    def forward(self, x: Any, *, batch_metadata=None) -> Any:
         out = self.linear(x)
         if hasattr(self, "norm"):
             return self.norm(out)
@@ -140,6 +141,15 @@ def _make_batch(dp_index: Any) -> Any:
     return torch.randn(NUM_MICROBATCHES * MICROBATCH_SIZE, 4, DIM, generator=g)
 
 
+def _row_sum_ce(logits, labels):
+    return (
+        cross_entropy_loss(
+            logits, labels, weights=make_loss_metadata(labels).ce_weights
+        )
+        * labels.shape[0]
+    )
+
+
 def _reference_grads(base_layers: Any, num_dp_ranks: Any) -> Any:
     """Pure-SUM grads of the unsharded model over all DP ranks' batches."""
     ref_layers = copy.deepcopy(base_layers)
@@ -148,9 +158,7 @@ def _reference_grads(base_layers: Any, num_dp_ranks: Any) -> Any:
         out = ref_model(_make_batch(dp_index))
         if hasattr(ref_layers[-1], "lm_head"):
             labels = torch.zeros(out.shape[:-1], dtype=torch.long)
-            cross_entropy_loss(
-                ref_layers[-1].lm_head(out), labels, (labels != -100).sum(dim=-1)
-            ).backward()
+            _row_sum_ce(ref_layers[-1].lm_head(out), labels).backward()
         else:
             _loss_fn(out, None).backward()
     return {
@@ -839,10 +847,10 @@ class TestPerMicrobatchGradReduceHSDP(_PipelineBuilder, DTensorTestBase):
             device=self.device_type,
             dtype=torch.long,
         )
-        if chunked_loss:
-            target = loss_fn.pack_targets(
-                target, pre_shift_target_counts=target.ne(-100).sum(-1)
-            )
+        target_mbs = list(target.split(MICROBATCH_SIZE))
+        loss_kwarg_mbs = [
+            {"batch_metadata": make_loss_metadata(piece)} for piece in target_mbs
+        ]
         # Two steps: catches counter/state bugs across schedule re-execution.
         for step in range(2):
             for mod in stage_mods.values():
@@ -854,7 +862,17 @@ class TestPerMicrobatchGradReduceHSDP(_PipelineBuilder, DTensorTestBase):
                 ) as rs,
                 patch.object(dist, "all_reduce", wraps=dist.all_reduce) as ar,
             ):
-                if pp_rank == 0:
+                if chunked_loss:
+                    if pp_rank == 0:
+                        schedule.step(
+                            arg_mbs=[(piece,) for piece in x.split(MICROBATCH_SIZE)],
+                            kwarg_mbs=loss_kwarg_mbs,
+                        )
+                    else:
+                        schedule.step(
+                            target_mbs=target_mbs, kwarg_mbs=loss_kwarg_mbs, losses=[]
+                        )
+                elif pp_rank == 0:
                     schedule.step(x)
                 else:
                     schedule.step(target=target, losses=[])
@@ -1041,8 +1059,8 @@ class TestPerMicrobatchGradReduceHSDP(_PipelineBuilder, DTensorTestBase):
 
 
 class _SharedHeadStage(_StageLayer):
-    def forward(self, inputs: Any) -> Any:
-        hidden = super().forward(inputs)
+    def forward(self, inputs: Any, *, batch_metadata=None) -> Any:
+        hidden = super().forward(inputs, batch_metadata=batch_metadata)
         return torch.stack([hidden, 0.7 * hidden]) if hasattr(self, "norm") else hidden
 
 
@@ -1260,9 +1278,7 @@ class TestSharedHeadAccumulation(_PipelineBuilder, DTensorTestBase):
         stages, stage_mods = self._build_stages(
             layers, mesh, mesh["pp"].get_group(), mesh["dp_replicate", "dp_shard"]
         )
-        loss_fn = build_mtp_loss_with_target_metadata(
-            MTPLoss.Config(num_chunks=2, loss_weights=[0.3])
-        )
+        loss_fn = MTPLoss.Config(num_chunks=2, loss_weights=[0.3]).build()
         if 3 in stage_mods:
             loss_fn.set_lm_head(stage_mods[3].lm_head)
         schedule = self._build_schedule(stages, loss_fn=loss_fn)
@@ -1284,15 +1300,8 @@ class TestSharedHeadAccumulation(_PipelineBuilder, DTensorTestBase):
                     shifted = torch.full_like(y, -100)
                     shifted[:, :-1] = y[:, 1:]
                     value = (
-                        cross_entropy_loss(
-                            reference[-1].lm_head(hidden[0]), y, (y != -100).sum(dim=-1)
-                        )
-                        + 0.3
-                        * cross_entropy_loss(
-                            reference[-1].lm_head(hidden[1]),
-                            shifted,
-                            (shifted != -100).sum(dim=-1),
-                        )
+                        _row_sum_ce(reference[-1].lm_head(hidden[0]), y)
+                        + 0.3 * _row_sum_ce(reference[-1].lm_head(hidden[1]), shifted)
                     ) / 64
                     value.backward()
             expected = {
@@ -1306,16 +1315,22 @@ class TestSharedHeadAccumulation(_PipelineBuilder, DTensorTestBase):
             loss_fn.reset_components()
             for accumulation, (x, y) in enumerate(batches):
                 loss_fn.is_last_accumulation_step = accumulation == 1
+                target_mbs = list(y.split(MICROBATCH_SIZE))
+                kwarg_mbs = [
+                    {
+                        "batch_metadata": make_loss_metadata(
+                            piece, mtp_targets=(shift_mtp_labels(piece, 1),)
+                        )
+                    }
+                    for piece in target_mbs
+                ]
                 if pp_rank == 0:
-                    schedule.step(x, loss_kwargs={})
-                else:
                     schedule.step(
-                        target=loss_fn.pack_targets(
-                            y, pre_shift_target_counts=y.ne(-100).sum(-1)
-                        ),
-                        losses=[],
-                        loss_kwargs={},
+                        arg_mbs=[(piece,) for piece in x.split(MICROBATCH_SIZE)],
+                        kwarg_mbs=kwarg_mbs,
                     )
+                else:
+                    schedule.step(target_mbs=target_mbs, losses=[], kwarg_mbs=kwarg_mbs)
             if self.device_type == "cuda":
                 torch.cuda.synchronize()
             failure = ""

@@ -6,6 +6,7 @@ from typing import TypeAlias
 
 from torchtitan.config.schema.callbacks.sources.data_source import DataSourceConfig
 from torchtitan.callbacks.base import ObserverState
+from torchtitan.callbacks.metrics.reducers import CP_SUM
 from torchtitan.callbacks.metrics.sample import Sample
 from torchtitan.config.schema.callbacks.metrics.sample import MetricConfig
 from torchtitan.callbacks.sources.base import MonitorSource
@@ -31,7 +32,7 @@ class DataSource(MonitorSource):
         - ``data/ignored_label_tokens``: labels == IGNORE_INDEX
         - ``data/ignored_label_ratio``: ignored / total label positions
         - ``data/microbatch_loss/{mean,max,min}``: spread of this step's
-          per-microbatch losses — a coarse bad-data-chunk detector
+          per-microbatch losses on the training scale, summed over CP shards
     """
 
     # pyrefly: ignore [bad-override]
@@ -99,7 +100,10 @@ class DataSource(MonitorSource):
                 "data/ignored_label_ratio", ignored / max(self.label_tokens, 1)
             )
         if self.microbatch_losses:
-            losses = torch.stack(self.microbatch_losses)
+            assert self.reducer is not None
+            losses = self.reducer.reduce_stage(
+                torch.stack(self.microbatch_losses), CP_SUM
+            )
             self._record_tag("data/microbatch_loss/mean", losses.mean())
             self._record_tag("data/microbatch_loss/max", losses.max())
             self._record_tag("data/microbatch_loss/min", losses.min())

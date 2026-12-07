@@ -1038,22 +1038,29 @@ class TestLmEvalEvaluator:
             (
                 {
                     "ifbench_32/0-shot/pass@8_prompt_level_loose_acc.all_responses": 0.75,
+                    "ifbench_32/0-shot/pass@16_prompt_level_loose_acc.all_responses": 0.875,
                     "ifbench_32/0-shot/pass@8_inst_level_loose_acc.all_responses": 0.5,
                     "ifbench_32/0-shot/pass@32_prompt_level_loose_acc.all_responses": 1.0,
                     "ifbench_32/1-shot/pass@8_prompt_level_loose_acc.all_responses": 0.5,
+                    "ifbench_32/1-shot/pass@16_prompt_level_loose_acc.all_responses": 0.75,
                     "ifbench_32/1-shot/pass@1_prompt_level_loose_acc.all_responses": 0.25,
                 },
                 {
-                    "ifbench_32/0-shot/mean_8": {
-                        "value": 0.75,
+                    "ifbench_32/0-shot/pass@8": 0.75,
+                    "ifbench_32/1-shot/pass@8": 0.5,
+                    "ifbench_32/1-shot/mean@8": 0.25,
+                    "ifbench_32/0-shot/pass@16": {
+                        "value": 0.875,
                         "submetrics": {
+                            "ifbench_32/0-shot/pass@8_prompt_level_loose_acc.all_responses": 0.75,
                             "ifbench_32/0-shot/pass@8_inst_level_loose_acc.all_responses": 0.5,
                             "ifbench_32/0-shot/pass@32_prompt_level_loose_acc.all_responses": 1.0,
                         },
                     },
-                    "ifbench_32/1-shot/mean_8": {
-                        "value": 0.5,
+                    "ifbench_32/1-shot/pass@16": {
+                        "value": 0.75,
                         "submetrics": {
+                            "ifbench_32/1-shot/pass@8_prompt_level_loose_acc.all_responses": 0.5,
                             "ifbench_32/1-shot/pass@1_prompt_level_loose_acc.all_responses": 0.25,
                         },
                     },

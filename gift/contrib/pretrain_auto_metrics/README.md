@@ -1,18 +1,19 @@
 # Pretrain Auto Metrics
 
 ### Установка
-```
+
+```bash
 git clone https://gitlab.ai.cloud.ru/gigallms/pretrain-auto-metrics.git --recursive
 ```
 
-```
+```bash
 git pull --recurse-submodules && git submodule update --init --recursive
 ```
 
 ### Ветки и релизы
 - MR идут в `dev`; `main` это последний релиз, его двигает ночной релиз.
 - Ночью на `dev` гоняются e2e, зелёная ночь ставит тег `vX.Y.Z`, двигает `main` и выкладывает код на Papaya.
-- `VERSION` и `images.json` пишет релиз, руками не правят.
+- Обычно `VERSION` и `images.json` обновляет релиз. В MR в `dev` можно закрепить [собранный в Cloud образ `custom`](./docs/CONTRIBUTING.md#релизы).
 
 Подробно: [CONTRIBUTING → Ветки и релизы](./docs/CONTRIBUTING.md#ветки-коммиты-mr), [карта CI/CD](./docs/ci_pipeline_map.md).
 
@@ -117,6 +118,9 @@ AutometricsJob(
 Дефолт на `autometrics`
 
 # Как собрать собственный конфиг или что означает каждый раздел в конфиге
+
+Ссылка на запуск Airflow берётся из переменной окружения `AF_DAG_URL` внутри PAM-контейнера. При запуске через job-submitter передавайте её через `extra_env={"AF_DAG_URL": "<URL запуска>"}`. Ссылка сохраняется в `data.af_dag_url` новой записи замера в `artifacts/jd_data.json` и отправляется в JD через `checkpoint_history` запроса `POST /ml_models/add_metrics`. При повторной отправке записи с тем же ID JD не обновляет её: ссылку нужно передать до первой отправки.
+
 ## 1. Блок общих данных, которые находятся вне раздела `autometrics`
 ```yaml
 run_name: run_name
@@ -1560,6 +1564,133 @@ SWE проверяет решения встроенным verifier’ом Harbo
 и `terminal-bench-2.1`. CI подготавливает исходники и данные до сборки
 Docker-образа. Версии записываются в `harbor_rli_version.txt`.
 
+### SWE-bench в PAM
+
+В конфиге PAM ключ `swe_bench` выбирает SWE-bench Verified, а
+`swe_bench_multilingual` — SWE-bench Multilingual. Добавляйте настройки в
+соответствующий блок `autometrics.evaluators` выбранного конфига модели.
+
+#### Запуск по умолчанию
+
+Оба бенчмарка запускаются в режиме `shared`. Агент вносит изменения в рабочую
+копию, затем verifier проверяет их в той же сессии.
+
+- PAM выбирает `backend: yt`. Чтобы выполнить задачу на RLI, задайте `backend: rli`.
+- Контейнерный `mini-swe-agent` использует `agents/mini_swe_agent/configs/mini.yaml`
+  с `MiniSweAgentExt`.
+- Harbor задаёт **250 шагов** и 600 секунд на команду агента. PAM по умолчанию
+  передаёт `max-tokens: 32768` на один ответ модели. Бюджеты можно переопределить
+  в конфиге запуска.
+
+```yaml
+autometrics:
+  evaluators:
+    swe_bench:
+      agent: mini-swe-agent
+```
+
+| Режим | Поддержка | Образы по умолчанию |
+| --- | --- | --- |
+| `shared` | Verified и Multilingual на RLI и YT | Verified — `1.0.2`, Multilingual — `37db108843a4-r2`. Агент и verifier в одной сессии. |
+| `separate` | Verified и Multilingual на RLI и YT | Те же версии, отдельная сессия verifier. |
+| `separate-sanitized` | Verified на RLI и YT. На YT — Mini-SWE-Agent | Агент — `agent-only-v2`, verifier — `1.0.2`. |
+
+Для YT PAM выбирает профиль `verified.yaml` или `multilingual.yaml` по
+бенчмарку из установленного Harbor. Манифест Verified содержит обе версии
+образов. Явный `yt-config` задаёт профиль для конкретного запуска.
+
+#### Профиль `swebench.yaml` вместо `mini.yaml`
+
+В блоке evaluator выберите контейнерный Mini-SWE-Agent и задайте
+`agent-kwargs.config_file`:
+
+```yaml
+autometrics:
+  evaluators:
+    swe_bench:
+      agent: mini-swe-agent
+      command-timeout: null
+      agent-kwargs:
+        config_file: agents/mini_swe_agent/configs/swebench.yaml
+```
+
+Для Multilingual поместите те же поля в `swe_bench_multilingual`.
+Путь считается от корня установленного `harbor_rli`. Профиль
+`swebench.yaml` использует инструкции upstream SWE-bench для Mini-SWE-Agent 2.3.0.
+Harbor по умолчанию задаёт 250 шагов в обоих профилях.
+
+С `command-timeout: null` PAM опускает поле при передаче конфигурации,
+и Harbor берёт таймаут из профиля — 60 секунд для `swebench.yaml`.
+Если параметр не задан в YAML, PAM по умолчанию передаёт
+`command-timeout: 600`. Числовое значение в блоке evaluator явно задаёт
+таймаут команды. Для возврата к `mini.yaml` уберите `config_file` или
+задайте `agents/mini_swe_agent/configs/mini.yaml`.
+
+#### Отдельная сессия verifier
+
+```yaml
+autometrics:
+  evaluators:
+    swe_bench:
+      backend: rli
+      benchmark-kwargs:
+        verifier-environment-mode: separate
+```
+
+Harbor собирает Git-патч `artifacts/model.patch`, открывает свежую сессию
+на том же образе задачи и передаёт туда патч. Verifier применяет его и
+запускает тесты. Для YT укажите `backend: yt`. Для Multilingual используйте
+тот же параметр режима в `swe_bench_multilingual`.
+
+#### Очищенный образ агента
+
+```yaml
+autometrics:
+  evaluators:
+    swe_bench:
+      backend: yt
+      agent: mini-swe-agent
+      benchmark-kwargs:
+        verifier-environment-mode: separate-sanitized
+```
+
+Harbor запускает агента в `agent-only-v2`, а verifier — в новом контейнере
+`1.0.2`. Сессии работают без прямого интернета. На YT Mini-SWE-Agent
+входит в образ агента. На RLI Harbor подключает его как отдельный харнесс.
+Чтобы использовать RLI, укажите `backend: rli`.
+
+При сборке `agent-only-v2` в `/testbed/.git` оставляют один коммит со снимком
+исходного дерева задачи. Очистка удаляет историю Git, установленные копии
+целевого пакета вне checkout, неотслеживаемые сборочные копии пакета и кэши
+pip, uv и conda. Из образа агента исключены тесты задачи (`/tests`),
+эталонное решение (`/solution`), архив `test_runtime.tar.zst` и каталог
+`build_wheels`. Harbor загружает тесты в отдельную среду verifier.
+
+По умолчанию Harbor переносит Git-патч. Для переноса изменённых файлов по
+SHA-256 укажите `sanitized-transfer-method: sha` в `benchmark-kwargs`.
+Для диагностики в отдельном YT verifier используйте `yt/verifier/` в
+каталоге trial.
+
+#### Подсказки в Multilingual
+
+По умолчанию `use-hints: true`, поэтому агент видит подсказки из датасета,
+если они есть в задаче. Для прогона без подсказок укажите:
+
+```yaml
+autometrics:
+  evaluators:
+    swe_bench_multilingual:
+      backend: yt
+      benchmark-kwargs:
+        verifier-environment-mode: separate
+        use-hints: false
+```
+
+`use-hints: false` работает с `shared` и `separate` на RLI и YT. Harbor
+удаляет раздел `Hints` из копии инструкции. Verifier получает исходные
+тестовые файлы. Для замеров с подсказками и без них используйте разные
+каталоги результатов. Для Verified значение `false` отклоняется.
+
 ## 22. Блок `evaluators.pier_rli`
 
 `pier_rli` запускает бенчмарки через Pier; по умолчанию используется `backend: yt`,
@@ -2010,3 +2141,11 @@ HiCache включается отдельно на prefill; ключ не мен
 Generation recorder передаёт заголовок в SGLang, но не включает его в ключ
 replay; записи без явного JSON-поля `routing_key` сохраняют совместимость.
 Для записей с явным JSON-ключом его нормализация меняет ключ replay.
+
+`checkpoint_info.af_dag_url` из `artifacts/jd_data.json` сохраняется при передаче истории в JD. Это ссылка на обучение, отдельная от ссылки `data.af_dag_url` конкретного замера.
+
+
+В сохранённом `jd_data.json` поле `checkpoint_info.training_pipeline_url`
+читается как `checkpoint_info.af_dag_url`; старые записи замеров
+`data.pipeline_url` также нормализуются при отправке. В новых записях используется
+`af_dag_url`, а ссылка текущего замера читается только из env `AF_DAG_URL`.

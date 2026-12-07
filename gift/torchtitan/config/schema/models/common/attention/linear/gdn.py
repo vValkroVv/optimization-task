@@ -1,5 +1,5 @@
 from dataclasses import field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from torchtitan.config.configurable import config, Derived
 from torchtitan.config.schema.models.common.attention.linear.const import (
@@ -14,9 +14,14 @@ from torchtitan.config.schema.models.common.norms.fused_gated_rmsnorm import (
 )
 from torchtitan.config.schema.models.common.validation import resolve_child
 
+if TYPE_CHECKING:
+    from torchtitan.config.cp_config import CPConfig
+    from torchtitan.config.validation import Issue
+
 
 @config(type="gdn")
 class GatedDeltaNetConfig(GatedDeltaAttentionConfig):
+    supports_context_parallel: ClassVar[bool] = True
     _owner_spec: ClassVar[str] = (
         "torchtitan.models.common.attention.linear.gdn:GatedDeltaNet"
     )
@@ -31,6 +36,13 @@ class GatedDeltaNetConfig(GatedDeltaAttentionConfig):
     # ba_proj packs (beta, decay-input a); z_proj gates the o_norm.
     ba_proj: Derived[LinearConfig] = None
     z_proj: Derived[LinearConfig] = None
+
+    def validate_context_parallel(self, cp: "CPConfig", *, path: str) -> list["Issue"]:
+        if cp.gdn_mode == "a2a":
+            return self._validate_cp_head_exchange(
+                cp, path=path, head_fields=("num_k_heads", "num_v_heads")
+            )
+        return []
 
     def _gating_projections(self) -> tuple[LinearConfig, ...]:
         assert self.ba_proj is not None

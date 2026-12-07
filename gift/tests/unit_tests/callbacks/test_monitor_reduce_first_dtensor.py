@@ -1,14 +1,4 @@
-"""Reduce-first metrics of an FSDP2 ``DTensor`` take the same path as GFSDP's.
-
-Before, a ``[reduce sum, stat]`` metric on a DTensor parameter was refused by
-``_guard_double_reduction`` in ``partial_stats`` mode (and, in ``full_tensor``
-mode, summed every copy of the gathered parameter), while the same metric on a
-GFSDP ragged parameter counted each copy once. Now both gather the parameter
-once and reduce it through ``ParallelReducer.reduce_counting_copies``;
-the counting itself is tested on simulated ranks in
-``test_monitor_sim_partial_stats``. This test pins the routing on a real
-DTensor, on one gloo rank.
-"""
+"""Reduce-first metrics count each copy of an FSDP2 parameter once."""
 
 import pytest
 import torch
@@ -52,7 +42,7 @@ def single_rank_gloo(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "mode", [DTensorMode.partial_stats, DTensorMode.full_tensor], ids=lambda m: m.value
+    "mode", [DTensorMode.partial_stats, DTensorMode.local], ids=lambda m: m.value
 )
 def test_dtensor_reduce_first_gathers_once_and_counts_copies_once(
     single_rank_gloo, monkeypatch, mode

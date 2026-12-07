@@ -21,7 +21,7 @@ from torchtitan.models.common.moe.dispatch import (
     dispatcher_for,
     LocalTokenDispatcher,
 )
-from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 from torchtitan.protocols.batch import BatchMetadata
 
 
@@ -49,12 +49,12 @@ def test_pad_high_score_cannot_displace_real_routes(branchless, strategy):
     ids = torch.tensor([[0], [1], [0], [1]])
     mask = torch.tensor([True, True, False, False])
     policy = _policy(branchless=branchless, strategy=strategy)
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores, ids, num_experts=2, policy=policy, token_mask=mask, max_num_tokens=4
     )
     assert keep.tolist() == [[True], [True], [False], [False]]
     if strategy == "fixed_capacity":
-        legacy = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+        legacy = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
         assert legacy.tolist() == [[False], [False], [True], [True]]
 
 
@@ -64,7 +64,7 @@ def test_capacity_formula_keeps_original_dense_token_count(branchless, strategy)
     # Dense T=6 gives quota 3; compacting to the three valid tokens gives only 1.
     scores = torch.tensor([[0.3], [0.2], [0.1], [0.9], [0.8], [0.7]])
     ids = torch.zeros(6, 1, dtype=torch.long)
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores,
         ids,
         num_experts=2,
@@ -97,7 +97,7 @@ def test_group_gate_reduces_only_eligible_counts(
         branchless_capacity_drop=branchless,
         drop_by_group_capacity=True,
     )
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores,
         ids,
         num_experts=4,
@@ -119,7 +119,7 @@ def test_empty_and_all_pad_still_enter_group_collective(
     monkeypatch.setattr(
         "torchtitan.models.common.moe.dispatch.capacity.funcol.all_reduce", collective
     )
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         torch.ones(num_tokens, 1),
         torch.zeros(num_tokens, 1, dtype=torch.long),
         num_experts=2,
@@ -139,7 +139,7 @@ def test_empty_and_all_pad_still_enter_group_collective(
 )
 def test_capacity_rejects_invalid_physical_mask(bad_mask):
     with pytest.raises(ValueError, match="boolean \\[tokens\\]"):
-        select_capacity_routes(
+        local_capacity_keep_mask(
             torch.ones(4, 1),
             torch.zeros(4, 1, dtype=torch.long),
             num_experts=2,
@@ -412,7 +412,7 @@ def test_compiled_capacity_selection_uses_physical_validity(branchless):
     policy = _policy(branchless=branchless)
 
     def select(scores, ids, mask):
-        return select_capacity_routes(
+        return local_capacity_keep_mask(
             scores, ids, num_experts=2, policy=policy, token_mask=mask
         )
 

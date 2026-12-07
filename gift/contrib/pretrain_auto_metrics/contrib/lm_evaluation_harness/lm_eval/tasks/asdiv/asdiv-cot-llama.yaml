@@ -4,53 +4,43 @@ doc_to_text: "Given the following problem, reason and give a final answer to the
 fewshot_config:
   sampler: first_n
   samples:
-  - question: There are 15 trees in the grove. Grove workers will plant trees in the
-      grove today. After they are done, there will be 21 trees. How many trees did
-      the grove workers plant today?
-    target: There are 15 trees originally. Then there were 21 trees after some more
-      were planted. So there must have been 21 - 15 = 6. The final answer is 6
-  - question: If there are 3 cars in the parking lot and 2 more cars arrive, how many
-      cars are in the parking lot?
-    target: There are originally 3 cars. 2 more cars arrive. 3 + 2 = 5. The final answer
-      is 5
-  - question: Leah had 32 chocolates and her sister had 42. If they ate 35, how many
-      pieces do they have left in total?
-    target: Originally, Leah had 32 chocolates. Her sister had 42. So in total they
-      had 32 + 42 = 74. After eating 35, they had 74 - 35 = 39. The final answer is 39
-  - question: Jason had 20 lollipops. He gave Denny some lollipops. Now Jason has 12
-      lollipops. How many lollipops did Jason give to Denny?
-    target: Jason started with 20 lollipops. Then he had 12 after giving some to Denny.
-      So he gave Denny 20 - 12 = 8. The final answer is 8
-  - question: Shawn has five toys. For Christmas, he got two toys each from his mom and
-      dad. How many toys does he have now?
-    target: Shawn started with 5 toys. If he got 2 toys each from his mom and dad,
-      then that is 4 more toys. 5 + 4 = 9. The final answer is 9
-  - question: There were nine computers in the server room. Five more computers were
-      installed each day, from monday to thursday. How many computers are now in the
-      server room?
-    target: There were originally 9 computers. For each of 4 days, 5 more computers
-      were added. So 5 * 4 = 20 computers were added. 9 + 20 is 29. The final answer is
+  - question: Sam has 7 marbles. He finds 5 more marbles. How many marbles does Sam
+      have now?
+    target: Sam had 7 marbles and found 5 more. 7 + 5 = 12. The final answer is 12
+  - question: A baker made 48 cookies and sold 19 of them. How many cookies are left?
+    target: The baker made 48 cookies and sold 19. 48 - 19 = 29. The final answer is
       29
-  - question: Michael had 58 golf balls. On tuesday, he lost 23 golf balls. On wednesday,
-      he lost 2 more. How many golf balls did he have at the end of wednesday?
-    target: Michael started with 58 golf balls. After losing 23 on tuesday, he had
-      58 - 23 = 35. After losing 2 more, he had 35 - 2 = 33 golf balls. The final answer
-      is 33
-  - question: Olivia has $23. She bought five bagels for $3 each. How much money does
-      she have left?
-    target: Olivia had 23 dollars. 5 bagels for 3 dollars each will be 5 x 3 = 15
-      dollars. So she has 23 - 15 dollars left. 23 - 15 is 8. The final answer is 8
+  - question: Each box holds 6 pencils. How many pencils are in 9 boxes?
+    target: There are 9 boxes with 6 pencils in each box. 9 * 6 = 54. The final answer
+      is 54
+  - question: Tom shares 36 stickers equally among 4 friends. How many stickers does
+      each friend get?
+    target: 36 stickers are shared equally among 4 friends. 36 / 4 = 9. The final answer
+      is 9
+  - question: A notebook costs $2.75 and a pen costs $1.50. How much do they cost together?
+    target: The notebook costs 2.75 dollars and the pen costs 1.50 dollars. 2.75 + 1.50
+      = 4.25. The final answer is 4.25
+  - question: Anna read 23 pages and Ben read 31 pages. Who read more pages?
+    target: Anna read 23 pages and Ben read 31 pages. 31 is more than 23, so Ben read
+      more. The final answer is Ben
+  - question: There are 8 red balloons and 5 blue balloons. How many more red balloons
+      than blue balloons are there?
+    target: There are 8 red balloons and 5 blue balloons. 8 - 5 = 3. The final answer
+      is 3
+  - question: Lisa had 15 apples. She bought 3 bags with 4 apples in each bag. How many
+      apples does she have now?
+    target: The 3 bags have 3 * 4 = 12 apples. Lisa had 15 apples, so now she has 15
+      + 12 = 27. The final answer is 27
 filter_list:
   - filter:
       - function: regex
         group_select: -1
-        regex_pattern: The final answer is ((-?[$0-9.,]{2,})|(-?[0-9]+))
+        regex_pattern: The final answer is (.*)
       - function: take_first
     name: strict-match
   - filter:
-      - function: regex
-        group_select: -1
-        regex_pattern: (-?[$0-9.,]{2,})|(-?[0-9]+)
+      - function: custom
+        filter_fn: !function utils.extract_flexible
       - function: take_first
     name: flexible-extract
 generation_kwargs:
@@ -66,18 +56,12 @@ generation_kwargs:
 tag:
   - chain_of_thought
 metadata:
-  version: 1.1
+  version: 2.0
+process_results: !function utils.process_results
 metric_list:
   - aggregation: mean
     higher_is_better: true
-    ignore_case: true
-    ignore_punctuation: false
     metric: exact_match
-    regexes_to_ignore:
-      - ','
-      - \$
-      - '(?s).*#### '
-      - \.$
 num_fewshot: 8
 output_type: generate_until
 repeats: 1

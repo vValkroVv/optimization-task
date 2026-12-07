@@ -2,6 +2,7 @@ from dataclasses import field
 from typing import ClassVar
 
 from torchtitan.config.configurable import config
+from torchtitan.config.schema.components.dataloader import DEFAULT_PAD_TOKEN_ID
 from torchtitan.config.schema.datasets.streaming.core.dataloader import (
     BaseStreamingDataLoaderConfig,
 )
@@ -50,7 +51,7 @@ class StreamingTextDataLoaderConfig(BaseStreamingDataLoaderConfig):
     sft_mode: bool = False
     packed_sft: bool = False
     """Reset positions at adjacent EOS/BOS document seams in stored-label SFT."""
-    pad_token_id: int = 0
+    pad_token_id: int = DEFAULT_PAD_TOKEN_ID
     padding_multiple: int = 1
     logical_batch_size: int | None = None
     """Collate and drop tails at this per-rank width, then emit microbatches."""
@@ -66,8 +67,8 @@ class StreamingTextDataLoaderConfig(BaseStreamingDataLoaderConfig):
             raise ValueError("logical_batch_size requires sft_mode=True")
         if self.padding_multiple <= 0:
             raise ValueError("padding_multiple must be positive")
-        if self.pad_token_id < 0:
-            raise ValueError("pad_token_id must be non-negative")
+        if type(self.pad_token_id) is not int or self.pad_token_id < 0:
+            raise ValueError("pad_token_id must be a non-negative integer")
         if self.packed_sft and not self.sft_mode:
             raise ValueError("packed_sft requires sft_mode=True")
         if self.sft_mode and not self.drop_last:

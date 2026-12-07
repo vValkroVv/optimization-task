@@ -15,10 +15,10 @@ callbacks:
         metrics:
           - name: abs_max
             pipeline: [{op: abs_max}]
-            reduce: {stages: [{group: dp, op: max}, {group: cp, op: max}]}
+            reduce: {group: loss, op: max}
           - name: finite_ratio
             pipeline: [{op: finite_ratio}]
-            reduce: {stages: [{group: dp, op: mean}, {group: cp, op: mean}]}
+            reduce: {group: loss, op: mean}
       optimizer:
         type: optimizer
         metrics:

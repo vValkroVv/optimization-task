@@ -14,7 +14,7 @@ from torch.distributed.tensor import DTensor, Replicate
 from torch.fx.traceback import annotate_fn
 from torch.utils._pytree import register_constant, register_pytree_node, tree_map
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import ParallelismConfig, TrainingConfig
 from torchtitan.tools.utils import TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelDims
 from torchtitan.distributed.context_parallel import apply_cp_to_forward
@@ -174,9 +174,15 @@ def get_transformer_block_buckets(model) -> list[list[str] | str]:
 def apply_cp_to_attention(
     model: nn.Module,
     parallel_dims: ParallelDims,
+    *,
+    parallelism: ParallelismConfig,
 ) -> None:
     """Wrap every inner attention in the model with CP logic."""
-    apply_cp_to_forward(model, parallel_dims.get_mesh("cp"))
+    apply_cp_to_forward(
+        model,
+        parallel_dims.get_mesh("cp"),
+        config=parallelism.context_parallel,
+    )
 
 
 def apply_simple_fsdp(

@@ -1,5 +1,6 @@
 """Write chunked LM-head gradients into the native GFSDP reduction buffer."""
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -40,12 +41,13 @@ def has_native_head_forward(
     if contract is None:
         return False
     wrapper, original, parallel_dims = contract
+    # In ordinary mode the wrapper resolves TP/EP only. CP token ownership
+    # is already reflected in each local input chunk and its prepared weights.
     return (
         forward is wrapper
         and getattr(original, "__func__", None) is head_type.forward
         and not parallel_dims.full_dtensor
         and (allow_tp or not parallel_dims.tp_enabled)
-        and not parallel_dims.cp_enabled
         and (allow_pp or not parallel_dims.pp_enabled)
     )
 
@@ -60,7 +62,7 @@ class DirectHeadDw:
         reduction_input: torch.Tensor,
         writer: HeadDwWriter,
         plans: list[_LtPlan | None],
-        chunks: list[torch.Tensor],
+        chunks: Sequence[torch.Tensor],
         *,
         defer_reduction: bool = False,
     ) -> None:
@@ -73,10 +75,8 @@ class DirectHeadDw:
         self.reduction_input = reduction_input
         self.writer = writer
         self.plans = plans
-        self.chunk_layouts = [
-            (chunk.shape, None if isinstance(chunk, DTensor) else chunk.data_ptr())
-            for chunk in chunks
-        ]
+        self.chunk_shapes = tuple(chunk.shape for chunk in chunks)
+        self.chunk_rows = tuple(chunk.numel() // slot.size(1) for chunk in chunks)
         self.defer_reduction = defer_reduction
         self.prior_grad = param.unsharded_accumulated_grad
         self.writes = 0
@@ -137,11 +137,10 @@ class DirectHeadDw:
     def linear(self, input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if self.writes >= len(self.plans):
             raise RuntimeError("The direct LM head received an unexpected input chunk")
-        shape, pointer = self.chunk_layouts[self.writes]
-        if input.shape != shape or (
-            pointer is not None and input.data_ptr() != pointer
-        ):
-            raise RuntimeError("The direct LM-head input changed after GEMM planning")
+        if input.shape != self.chunk_shapes[self.writes]:
+            raise RuntimeError(
+                "The direct LM-head input shape changed after GEMM planning"
+            )
         return _DirectHeadLinear.apply(input, weight, self)
 
     def write(self, grad: torch.Tensor, hidden: torch.Tensor) -> None:
@@ -160,6 +159,12 @@ class DirectHeadDw:
             or self.device_handle.current_stream() != stream
         ):
             raise RuntimeError("Unexpected GFSDP callback state for direct LM-head dW")
+        rows = self.chunk_rows[index]
+        if grad.shape != (rows, self.slot.size(0)) or hidden.shape != (
+            rows,
+            self.slot.size(1),
+        ):
+            raise RuntimeError("The direct LM-head operands do not match the GEMM plan")
         add = self.prior_grad is not None or index > 0
         if not add:
             if self.context.owner is not None:
@@ -275,31 +280,31 @@ class _DirectHeadLinear(torch.autograd.Function):
 
 
 def _has_chunk_layout(chunk: torch.Tensor, tp_mesh: "DeviceMesh | None") -> bool:
-    if tp_mesh is None:
-        return type(chunk) is torch.Tensor and chunk.is_contiguous()
-    if not isinstance(chunk, DTensor) or chunk.device_mesh != tp_mesh:
-        return False
     if any(type(size) is not int for size in chunk.shape):
         return False
+    if tp_mesh is None:
+        return type(chunk) is torch.Tensor and not chunk.is_neg()
+    if not isinstance(chunk, DTensor) or chunk.device_mesh != tp_mesh:
+        return False
     local = chunk._local_tensor
-    if not local.is_contiguous() or local.is_neg():
+    if local.is_neg():
         return False
     if chunk.placements == (Replicate(),):
         return local.shape == chunk.shape
     if chunk.placements == (Shard(1),):
-        batch, sequence, width = chunk.shape
+        batch, sequence, *head_and_width = chunk.shape
         world_size = tp_mesh.size()
         return sequence % world_size == 0 and local.shape == (
             batch,
             sequence // world_size,
-            width,
+            *head_and_width,
         )
     return False
 
 
 def select_direct_head_dw(
     head: torch.nn.Module,
-    chunks: list[torch.Tensor],
+    chunks: Sequence[torch.Tensor],
     *,
     observed: HeadHooks = ((), ()),
     allow_tp: bool = False,
@@ -437,10 +442,9 @@ def select_direct_head_dw(
     if not (0 < vocab <= max_gemm_dim and 0 < width <= max_gemm_dim) or any(
         chunk.dtype != torch.bfloat16
         or chunk.device != slot.device
-        or chunk.ndim != 3
+        or chunk.ndim not in (3, 4)
         or chunk.size(-1) != width
         or not 0 < chunk.numel() // width <= max_gemm_dim
-        or not chunk.requires_grad
         or not _has_chunk_layout(chunk, tp_mesh)
         for chunk in chunks
     ):

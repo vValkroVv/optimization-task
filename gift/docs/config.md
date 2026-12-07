@@ -52,6 +52,32 @@ Pretraining retains model-specific TP and CP support. Configuration validation
 checks mesh geometry and each model's attention, sequence parallelism, MTP, and
 expert constraints before launch.
 
+Decoder CP flattens token rows and gives each CP rank a contiguous interval.
+It pads the flattened stream as needed and keeps global document boundaries
+and the original row shape. For this layout, set `parallelism.context_parallel.load_balancer`
+to `null` (the default).
+
+The contiguous layout describes token ownership at the model boundary.
+`BatchMetadata.sequence_shard` records each rank's interval in the flattened
+token order. Attention adapters own their communication groups and intermediate
+placements, and restore the local token order on output.
+Runtime sharding code selects and installs the CP adapter for each attention
+family. The attention schema validates the supported modes. `attention_mode`
+selects the softmax transport, and `gdn_mode` selects the GDN transport.
+
+```yaml
+parallelism:
+  context_parallel:
+    degree: 2
+    attention_mode: a2a
+    gdn_mode: fla
+```
+
+In this example, packed softmax layers exchange token shards for head shards,
+while Gated DeltaNet layers exchange recurrent state. For a packed GDN-only
+decoder, the softmax default `attention_mode: sequence` also works. Packed
+softmax currently requires `a2a` or, for MLA, `a2a_ag`.
+
 Streaming SFT training and validation require
 `parallelism.tensor_parallel_degree: 1`,
 `parallelism.context_parallel_degree: 1`. Nondefault loss controls and physical

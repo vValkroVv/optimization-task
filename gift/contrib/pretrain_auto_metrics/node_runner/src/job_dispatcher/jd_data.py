@@ -4,10 +4,10 @@ import os
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Self
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, Field, ValidationError, model_validator
 
 from ..logger import Logger
 
@@ -26,6 +26,10 @@ class CheckpointHistoryInfoSchema(BaseModel):
     checkpoint_creation_type: str
     workspace: Optional[str] = None
     parent_id: Optional[UUID] = None
+    af_dag_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("af_dag_url", "training_pipeline_url"),
+    )
 
 
 class CheckpointHistoryRecordCreateSchema(BaseModel):
@@ -34,6 +38,19 @@ class CheckpointHistoryRecordCreateSchema(BaseModel):
     created_at: datetime
     data: Optional[dict[str, Any]] = None
     checkpoint_id: UUID
+
+    @model_validator(mode="after")
+    def normalize_af_dag_url(self) -> Self:
+        if (
+            self.action == CheckpointHistoryAction.autometrics
+            and self.data
+            and "pipeline_url" in self.data
+        ):
+            data = dict(self.data)
+            previous = data.pop("pipeline_url")
+            data.setdefault("af_dag_url", previous)
+            self.data = data
+        return self
 
 
 class CheckpointHistoryCreateSchema(BaseModel):
@@ -262,6 +279,7 @@ class JDData:
             if cls._find_run_record(history, run_uuid) is not None:
                 return
 
+            af_dag_url = os.environ.get("AF_DAG_URL")
             now = cls._utc_now()
             checkpoint_info = jd_data.get("checkpoint_info") or {}
             checkpoint_id = checkpoint_info.get("id")
@@ -286,6 +304,7 @@ class JDData:
                     checkpoint_id=checkpoint_id,
                     data={
                         "run_uuid": run_uuid,
+                        **({"af_dag_url": af_dag_url} if af_dag_url else {}),
                         "updated_at": now,
                         "checkpoint_path": str(checkpoint_path)
                         if checkpoint_path

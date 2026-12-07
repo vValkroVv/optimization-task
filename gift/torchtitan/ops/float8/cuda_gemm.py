@@ -325,6 +325,19 @@ class FP8Linear(nn.Linear, Module, DeclarativeOptimSpec):
             input, self.weight, residual, self._is_recompute, do_unpad_out
         )
 
+    def forward_output_slice(
+        self, inp: torch.Tensor | Float8BlockwiseQTensor, *, start: int, length: int
+    ) -> torch.Tensor:
+        """Project a contiguous range of output features."""
+        weight = self.weight.narrow(0, start, length)
+        return self._apply_gemm(
+            inp,
+            weight,
+            residual=None,
+            is_recompute=self._is_recompute,
+            do_unpad_out=True,
+        )
+
     def quantize_input(self, inp: torch.Tensor) -> Float8BlockwiseQTensor:
         """Quantize input outside the GEMM
 

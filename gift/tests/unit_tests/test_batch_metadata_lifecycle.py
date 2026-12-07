@@ -13,6 +13,7 @@ from torch.distributed.pipelining import ScheduleGPipe
 
 from tests.unit_tests.test_batch_metadata import _collate, _samples
 from torchtitan.components.aux_loss import AuxLossTracker
+from torchtitan.callbacks.base import CallbackHandler
 from torchtitan.components.batch import prepare_decoder_batch
 from torchtitan.components.loss import ChunkedCELoss
 from torchtitan.components.validate import Validator
@@ -44,7 +45,7 @@ class _TokenDecoder(Decoder):
         self._needs_token_labels_mask = False
         self.contexts = []
 
-    def forward(self, tokens, *, batch_metadata):
+    def forward(self, tokens, *, batch_metadata, attention_masks):
         assert batch_metadata is not None
         self.contexts.append(batch_metadata)
         return self.embedding(tokens)
@@ -97,6 +98,8 @@ def test_actual_train_validate_train_uses_each_raw_microbatch_context(
             parallelism=ParallelismConfig(),
         )
         trainer.gradient_accumulation_steps = 1
+        trainer._batch_pad_token_id = 0
+        trainer.callbacks = SimpleNamespace(handler=CallbackHandler([]))
         trainer.pp_schedule = schedule
         trainer.pp_has_first_stage = trainer.pp_has_last_stage = True
         inputs, labels = _collate(_samples()[:2])
@@ -107,6 +110,7 @@ def test_actual_train_validate_train_uses_each_raw_microbatch_context(
         validator.loss_fn = validator._builtin_loss = loss
         validator.dl_config = StreamingTextDataLoaderConfig(sft_mode=True)
         validator._sample_loss = True
+        validator._batch_pad_token_id = 0
         validator._validation_dataloader = [(inputs, labels)]
         validator.validation_context = torch.no_grad
         validator.seq_len, validator.local_batch_size = 8, 2
@@ -120,7 +124,8 @@ def test_actual_train_validate_train_uses_each_raw_microbatch_context(
             [reference],
             parallel_dims=dims,
             parallelism=ParallelismConfig(),
-            device=torch.device("cpu"),
+            needs_hidden_z_weights=False,
+            needs_final_hidden_z_weights=False,
             sft_mode=True,
         )
         reference_context = kwargs["batch_metadata"]
@@ -146,7 +151,7 @@ def test_actual_train_validate_train_uses_each_raw_microbatch_context(
                 torch.testing.assert_close(
                     parameter.grad, wanted.grad, rtol=2e-6, atol=2e-7
                 )
-            assert schedule._loss_kwarg_mbs is None
+            assert schedule._model_kwargs_for_loss is None
             if iteration:
                 break
             gradients = [parameter.grad.clone() for parameter in model.parameters()]
@@ -175,13 +180,15 @@ def test_actual_train_validate_train_uses_each_raw_microbatch_context(
             finally:
                 schedule._compute_loss = original
             assert model.training and loss._calls is calls
-            assert schedule._loss_kwarg_mbs is None and not loss._in_metadata_probe
+            assert schedule._model_kwargs_for_loss is None
+            assert not loss._in_metadata_probe
             for parameter, gradient in zip(model.parameters(), gradients, strict=True):
                 torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
+        counts = inputs["pre_shift_target_counts"]
+        row_weights = (labels != -100) / counts.clamp_min(1).unsqueeze(-1)
         assert {
-            tuple(context.pre_shift_target_counts.tolist())
-            for context in model.contexts
-        } == {(5,), (1,)}
+            tuple(context.ce_weights.flatten().tolist()) for context in model.contexts
+        } == {tuple(row.tolist()) for row in row_weights}
         assert all(context.token_mask.shape == (1, 8) for context in model.contexts)
     finally:
         dist.destroy_process_group()

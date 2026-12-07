@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from math import gcd
 from typing import TYPE_CHECKING
 
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
@@ -38,8 +39,8 @@ class ParallelDims:
     ep: int
     world_size: int
     full_dtensor: bool = False
-    # Cache by axis name(s); DeviceMesh equality is by identity, so reuse
-    # is required for ``mesh in spmd_meshes()`` checks.
+    context_parallel_attention_mode: str = "sequence"
+    # Cache by axis name(s); DeviceMesh equality is by identity.
     _single_axis_meshes: dict[str, DeviceMesh] = field(default_factory=dict)
     _multi_axis_meshes: dict[tuple[str, ...], DeviceMesh] = field(default_factory=dict)
     _world_mesh: DeviceMesh | None = None
@@ -53,12 +54,13 @@ class ParallelDims:
         return cls(
             dp_replicate=parallelism_config.data_parallel_replicate_degree,
             dp_shard=parallelism_config.data_parallel_shard_degree,
-            cp=parallelism_config.context_parallel_degree,
+            cp=parallelism_config.context_parallel.degree,
             tp=parallelism_config.tensor_parallel_degree,
             pp=parallelism_config.pipeline_parallel_degree,
             ep=parallelism_config.expert_parallel_degree,
             world_size=world_size,
             full_dtensor=parallelism_config.full_dtensor,
+            context_parallel_attention_mode=parallelism_config.context_parallel.attention_mode,
         )
 
     def __post_init__(self):
@@ -80,17 +82,29 @@ class ParallelDims:
             # Always keep fsdp mesh with real backend so fully_shard()
             # can apply MixedPrecisionPolicy even at degree 1.
             return True
-        if name == "dp_shard" and self.full_dtensor:
-            # Under full_dtensor ``dp_shard`` is the DP storage axis (no
-            # flattened ``fsdp``); keep alive at size 1 so ``fully_shard``
-            # can install MixedPrecisionPolicy and FSDP can discriminate
-            # the DP submesh on TP/DDP/PP-only.
-            return True
         if name == "efsdp":
             # We always keep the efsdp if EP is larger than 1 because we need
             # FSDP wrapping to help the MoE layers do mixed precision training.
             return True if self.ep > 1 else False
         return degree > 1
+
+    def _unflatten_mesh(
+        self,
+        mesh: DeviceMesh,
+        axis_names: tuple[str, ...],
+        axis_degrees: tuple[int, ...],
+        *,
+        axis: int | str = 0,
+    ) -> DeviceMesh:
+        """Create named axes, using fake backends for disabled axes."""
+        backend_override = {
+            name: "fake"
+            for name, degree in zip(axis_names, axis_degrees, strict=True)
+            if not self._mesh_exist(name, degree)
+        }
+        return mesh._unflatten(
+            axis, axis_degrees, axis_names, backend_override=backend_override
+        )
 
     def build_mesh(self) -> DeviceMesh:
         """
@@ -109,6 +123,7 @@ class ParallelDims:
                      ``dp_shard``, and ``cp`` degrees, as all of them parallelize the data,
                      essentially require the weight gradients reduction.
             dp_replicate: For DDP or HSDP replicate dimension.
+            dp_shard: The data-parallel shard axis within each DP replica.
             fsdp:    For FSDP dimension. This includes ``dp_shard`` and ``cp``. Note that
                      we always assume that when ``cp`` is used, FSDP is also applied to
                      utilize its weight all-gather and gradients reduce_scatter even if
@@ -117,12 +132,15 @@ class ParallelDims:
             tp:      Tensor Parallelism (TP).
             ep:      Expert Parallelism (EP).
             efsdp:   FSDP in the EP region.
+            expert_loss: Expert count and overload gate population for
+                     complete DP inputs across CP and EP.
 
         Note: Most dimensions above are created by unflattening the world mesh, except for
         loss and data, which are created by flattening other dimensions.
         This API performs the following unflatten operations from the world mesh:
 
             ["pp", "batch", "cp", "tp"]  # dataloading_mesh
+            ["pp", "dp_replicate", "dp_shard", "cp", "tp"]  # data_parallel_mesh
             ["pp", "dp_replicate", "fsdp", "tp"]  # dense_mesh
             ["pp", "dp_replicate", "efsdp", "ep"]  # sparse_mesh
 
@@ -133,28 +151,6 @@ class ParallelDims:
         when it is necessary. For now, we just let DeviceMesh create redundant process
         group and wait for DeviceMesh to fix the issue.
         """
-
-        def unflatten_mesh(
-            world_mesh: DeviceMesh,
-            dim_names: tuple[str, ...],
-            dim_degrees: tuple[int, ...],
-        ):
-            """Unflatten the world mesh to create the required mesh dimensions.
-
-            Uses fake backend for dimensions with degree 1 or for 'batch' dimension
-            to avoid unnecessary process group creation.
-            """
-            backend_override = {}
-            for name, degree in zip(dim_names, dim_degrees, strict=True):
-                if not self._mesh_exist(name, degree):
-                    backend_override[name] = "fake"
-
-            return world_mesh._unflatten(
-                0,
-                dim_degrees,
-                dim_names,
-                backend_override=backend_override,
-            )
 
         logger.info(
             f"Building device mesh with parallelism: "
@@ -169,36 +165,29 @@ class ParallelDims:
         self._world_mesh = init_device_mesh(
             device_type, (self.world_size,), mesh_dim_names=("world",)
         )
-        dataloading_mesh = unflatten_mesh(
+        dataloading_mesh = self._unflatten_mesh(
             self._world_mesh,
             ("pp", "batch", "cp", "tp"),
             (self.pp, batch, self.cp, self.tp),
         )
         loss_mesh = dataloading_mesh["batch", "cp"]._flatten("loss_mesh")
-        if self.full_dtensor:
-            # Under full_dtensor, ``dp_shard`` and ``cp`` cannot be folded
-            # together: activations carry a ``cp`` dimension, so parameters
-            # need a ``cp`` axis as well. ``fully_shard`` folds ``dp_shard``
-            # and ``cp`` internally at initialization time.
-            candidate_spmd_dense_axes = ["dp_replicate", "dp_shard", "cp", "tp"]
-            full_dense_mesh = unflatten_mesh(
-                self._world_mesh,
-                tuple(["pp"] + candidate_spmd_dense_axes),
-                (self.pp, self.dp_replicate, self.dp_shard, self.cp, self.tp),
-            )
-        else:
-            # Legacy path folds ``dp_shard`` and ``cp`` into ``fsdp``.
-            candidate_spmd_dense_axes = ["dp_replicate", "fsdp", "tp"]
-            full_dense_mesh = unflatten_mesh(
-                self._world_mesh,
-                ("pp", "dp_replicate", "fsdp", "tp"),
-                (self.pp, self.dp_replicate, fsdp, self.tp),
-            )
+        candidate_spmd_dense_axes = ["dp_replicate", "fsdp", "tp"]
+        full_dense_mesh = self._unflatten_mesh(
+            self._world_mesh,
+            ("pp", "dp_replicate", "fsdp", "tp"),
+            (self.pp, self.dp_replicate, fsdp, self.tp),
+        )
 
-        full_sparse_mesh = unflatten_mesh(
+        full_sparse_mesh = self._unflatten_mesh(
             self._world_mesh,
             ("pp", "dp_replicate", "efsdp", "ep"),
             (self.pp, self.dp_replicate, efsdp, self.ep),
+        )
+        data_parallel_mesh = self._unflatten_mesh(
+            dataloading_mesh,
+            ("dp_replicate", "dp_shard"),
+            (self.dp_replicate, self.dp_shard),
+            axis="batch",
         )
 
         self._global_meshes = {
@@ -206,6 +195,7 @@ class ParallelDims:
             "loss": loss_mesh,
             "dense": full_dense_mesh,
             "sparse": full_sparse_mesh,
+            "data_parallel": data_parallel_mesh,
         }
 
         self._single_axis_meshes = {
@@ -213,16 +203,13 @@ class ParallelDims:
             "batch": dataloading_mesh["batch"],
             "loss": loss_mesh,
             "dp_replicate": full_dense_mesh["dp_replicate"],
+            "dp_shard": data_parallel_mesh["dp_shard"],
             "cp": dataloading_mesh["cp"],
             "tp": dataloading_mesh["tp"],
             "ep": full_sparse_mesh["ep"],
             "efsdp": full_sparse_mesh["efsdp"],
+            "fsdp": full_dense_mesh["fsdp"],
         }
-        if self.full_dtensor:
-            self._single_axis_meshes["dp_shard"] = full_dense_mesh["dp_shard"]
-        else:
-            self._single_axis_meshes["fsdp"] = full_dense_mesh["fsdp"]
-
         self._validate_meshes()
 
         candidate_spmd_sparse_axes = ["dp_replicate", "efsdp", "ep"]
@@ -248,16 +235,13 @@ class ParallelDims:
             "batch": self.dp_replicate * self.dp_shard,
             "loss": self.dp_replicate * self.dp_shard * self.cp,
             "dp_replicate": self.dp_replicate,
+            "dp_shard": self.dp_shard,
             "cp": self.cp,
             "tp": self.tp,
             "ep": self.ep,
             "efsdp": self.dp_shard * self.cp * self.tp // self.ep,
+            "fsdp": self.dp_shard * self.cp,
         }
-        if self.full_dtensor:
-            expected_sizes["dp_shard"] = self.dp_shard
-        else:
-            expected_sizes["fsdp"] = self.dp_shard * self.cp
-
         for mesh_name, expected_size in expected_sizes.items():
             actual_size = self._single_axis_meshes[mesh_name].size()
             assert actual_size == expected_size, (
@@ -265,13 +249,35 @@ class ParallelDims:
                 f"expected {expected_size}, got {actual_size}"
             )
 
+    def _build_expert_loss_mesh(self) -> DeviceMesh:
+        """Group complete DP inputs for expert counts and overload gating."""
+        if self.tp_enabled:
+            raise ValueError("The expert_loss mesh requires tensor_parallel_degree=1")
+        # Group complete CP inputs and EP blocks within one DP replica and PP stage.
+        degree = self.cp * gcd(self.dp_shard, self.ep)
+        replica_size = self.dp_shard * self.cp
+        if degree == self.cp:
+            mesh = self._single_axis_meshes["cp"]
+        elif degree == self.ep:
+            mesh = self._single_axis_meshes["ep"]
+        elif degree == replica_size:
+            mesh = self._single_axis_meshes["fsdp"]
+        else:
+            mesh = self._unflatten_mesh(
+                self.world_mesh,
+                ("pp", "dp_replicate", "expert_loss_replicate", "expert_loss"),
+                (self.pp, self.dp_replicate, replica_size // degree, degree),
+            )["expert_loss"]
+        assert mesh.size() == degree, "Expert-loss mesh must cover the CP/EP population"
+        return mesh
+
     def get_optional_mesh(self, dims: str | list[str]) -> DeviceMesh | None:
         """Get a device mesh by dimension name(s), returning None if not enabled.
 
         Args:
             dims: Names of the mesh dimension. Valid options include:
-                 'pp', 'batch', 'loss', 'data', 'dp_replicate', 'fsdp',
-                 'cp', 'tp', 'ep', 'efsdp'.
+                 'pp', 'batch', 'loss', 'data', 'dp_replicate', 'dp_shard', 'fsdp',
+                 'cp', 'tp', 'ep', 'efsdp', 'expert_loss'.
 
         Returns:
             DeviceMesh for the requested dimension(s), or None if:
@@ -281,6 +287,9 @@ class ParallelDims:
             and 'efsdp' exists when ep > 1, even if their size is 1.
             Note: 'data' is created lazily on the first request, which is a
             collective across all ranks.
+            Note: 'expert_loss' exists for joint CP/EP with TP=1. First creation is
+            collective across all ranks. Training consumers request it before
+            PP stage splitting, and dispatcher monitoring requests it in fit_start.
 
         Raises:
             ValueError: If the requested dimension name(s) is not valid.
@@ -299,6 +308,14 @@ class ParallelDims:
             self._single_axis_meshes["data"] = self._global_meshes["dataloading"][
                 "batch", "cp", "tp"
             ]._flatten("data_mesh", backend_override="gloo")
+
+        if (
+            "expert_loss" in dims
+            and "expert_loss" not in self._single_axis_meshes
+            and self.cp > 1
+            and self.ep > 1
+        ):
+            self._single_axis_meshes["expert_loss"] = self._build_expert_loss_mesh()
 
         for mesh_name in dims:
             if mesh_name not in self._single_axis_meshes:
@@ -338,8 +355,8 @@ class ParallelDims:
 
         Args:
             dims: Names of the mesh dimension. Valid options include:
-                 'pp', 'batch', 'loss', 'data', 'dp_replicate', 'fsdp',
-                 'cp', 'tp', 'ep', 'efsdp'.
+                 'pp', 'batch', 'loss', 'data', 'dp_replicate', 'dp_shard', 'fsdp',
+                 'cp', 'tp', 'ep', 'efsdp', 'expert_loss'.
 
         Returns:
             DeviceMesh for the requested dimension(s).
@@ -389,33 +406,10 @@ class ParallelDims:
     def resolve_mesh(self, axes: Iterable[MeshAxisName | str]) -> DeviceMesh | None:
         """Resolve the device mesh for a set of mesh axis names.
 
-        Given the axes, query ``parallel_dims`` for the corresponding SPMD
-        mesh (dense or sparse).
-
-        ``axes`` is always a superset of the resolved mesh's axes: we always
-        specify every axis. Under full_dtensor the resolved mesh contains
-        every activated axis; under non-full_dtensor only ``tp`` and ``ep``
-        are kept (DP/CP stay out-of-band).
-
-        Returns ``None`` when no axis is enabled under non-``full_dtensor``.
-        Raises ``ValueError`` under ``full_dtensor`` if the resolved mesh is
-        not one of ``parallel_dims.spmd_meshes()``.
+        Only ``tp`` and ``ep`` are resolved here; DP/CP stay out-of-band.
+        Returns ``None`` when neither requested axis is enabled.
         """
-        axes_list = list(axes)
-        if not self.full_dtensor:
-            in_band = ("tp", "ep")
-            axes_list = [axis for axis in axes_list if axis in in_band]
-        mesh = self.get_activated_mesh(axes_list)
-        if mesh is None:
-            return None
-        assert mesh.mesh_dim_names is not None, "DeviceMesh must have named axes"
-        if self.full_dtensor and mesh not in self.spmd_meshes():
-            raise ValueError(
-                f"Resolved mesh {list(mesh.mesh_dim_names)} does not match any "
-                f"SPMD mesh. Valid meshes: "
-                f"{[list(m.mesh_dim_names or ()) for m in self.spmd_meshes()]}."
-            )
-        return mesh
+        return self.get_activated_mesh([axis for axis in axes if axis in ("tp", "ep")])
 
     def resolve_shared_mesh(
         self, placements: Iterable["NamedPlacement | None"]
@@ -429,7 +423,7 @@ class ParallelDims:
         placements).
 
         Returns ``None`` when every entry is ``None`` or when ``resolve_mesh``
-        filters every axis out (legacy non-``full_dtensor`` path); callers
+        filters every axis out; callers
         should treat this as a no-op for the corresponding boundary.
         """
         non_none = [p for p in placements if p is not None]
@@ -465,11 +459,8 @@ class ParallelDims:
             ... )
             >>> meshes = parallel_dims.get_all_one_dimensional_meshes()
             >>> print(meshes.keys())
-            dict_keys(['dp_replicate', 'fsdp', 'tp', 'batch', 'loss', 'efsdp'])
+            dict_keys(['batch', 'loss', 'dp_replicate', 'dp_shard', 'tp', 'efsdp', 'fsdp'])
 
-        Note:
-            Under ``full_dtensor=True`` the dense shard axis appears as
-            ``'dp_shard'`` instead of the pre-flattened ``'fsdp'``.
         """
         if not self._single_axis_meshes:
             self.build_mesh()
@@ -544,10 +535,7 @@ class ParallelDims:
 
     @property
     def seq_len_divisor(self):
-        # Sequence Parallel requires that seq_len be divisible by TP degree.
-        # https://github.com/pytorch/torchtitan/pull/640#discussion_r1849481001
-
-        # Context Parallel requires that seq_len be divisible by 2 * CP degree,
-        # when load balancing is enabled (by default).
-        # https://github.com/pytorch/pytorch/blob/4f62dcc/torch/distributed/tensor/experimental/_attention.py#L1246
-        return sequence_length_divisor(tp=self.tp, cp=self.cp)
+        # Head exchange uses contiguous shards; sequence CP retains paired chunks.
+        return sequence_length_divisor(
+            tp=self.tp, cp=self.cp, attention_mode=self.context_parallel_attention_mode
+        )

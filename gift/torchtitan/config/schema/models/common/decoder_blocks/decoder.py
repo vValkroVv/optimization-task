@@ -21,7 +21,6 @@ from dataclasses import field, fields
 from typing import ClassVar, TypeVar, overload
 
 from torchtitan.config.schema.models.common.regularization import validate_z_loss_coef
-from torchtitan.config.schema.distributed.parallelism import sequence_length_divisor
 from torchtitan.config.configurable import (
     config,
     Derived,
@@ -381,23 +380,18 @@ class DecoderConfig(BaseModelConfig):
         return configs[0]
 
     def sequence_length_divisor(self, parallelism) -> int:
-        return sequence_length_divisor(
-            tp=parallelism.tensor_parallel_degree,
-            cp=parallelism.context_parallel_degree,
-        )
+        # CP pads flattened rows; only TP constrains the original row width.
+        return parallelism.tensor_parallel_degree
 
     def validate_parallelism(self, parallelism):
         """Restrictions declared by the modules in the tree, for every model."""
-        from torchtitan.config.schema.models.common.attention.softmax.gqa import (
-            SoftmaxAttentionConfig,
-        )
         from torchtitan.config.schema.models.common.attention.softmax.kernels.base import (
             InnerAttentionConfig,
         )
         from torchtitan.config.validation import Issue
 
         issues = BaseModelConfig.validate_parallelism(self, parallelism)
-        modules = [module for _, module in iter_module_configs(self)]
+        modules = list(iter_module_configs(self))
 
         def name(module) -> str:
             return type_name_of(type(module)) or type(module).__name__
@@ -412,29 +406,46 @@ class DecoderConfig(BaseModelConfig):
                 "Tensor Parallel does not support",
                 {
                     name(m)
-                    for m in modules
+                    for _, m in modules
                     if not getattr(type(m), "supports_tensor_parallel", True)
                 },
             )
-        if parallelism.context_parallel_degree > 1:
-            unsupported = {
-                name(m)
-                for m in modules
-                if not isinstance(m, InnerAttentionConfig)
-                and not getattr(type(m), "supports_context_parallel", True)
-            }
-            for m in modules:
-                if isinstance(m, InnerAttentionConfig):
-                    if not m.supports_context_parallel:
-                        unsupported.add(name(m))
-                elif isinstance(m, SoftmaxAttentionConfig):
-                    allowed = type(m).context_parallel_kernels
-                    if allowed is not None and not isinstance(
-                        unwrap_frozen(m.inner_attention), allowed
+        cp = parallelism.context_parallel
+        if cp.degree > 1:
+            if cp.load_balancer is not None:
+                issues.append(
+                    Issue(
+                        path="parallelism.context_parallel.load_balancer",
+                        message="Decoder CP requires contiguous shards (load_balancer=null)",
+                    )
+                )
+            if parallelism.full_dtensor:
+                issues.append(
+                    Issue(
+                        path="parallelism.full_dtensor",
+                        message="Decoder CP requires local tensors",
+                    )
+                )
+            unsupported: set[str] = set()
+            attention_issues: dict[Issue, None] = {}
+            for path, m in modules:
+                if isinstance(m, BaseAttentionConfig):
+                    if (
+                        m.mask_type != MaskType.BLOCK_CAUSAL
+                        or m.attention_mask_kind != AttentionMaskKind.VARLEN
                     ):
-                        unsupported.add(f"{name(m)} with {name(m.inner_attention)}")
+                        unsupported.add(
+                            f"{name(m)} without BLOCK_CAUSAL/VARLEN CP boundaries"
+                        )
+                    for issue in m.validate_context_parallel(cp, path=f"model.{path}"):
+                        attention_issues[issue] = None
+                elif not isinstance(m, InnerAttentionConfig) and not getattr(
+                    type(m), "supports_context_parallel", True
+                ):
+                    unsupported.add(name(m))
+            issues.extend(attention_issues)
             report(
-                "parallelism.context_parallel_degree",
+                "parallelism.context_parallel.degree",
                 "Context Parallel does not support",
                 unsupported,
             )
@@ -471,16 +482,19 @@ class DecoderConfig(BaseModelConfig):
                         ),
                     )
                 )
-            if parallelism.context_parallel_degree > 1:
-                issues.append(
-                    Issue(
-                        path="parallelism.context_parallel_degree",
-                        message=(
-                            "MTP is incompatible with context parallelism: the MTP "
-                            "embedding shift runs along the (sharded) sequence dim."
-                        ),
-                    )
+
+        if (
+            parallelism.context_parallel.degree > 1
+            and not self.num_mtp
+            and parallelism.context_parallel.mtp_mode == "p2p"
+        ):
+            issues.append(
+                Issue(
+                    path="parallelism.context_parallel.mtp_mode",
+                    message="MTP p2p mode has no effect: the model contains no MTP",
+                    severity="warning",
                 )
+            )
         return issues
 
     def validate_hf_export(self, *, step: float | None = None):

@@ -10,6 +10,8 @@ from torch import nn
 from torchtitan.distributed import ParallelDims
 from torchtitan.models.common.regularization import (
     aux_loss_args,
+    get_hidden_z_weight_requirements,
+    needs_cp_full_token_mask,
     record_aux_loss,
     wire_aux_loss,
 )
@@ -41,6 +43,11 @@ class AuxLossTracker:
             for m in part.modules()
             if "final_hidden_z_loss" in getattr(m, "_aux_loss_kinds", ())
         ]
+        (
+            self.needs_hidden_z_weights,
+            self.needs_final_hidden_z_weights,
+        ) = get_hidden_z_weight_requirements(model_parts)
+        self.needs_cp_full_token_mask = needs_cp_full_token_mask(model_parts)
         self._parallel_dims = parallel_dims
         self._loss_fn = loss_fn
         # Declared, not discovered: see BaseLoss.declared_components.
@@ -114,14 +121,6 @@ class AuxLossTracker:
             state.execution_scale.fill_(scale)
         if self._loss_fn is not None:
             self._loss_fn.execution_scale = scale
-
-    @property
-    def needs_target_counts(self) -> bool:
-        return bool(self._final_hidden_modules)
-
-    def set_target_counts(self, counts: torch.Tensor) -> None:
-        for module in self._final_hidden_modules:
-            module.pre_shift_target_counts = counts
 
     def _loss_metrics(self) -> dict[str, float]:
         """Reduce the loss components together over the loss mesh.

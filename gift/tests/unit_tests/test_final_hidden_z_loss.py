@@ -2,6 +2,7 @@ from typing import Any
 import pytest
 import torch
 from typing import Never
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX
 from torchtitan.models.common.final_hidden_z_loss import (
     attach_final_hidden_z_loss,
@@ -28,19 +29,7 @@ def test_validator_pools_final_hidden_penalty_with_raw_counts(
         def __init__(self) -> None:
             super().__init__()
             self.norm = torch.nn.Identity()
-            from torchtitan.models.common.regularization import (
-                attach_hidden_z_loss,
-                bind_hidden_token_mask,
-            )
-            from torchtitan.config.schema.models.common.regularization import (
-                HiddenZLoss,
-            )
-
-            # Exercise inherited helpers without selecting a deferred training mode.
-            spec = HiddenZLoss(coef=0.7)
-            attach_hidden_z_loss(spec, self.norm)
             attach_final_hidden_z_loss(self.norm, coef=0.02, use_forward_hook=False)
-            bind_hidden_token_mask(self)
             self.norm.final_hidden_z_loss_value = None
 
         def forward(self, inputs: Any, *, batch_metadata: Any) -> Any:
@@ -95,7 +84,7 @@ def test_validator_pools_final_hidden_penalty_with_raw_counts(
     validator.parallelism = SimpleNamespace(full_dtensor=False)
     validator.loss_fn = loss
     validator.dl_config = StreamingTextDataLoaderConfig(sft_mode=True)
-    validator._sample_loss = True
+    validator._batch_pad_token_id = None
     validator._builtin_loss = loss
     validator._validation_dataloader = batches
     validator.validation_context = nullcontext
@@ -151,13 +140,13 @@ def test_final_hidden_penalty_is_added_once_to_main_scalar_and_gradient(
     loss.bind_final_hidden_z_loss(provider)
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
-        packed_targets = loss.pack_targets(
-            labels, pre_shift_target_counts=(labels != IGNORE_INDEX).sum(-1)
+        future_targets = tuple(
+            shift_mtp_labels(labels, head) for head in range(1, heads)
         )
         actual = loss(
             hidden,
-            packed_targets,
-            batch_metadata=make_loss_metadata(packed_targets),
+            labels,
+            batch_metadata=make_loss_metadata(labels, mtp_targets=future_targets),
         )
         main_reference = reference_hidden if heads == 1 else reference_hidden[0]
         expected_penalty = (
@@ -168,7 +157,7 @@ def test_final_hidden_penalty_is_added_once_to_main_scalar_and_gradient(
         for index, weight in enumerate(
             [1.0] + ([] if mtp_weights is None else mtp_weights)
         ):
-            targets = labels if index == 0 else MTPLoss._shift_labels(labels, index)
+            targets = (labels, *future_targets)[index]
             logits = reference_head(
                 reference_hidden if heads == 1 else reference_hidden[index]
             )

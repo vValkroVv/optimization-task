@@ -57,7 +57,7 @@ def _assert_inference_metadata(observed, expected_lengths):
         assert metadata.positions is None
         assert metadata.token_mask is None
         assert metadata.token_labels_mask is None
-        assert metadata.pre_shift_target_counts is None
+        assert metadata.ce_weights is None
         assert metadata.input_horizon_mask is None
         assert metadata.mtp_heads == ()
 

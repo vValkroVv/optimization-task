@@ -199,16 +199,25 @@ class LinearAttnQKV(Module, IOptimSpecProvider):
         self.qkv_proj = config.qkv_proj.build()
         self.qkv_conv1d = config.conv.build()
 
-    def forward(
-        self, x: torch.Tensor, cu_seqlens: torch.Tensor | None = None
+    def convolve(
+        self, *args, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from torchtitan.models.common.attention.linear.fla_custom_ops import (
             qkv_conv1d_unpack_op,
         )
 
+        return qkv_conv1d_unpack_op(*args, **kwargs)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        *,
+        cu_seqlens_cpu: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         qkv = self.qkv_proj(x)
         # q, k: [.., L, num_k_heads, head_k_dim]; v: [.., L, num_v_heads, head_v_dim].
-        q, k, v = qkv_conv1d_unpack_op(
+        q, k, v = self.convolve(
             qkv,
             self.qkv_conv1d.weight,
             self.num_k_heads,
@@ -218,5 +227,6 @@ class LinearAttnQKV(Module, IOptimSpecProvider):
             cu_seqlens,
             self.normalize_qk,
             self.eps,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
         return q, k, v

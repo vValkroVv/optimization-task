@@ -10,6 +10,7 @@ import pytest
 import torch
 from streaming.base import MDSWriter
 
+from tests.utils import make_loss_metadata
 from torchtitan.config.schema.datasets.streaming.text.configs import (
     StreamingTextDatasetConfig,
     TextStreamConfig,
@@ -214,18 +215,14 @@ def test_collated_full_batch_and_microbatches_have_equal_loss_and_gradients(tmp_
     total = torch.zeros(())
     loss.execution_scale = 1 / 6
     for inputs, labels in _loader(tmp_path):
-        targets = loss.pack_targets(
-            labels, pre_shift_target_counts=inputs["pre_shift_target_counts"]
-        )
-        value = loss(model(inputs["input"]), targets)
+        metadata = make_loss_metadata(labels, counts=inputs["pre_shift_target_counts"])
+        value = loss(model(inputs["input"]), labels, batch_metadata=metadata)
         total += value.detach()
         value.backward()
     inputs, labels = next(iter(_loader(tmp_path, microbatch=6)))
-    targets = loss.pack_targets(
-        labels, pre_shift_target_counts=inputs["pre_shift_target_counts"]
-    )
+    metadata = make_loss_metadata(labels, counts=inputs["pre_shift_target_counts"])
     loss.execution_scale = 1.0
-    expected = loss(reference(inputs["input"]), targets)
+    expected = loss(reference(inputs["input"]), labels, batch_metadata=metadata)
     expected.backward()
     torch.testing.assert_close(total, expected)
     for actual, expected_parameter in zip(

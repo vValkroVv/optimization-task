@@ -1,21 +1,23 @@
 """Microbatch-normalized hidden objectives and independent padding controls (CPU)."""
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from tests.utils import make_hidden_z_metadata, make_loss_metadata
 from torchtitan.config.schema.models.common.regularization import HiddenZLoss
-from torchtitan.models.common.final_hidden_z_loss import final_hidden_z_loss
+from torchtitan.distributed import aux_loss as distributed_aux_loss
+from torchtitan.models.common.aux_loss_math import final_hidden_z_loss
 from torchtitan.models.common.regularization import (
     attach_hidden_z_loss,
-    bind_hidden_token_mask,
     hidden_loss_chunk,
     hidden_z_loss,
     wire_aux_loss,
 )
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import batch_metadata_scope, current_batch_metadata
 
 
 def _population():
@@ -120,10 +122,10 @@ def test_canonical_padding_hook_uses_rows_once_with_checkpoint_and_restores_cont
                 HiddenZLoss(coef=0.03, on=on, abs_zero_grad=abs_zero_grad),
                 self.linear,
             )
-            bind_hidden_token_mask(self)
 
         def forward(self, value, *, batch_metadata):
-            return self.linear(value)
+            with batch_metadata_scope(batch_metadata):
+                return self.linear(value)
 
     model = Owner()
     tracker = wire_aux_loss(model, device=torch.device("cpu"))
@@ -133,9 +135,7 @@ def test_canonical_padding_hook_uses_rows_once_with_checkpoint_and_restores_cont
     actual = values.clone().requires_grad_()
     for part, selection in zip(actual.split((1, 3)), mask.split((1, 3))):
         tracker.execution_scale.fill_(part.shape[0] / values.shape[0])
-        metadata = BatchMetadata(
-            token_mask=selection,
-        )
+        metadata = make_hidden_z_metadata(selection)
         checkpoint(
             model, part, batch_metadata=metadata, use_reentrant=False
         ).sum().backward()
@@ -152,7 +152,7 @@ def test_canonical_padding_hook_uses_rows_once_with_checkpoint_and_restores_cont
         )
     ).backward()
     torch.testing.assert_close(actual.grad, expected.grad)
-    assert model.linear._hidden_token_mask is None
+    assert current_batch_metadata() is None
     torch.testing.assert_close(
         tracker.totals.sum(),
         _oracle(
@@ -184,20 +184,17 @@ def test_actual_head_hook_chunk_context_matches_full_invocation(
     )
     values, mask = _population()
     values[0, 0, 0] = 0
-    metadata = BatchMetadata(
-        token_mask=mask,
-    )
+    metadata = make_hidden_z_metadata(mask)
     actual_input = values.clone().requires_grad_()
     outputs = []
     start = 0
     for part in torch.chunk(actual_input, chunks, dim=1):
         end = start + part.shape[1]
         with hidden_loss_chunk(
-            model,
             token_start=start,
             token_end=end,
-            batch_metadata=metadata,
-            row_token_counts=mask.sum(-1),
+            weights=metadata.hidden_z_weights.intermediate,
+            token_mask=metadata.token_mask,
         ):
             output = model(part)
             output.sum().backward()
@@ -229,21 +226,22 @@ def test_actual_head_hook_chunk_context_matches_full_invocation(
 
 
 def test_chunk_context_restores_exact_state_on_exception():
-    module = torch.nn.Identity()
-    attach_hidden_z_loss(HiddenZLoss(coef=0.03), module)
-    module._hidden_token_mask = torch.tensor([[True]])
-    before = dict(module.__dict__)
-    with pytest.raises(RuntimeError, match="consumer failed"):
-        with hidden_loss_chunk(
-            module,
-            token_start=0,
-            token_end=1,
-            batch_metadata=BatchMetadata(token_mask=torch.ones(1, 1, dtype=torch.bool)),
-            row_token_counts=torch.ones(1, dtype=torch.int64),
-        ):
-            raise RuntimeError("consumer failed")
-    assert module.__dict__.keys() == before.keys()
-    assert all(module.__dict__[key] is value for key, value in before.items())
+    mask = torch.tensor([[True, True, False]])
+    metadata = make_hidden_z_metadata(mask)
+    weights = metadata.hidden_z_weights.intermediate
+    with batch_metadata_scope(metadata):
+        with pytest.raises(RuntimeError, match="consumer failed"):
+            with hidden_loss_chunk(
+                token_start=1, token_end=3, weights=weights, token_mask=mask
+            ):
+                chunk = current_batch_metadata()
+                torch.testing.assert_close(chunk.token_mask, mask[:, 1:])
+                torch.testing.assert_close(
+                    chunk.hidden_z_weights.intermediate, weights[:, 1:]
+                )
+                raise RuntimeError("consumer failed")
+        assert current_batch_metadata() is metadata
+    assert current_batch_metadata() is None
 
 
 def test_expert_halves_use_group_prefixes_and_microbatch_sample_weight():
@@ -279,7 +277,6 @@ def test_expert_halves_use_group_prefixes_and_microbatch_sample_weight():
 
 
 def test_expert_microbatch_count_uses_real_routes_once_for_both_halves(monkeypatch):
-    from torchtitan.models.common.moe.experts import gmm as gmm_module
     from torchtitan.models.common.moe.experts.gmm import GroupedExperts
 
     experts = GroupedExperts.Config(
@@ -293,21 +290,16 @@ def test_expert_microbatch_count_uses_real_routes_once_for_both_halves(monkeypat
     state.execution_scale.fill_(0.25)
     calls = []
 
-    class _EPGroup:
-        def size(self):
-            return 2
-
-        def get_group(self):
-            return object()
-
-    experts.token_dispatcher.ep_mesh = _EPGroup()
-    experts._tp_degree = 2
+    process_group = object()
+    mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: process_group)
+    dims = SimpleNamespace(cp_enabled=False, tp=2, get_optional_mesh=lambda _: mesh)
 
     def all_reduce(value, op, group):
         calls.append((value.clone(), op, group))
         return value * 2
 
-    monkeypatch.setattr(gmm_module.funcol, "all_reduce", all_reduce)
+    monkeypatch.setattr(distributed_aux_loss.funcol, "all_reduce", all_reduce)
+    distributed_aux_loss.apply_expert_hidden_z_parallelism(experts, parallel_dims=dims)
     projected = None
     routed_counts = []
 
@@ -340,7 +332,7 @@ def test_expert_microbatch_count_uses_real_routes_once_for_both_halves(monkeypat
     count, op, group = calls[0]
     assert count.dtype == torch.int64 and count.item() == 4
     assert op == "sum"
-    assert group is not None
+    assert group is process_group
     assert routed_counts[0].dtype == torch.int64
     assert routed_counts[0].sum().item() == 4
     assert projected is not None
@@ -449,27 +441,22 @@ def test_expert_current_count_keeps_dtype_compilation_checkpoint_and_values(
 
 
 def test_inactive_expert_corrections_do_not_reduce_assignment_counts(monkeypatch):
-    from torchtitan.models.common.moe.experts import gmm as gmm_module
     from torchtitan.models.common.moe.experts.gmm import GroupedExperts
-
-    class _EPGroup:
-        def size(self):
-            return 2
-
-        def get_group(self):
-            return object()
 
     def unexpected_reduce(*_args, **_kwargs):
         raise AssertionError("inactive correction entered an EP collective")
 
-    monkeypatch.setattr(gmm_module.funcol, "all_reduce", unexpected_reduce)
+    monkeypatch.setattr(distributed_aux_loss.funcol, "all_reduce", unexpected_reduce)
+    dims = SimpleNamespace(cp_enabled=False, tp=1, get_optional_mesh=unexpected_reduce)
     inactive_mask = GroupedExperts.Config(
         dim=1,
         hidden_dim=1,
         num_experts=1,
         w1_hidden_z_loss_coef=0.0,
     ).build()
-    inactive_mask.token_dispatcher.ep_mesh = _EPGroup()
+    distributed_aux_loss.apply_expert_hidden_z_parallelism(
+        inactive_mask, parallel_dims=dims
+    )
     counts = torch.tensor([2])
     result = inactive_mask._apply_hidden_z_loss(
         torch.ones(2, 2), num_tokens_per_expert=counts
@@ -481,7 +468,9 @@ def test_inactive_expert_corrections_do_not_reduce_assignment_counts(monkeypatch
         hidden_dim=1,
         num_experts=1,
     ).build()
-    zero_coefficient.token_dispatcher.ep_mesh = _EPGroup()
+    distributed_aux_loss.apply_expert_hidden_z_parallelism(
+        zero_coefficient, parallel_dims=dims
+    )
     result = zero_coefficient._apply_hidden_z_loss(
         torch.ones(2, 2), num_tokens_per_expert=counts
     )
@@ -515,8 +504,12 @@ def _distributed_expert_count_worker(rank, rendezvous):
             num_experts=1,
             w1_hidden_z_loss_coef=1.0,
         ).build()
-        experts.token_dispatcher.ep_mesh = ep_mesh
-        experts._tp_degree = 1
+        dims = SimpleNamespace(
+            cp_enabled=False, tp=1, get_optional_mesh=lambda _: ep_mesh
+        )
+        distributed_aux_loss.apply_expert_hidden_z_parallelism(
+            experts, parallel_dims=dims
+        )
         state = wire_aux_loss(experts, device=torch.device("cpu"))
         state.execution_scale.fill_(0.25)
         if rank == 0:
@@ -602,7 +595,6 @@ def test_mla_canonical_controls_mask_independent_latents(
             [True, False, False, False, False, False, False, False],
         ]
     )
-    actual_model._hidden_token_mask = physical
     captured = {}
     reference_model.q_norm.register_forward_hook(
         lambda mod, args, output: captured.update(q=reference_model.alpha_q * output)
@@ -614,7 +606,8 @@ def test_mla_canonical_controls_mask_independent_latents(
     values = torch.randn(2, _SEQ_LEN, 64)
     actual_input = values.clone().requires_grad_()
     expected_input = values.clone().requires_grad_()
-    actual = actual_model(actual_input, rope, None)
+    with batch_metadata_scope(make_hidden_z_metadata(physical)):
+        actual = actual_model(actual_input, rope, None)
     expected = reference_model(expected_input, rope, None)
     losses = []
     for name, coef, selected in (("q", 0.02, q_mask), ("kv", 0.03, kv_mask)):
@@ -671,9 +664,9 @@ def test_chunked_loss_padding_objective_uses_full_rows_without_chunk_fix(
     tracker.execution_scale.fill_(1.0)  # Four local rows out of four global rows.
     values, mask = _population()
     labels = torch.where(mask, torch.ones_like(mask, dtype=torch.long), -100)
-    metadata = BatchMetadata(
+    metadata = make_loss_metadata(labels)._replace(
         token_mask=mask,
-        pre_shift_target_counts=mask.sum(-1),
+        hidden_z_weights=make_hidden_z_metadata(mask).hidden_z_weights,
     )
     actual_input = values.clone().requires_grad_()
     loss = ChunkedCELoss.Config(num_chunks=chunks).build()

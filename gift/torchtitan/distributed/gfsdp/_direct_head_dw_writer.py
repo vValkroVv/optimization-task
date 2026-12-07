@@ -4,6 +4,7 @@ import ctypes as c
 import logging
 import weakref
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 
@@ -219,7 +220,7 @@ class HeadDwWriter:
 
     def prepare(
         self,
-        chunks: list[torch.Tensor],
+        chunks: Sequence[torch.Tensor],
         slot: torch.Tensor,
         *,
         has_prior_grad: bool = False,
@@ -232,9 +233,13 @@ class HeadDwWriter:
             for i, hidden in enumerate(chunks):
                 rows = hidden.numel() // width
                 add = has_prior_grad or i > 0
-                alignment = (
-                    _alignment(hidden) if hidden_alignment is None else hidden_alignment
-                )
+                # The loss materializes noncontiguous views one at a time.
+                # Plan for their eventual allocation without taking it here.
+                alignment = hidden_alignment
+                if alignment is None:
+                    alignment = (
+                        _alignment(hidden) if hidden.is_contiguous() else GRAD_ALIGNMENT
+                    )
                 key = (rows, vocab, width, alignment, output_alignment, add)
                 if key not in self._plans:
                     self._plans[key] = (

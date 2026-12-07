@@ -223,8 +223,9 @@ It covers:
 
 Router statistics come from a forward hook on `moe.router` and accumulate
 **per batch**: `tokens_per_expert` sums across microbatches;
-`scores_per_expert` averages across forward passes (llm-f divides its accumulator
-by `_upd_counter`). Configured metrics run once at `batch_end` on those vectors.
+`scores_per_expert` sums router scores and valid token counts across microbatches
+and the loss mesh, then divides the scores by the token count. Configured metrics
+run once at `batch_end` on those vectors.
 The summed histogram's violation is less noisy than averaging microbatch
 violations, and is a different quantity.
 
@@ -348,6 +349,47 @@ Keep expensive collectives explicit. Express an intermediate reduction,
 normalization, and further reduction through ordered `steps`, or add a named
 statistic/metric function beside the pipeline implementation. Do not hide this
 work in a source.
+
+### Histogram Order Statistics
+
+Whole-tensor and named sequence `quantile`, `min_median_ratio` and `gini`
+use exact order statistics by default. For example, the following pipeline
+computes one p99 per row and feature over valid sequence positions, then
+averages the results.
+
+```yaml
+pipeline:
+  - op: quantile
+    dim: sequence
+    q: 0.99
+    use_allgather: false
+  - op: mean
+```
+
+Raw E4M3 and E5M2 FP8 values are promoted exactly to BF16. For BF16 and
+FP16 each rank builds a histogram of the 65,536 bit patterns. CP sums the
+INT64 counts. Short local sequence axes (up to 1024 values) use a shared
+row sort. FP32 uses stable byte-wise radix passes for long rows on CUDA.
+Each CP rank sorts its local keys. Four reductions of
+prefix counts locate the boundaries of equally sized global rank intervals.
+An all-to-all redistributes each key to one owner. Owners sort their interval
+and reduce the selected quantile values or the FP64 rank-weighted sum for
+Gini. The signed denominator is accumulated in integer base-65536 digits
+across CP before conversion to FP64. Identical values crossing an interval
+boundary are split by source rank. The FP32 path needs workspace proportional to the local shard and
+exchanges keys once. Compatible whole-capture and sequence metrics reuse the
+same order. To measure peak allocated and reserved bytes on two GPUs for
+the logical shape `[4, 131072, 2560]`, run from the repository root:
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m benchmarks.cp_order_memory
+```
+
+Only `quantile`, `min_median_ratio` and `gini` accept `use_allgather`.
+Set it to `true` to select the original materialize and sort path, which
+accepts up to 2²⁴ elements. The old `histogram_bins`
+option has been removed. Migrate both integer and `exact` settings by
+omitting the field. FP32 results now include differences within the old bins.
 
 ### DTensor and Debug Modes
 

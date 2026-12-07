@@ -177,7 +177,13 @@ class TestRealTrainingSteps:
         lm_head = fresh.get_submodule("lm_head")
         norm = fresh.get_submodule("norm")
         for _ in range(3):
-            hidden = fresh(tokens, batch_metadata=make_batch_metadata(tokens))
+            hidden = fresh(
+                tokens,
+                batch_metadata=make_batch_metadata(
+                    tokens,
+                    num_mtp_heads=len(fresh.mtp.layers) if fresh.mtp is not None else 0,
+                ),
+            )
             # With MTP the model returns per-head hidden states and the loss owns the
             # norm + head. Mirroring that matters: every parameter must get a
             # gradient on step one or it is never entered into the routing schedule.

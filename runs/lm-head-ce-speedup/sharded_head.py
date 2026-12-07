@@ -5,7 +5,6 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -14,7 +13,7 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
 import benchmark as bench
-from torchtitan.components.batch import prepare_batch_metadata
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import MTPLoss
 from torchtitan.config import CompileConfig, ParallelismConfig
 from torchtitan.distributed.pipeline_parallel import (
@@ -90,7 +89,7 @@ def load_replay_inputs(args, device):
         record["hidden"] = hidden = expanded
 
         extra_targets = [
-            MTPLoss._shift_labels(labels, head, positions)
+            shift_mtp_labels(labels, head, positions)
             for head in range(2, args.mtp_depth + 1)
         ]
         extra_counts = [target.ne(bench.IGNORE).sum(dim=-1) for target in extra_targets]
@@ -119,20 +118,17 @@ def load_replay_inputs(args, device):
         hidden_shape=list(hidden.shape),
         weight_shape=list(record["weight"].shape),
         projection_input_shapes=[
-            [num_heads * batch, seq, width] for seq in chunk_widths
+            [batch, seq, num_heads, width] for seq in chunk_widths
         ],
         projection_output_shapes=[
-            [num_heads * batch, seq, vocab] for seq in chunk_widths
+            [batch, seq, num_heads, vocab] for seq in chunk_widths
         ],
         valid_mtp_by_head=[
             sum(valid_counts[start : start + batch])
             for start in range(batch, len(valid_counts), batch)
         ],
     )
-    model_context = SimpleNamespace(training=True, _num_mtp_heads=args.mtp_depth)
-    metadata = prepare_batch_metadata(
-        record, labels, [model_context], positions=positions, token_mask=None
-    )
+    metadata = bench.replay_metadata(labels, record["pre_shift_target_counts"], positions, args.mtp_depth)
     return record, receipt, metadata
 
 
@@ -232,7 +228,6 @@ def pipeline_call(args, record, device, world, metadata, fixture):
             kwarg_mbs=kwarg_mbs,
             target_mbs=[targets] * microbatches if head is not None else None,
             losses=losses,
-            loss_kwargs={"document_aware_loss": True},
             return_outputs=False,
         )
         if losses is not None:

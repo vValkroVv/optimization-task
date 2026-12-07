@@ -24,9 +24,15 @@ from torchtitan.tools.utils import device_capacity_report
 from torchtitan.tools import utils
 from torchtitan.tools.logging import init_logger, logger
 from torchtitan.trainer import Trainer as TitanTrainer
+from torchtitan.models.common.decoder_blocks import Decoder
+from torchtitan.models.common.regularization import (
+    get_hidden_z_weight_requirements,
+    needs_cp_full_token_mask,
+)
 
 from .engine import ForgeEngine
 
+from torchtitan.protocols.batch import microbatch_metadata_scope
 from torchtitan.components.batch import (
     prepare_decoder_batch,
     prepare_pipeline_inputs,
@@ -51,6 +57,11 @@ class Trainer(ForgeEngine):
 
         # NOTE: Here we are passing in Trainer.Config as a superset of ForgeEngine.Config
         super().__init__(config)
+        (
+            self._needs_hidden_z_weights,
+            self._needs_final_hidden_z_weights,
+        ) = get_hidden_z_weight_requirements(self.model_parts)
+        self._needs_cp_full_token_mask = needs_cp_full_token_mask(self.model_parts)
 
         # build tokenizer
         self.tokenizer = (
@@ -168,7 +179,9 @@ class Trainer(ForgeEngine):
             yield input_dict, labels
 
     def post_dataloading_process(
-        self, input_dict: dict[str, torch.Tensor], labels: torch.Tensor
+        self,
+        input_dict: dict[str, torch.Tensor],
+        labels: torch.Tensor,
     ) -> tuple[
         torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor], dict[str, Any]
     ]:
@@ -178,7 +191,10 @@ class Trainer(ForgeEngine):
             self.model_parts,
             parallel_dims=self.parallel_dims,
             parallelism=self.config.parallelism,
-            device=self.device if self.parallel_dims.cp_enabled else labels.device,
+            needs_hidden_z_weights=self._needs_hidden_z_weights,
+            needs_final_hidden_z_weights=self._needs_final_hidden_z_weights,
+            needs_cp_full_token_mask=self._needs_cp_full_token_mask,
+            pad_token_id=self.config.dataloader.pad_token_id,
         )
 
     def forward_backward_step(
@@ -249,11 +265,18 @@ class Trainer(ForgeEngine):
             )
         else:
             # Non-PP forward / backward
-            with self.train_context():
+            with (
+                self.train_context(),
+                microbatch_metadata_scope(extra_kwargs["batch_metadata"]),
+            ):
                 assert len(model_parts) == 1
                 pred = model_parts[0](inputs, **extra_inputs, **extra_kwargs)
                 # Compute loss sum (reduction='sum')
-                loss_sum = self.loss_fn(pred, labels)
+                loss_sum = self.loss_fn(
+                    pred,
+                    labels,
+                    batch_metadata=extra_kwargs["batch_metadata"],
+                )
 
                 # Scale the loss by the inverse of the total weight denominator before backward
                 # This ensures gradients are properly normalized across all microbatches
@@ -296,9 +319,12 @@ class Trainer(ForgeEngine):
         # Process each microbatch: move to GPU, forward/backward, then free
         accumulated_losses = []
         for input_dict, labels in microbatches:
-            # Move tensors to GPU
+            # Decoder metadata stays on CPU until shared batch preparation.
             for k, v in input_dict.items():
-                if isinstance(v, torch.Tensor):
+                if isinstance(v, torch.Tensor) and (
+                    k not in ("positions", "token_mask")
+                    or not isinstance(self.model_parts[0], Decoder)
+                ):
                     input_dict[k] = v.to(self.device)
             labels = labels.to(self.device)
 

@@ -1,7 +1,7 @@
 from dataclasses import field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
-from torchtitan.config.configurable import config, Derived, OwnerFilled
+from torchtitan.config.configurable import config, Derived, OwnerFilled, type_name_of
 from torchtitan.config.schema.components.lora import unwrap_frozen
 from torchtitan.config.schema.models.common.attention.base import BaseAttentionConfig
 from torchtitan.config.schema.models.common.attention.const import (
@@ -18,8 +18,14 @@ from torchtitan.config.schema.models.common.attention.softmax.gate import (
 from torchtitan.config.schema.models.common.attention.softmax.kernels.base import (
     InnerAttentionConfig,
 )
+from torchtitan.config.schema.models.common.attention.softmax.kernels.flash_fa3 import (
+    FlashVarlenAttention3Config,
+)
 from torchtitan.config.schema.models.common.attention.softmax.kernels.sdpa import (
     ScaledDotProductAttentionConfig,
+)
+from torchtitan.config.schema.models.common.attention.softmax.kernels.varlen import (
+    VarlenAttentionConfig,
 )
 from torchtitan.config.schema.models.common.nn_modules import LinearConfig
 from torchtitan.config.schema.models.common.norms.rmsnorm import RMSNormConfig
@@ -27,6 +33,10 @@ from torchtitan.config.schema.models.common.validation import (
     resolve_child,
     validate_values,
 )
+from torchtitan.config.validation import Issue
+
+if TYPE_CHECKING:
+    from torchtitan.config.cp_config import CPConfig
 
 
 def causal_softmax_core_flops(
@@ -45,13 +55,43 @@ def causal_softmax_core_flops(
 
 @config
 class SoftmaxAttentionConfig(BaseAttentionConfig):
-    context_parallel_kernels: ClassVar[tuple[type, ...] | None] = None
-    """Inner kernels Context Parallel supports for this attention; None: every
-    kernel that declares ``supports_context_parallel``."""
+    supports_context_parallel: ClassVar[bool] = True
+    context_parallel_kernels: ClassVar[tuple[type, ...]] = (
+        VarlenAttentionConfig,
+        FlashVarlenAttention3Config,
+    )
+    """Inner kernels this adapter supports for flattened decoder inputs."""
 
     n_heads: int
     inner_attention: InnerAttentionConfig
     gate: SigmoidGateConfig | None = None
+
+    def validate_context_parallel(self, cp: "CPConfig", *, path: str) -> list[Issue]:
+        issues = BaseAttentionConfig.validate_context_parallel(self, cp, path=path)
+        kernel = self._kernel_config()
+        if not kernel.supports_context_parallel or not isinstance(
+            kernel, self.context_parallel_kernels
+        ):
+            name = type_name_of(type(self)) or type(self).__name__
+            kernel_name = type_name_of(type(kernel)) or type(kernel).__name__
+            issues.append(
+                Issue(
+                    path="parallelism.context_parallel.degree",
+                    message=f"Context Parallel does not support {name} with {kernel_name}.",
+                )
+            )
+        if cp.attention_mode == "sequence":
+            issues.append(
+                Issue(
+                    path="parallelism.context_parallel.attention_mode",
+                    message="Softmax VARLEN CP requires attention_mode=a2a or a2a_ag",
+                )
+            )
+        else:
+            issues.extend(
+                self._validate_cp_head_exchange(cp, path=path, head_fields=("n_heads",))
+            )
+        return issues
 
     def __post_init__(self):
         if self.n_heads <= 0:
@@ -113,6 +153,20 @@ class GQAttentionConfig(SoftmaxAttentionConfig):
     n_kv_heads: int | None = None
     head_dim: int | None = None
     use_rope: bool = True
+
+    def validate_context_parallel(self, cp: "CPConfig", *, path: str) -> list[Issue]:
+        issues = SoftmaxAttentionConfig.validate_context_parallel(self, cp, path=path)
+        if cp.attention_mode == "a2a_ag":
+            issues.append(
+                Issue(path=path, message="a2a_ag requires MLA rather than GQA")
+            )
+        if cp.attention_mode in ("a2a", "a2a_ag"):
+            issues.extend(
+                self._validate_cp_head_exchange(
+                    cp, path=path, head_fields=("n_kv_heads",)
+                )
+            )
+        return issues
 
     def __post_init__(self) -> None:
         # slots=True breaks super(); call the parent explicitly.

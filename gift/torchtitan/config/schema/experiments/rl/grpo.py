@@ -127,6 +127,7 @@ class RLTrainerConfig(Configurable.Config):
     def validate_model(self, model_config) -> list[Issue]:
         """Check the expanded model tree against the sibling sections."""
         return [
+            *self.policy_trainer.validate_model(model_config),
             *(
                 replace(issue, path=f"policy_trainer.{issue.path}")
                 for issue in model_sharding_backend_issues(

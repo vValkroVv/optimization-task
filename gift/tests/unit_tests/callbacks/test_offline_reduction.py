@@ -80,11 +80,10 @@ class TestOfflineComputeStats(unittest.TestCase):
             pipeline=[StatOpConfig(op="mean")],
             reduce=ReduceConfig(group="dp", op="mean"),
         )
-        _, pending, post = make_pipeline(metric).compute_stats(
-            torch.arange(4.0), AxisSpec()
-        )
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0].op, "mean")
+        result = make_pipeline(metric).compute_stats(torch.arange(4.0), AxisSpec())
+        self.assertEqual(len(result.pending), 1)
+        self.assertEqual(result.pending[0].op, "mean")
+        self.assertEqual(result.post, ())
 
     def test_interleaved_steps_reject_offline_mode(self):
         """A stat after a reduce needs the online collective -> ValueError."""
@@ -126,21 +125,21 @@ class TestInterleavedSteps(unittest.TestCase):
             ],
         )
         value = torch.tensor([1.0, 3.0, 5.0, 7.0])
-        result, pending, post = make_pipeline(metric).compute_stats(value, AxisSpec())
-        self.assertEqual(pending, (ReduceStageConfig(group="loss", op="sum"),))
-        self.assertEqual(len(post), 1)
-        self.assertTrue(torch.equal(result, value))
+        result = make_pipeline(metric).compute_stats(value, AxisSpec())
+        self.assertEqual(result.pending, (ReduceStageConfig(group="loss", op="sum"),))
+        self.assertEqual(len(result.post), 1)
+        self.assertTrue(torch.equal(result.value, value))
 
         # Drive the deferred chain to the end on one rank: the collective is a
         # no-op, so the published value is just mean(value).
         records = [
             MetricRecord(
                 name="moe/x/mean_after_sum",
-                value=result,
+                value=result.value,
                 step=10,
                 reduce=ReduceConfig(),
-                pending_stages=pending,
-                post_stats=post,
+                pending_stages=result.pending,
+                post_stats=result.post,
             )
         ]
         reducer = ParallelReducer(parallel_dims=FakeParallelDims())

@@ -11,7 +11,6 @@ import torch.nn as nn
 
 from torchtitan.components.loss import (
     ChunkedCELoss,
-    CrossEntropyLoss,
     IGNORE_INDEX,
     MTPLoss,
 )
@@ -19,6 +18,7 @@ from torchtitan.components.validate import Validator
 from torchtitan.config.schema.datasets.streaming.text.dataloader import (
     StreamingTextDataLoaderConfig,
 )
+from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 
 
 def _reference_head(hidden, labels, weight):
@@ -35,9 +35,14 @@ def _reference_head(hidden, labels, weight):
 class _HiddenModel(nn.Module):
     """A strict forward signature exposes leaked producer-only metadata."""
 
-    def __init__(self) -> None:
+    def __init__(self, num_mtp_heads: int = 0) -> None:
         super().__init__()
         self.head = nn.Linear(4, 7, bias=False)
+        self._num_mtp_heads = num_mtp_heads
+        self._needs_token_labels_mask = True
+        self.attention_config = SimpleNamespace(
+            mask_type=MaskType.CAUSAL, attention_mask_kind=AttentionMaskKind.NONE
+        )
         self.seen_token_masks: list[torch.Tensor] = []
 
     def forward(
@@ -52,11 +57,7 @@ class _HiddenModel(nn.Module):
             token_mask = batch_metadata.token_mask
         assert token_mask is not None
         self.seen_token_masks.append(token_mask.clone())
-        return (
-            torch.stack([inputs, inputs * 0.7, inputs * 1.2])
-            if getattr(self, "num_heads", 1) == 3
-            else inputs
-        )
+        return inputs
 
 
 @pytest.mark.parametrize("input_validity", [False, True])
@@ -70,8 +71,7 @@ def test_sample_validation_pools_numerators_over_all_original_rows(
     """Full batches with empty aligned rows use pooled original B."""
     dp_enabled = False
     torch.manual_seed(641)
-    model = _HiddenModel()
-    model.num_heads = num_heads
+    model = _HiddenModel(num_mtp_heads=num_heads - 1)
     loss = (
         ChunkedCELoss.Config(num_chunks=2)
         if num_heads == 1
@@ -101,7 +101,7 @@ def test_sample_validation_pools_numerators_over_all_original_rows(
     )
     validator.parallelism = SimpleNamespace(full_dtensor=False)
     validator.loss_fn = loss
-    validator._sample_loss = isinstance(validator.loss_fn, CrossEntropyLoss)
+    validator._batch_pad_token_id = None
     validator._builtin_loss = loss
     validator.dl_config = StreamingTextDataLoaderConfig(sft_mode=True)
     validator._validation_dataloader = [
@@ -120,16 +120,11 @@ def test_sample_validation_pools_numerators_over_all_original_rows(
     validator.metrics_processor = SimpleNamespace(log_validation=log_validation)
 
     expected = torch.zeros(())
-    for head, weight in enumerate([1.0] if num_heads == 1 else [1.0, 0.2, 0.3]):
-        factor = [1.0, 0.7, 1.2][head]
-        for hidden, targets in [
-            (first_hidden, first_labels),
-            (second_hidden, second_labels),
-        ]:
-            shifted = targets if head == 0 else MTPLoss._shift_labels(targets, head)
-            expected += weight * _reference_head(
-                hidden * factor, shifted, model.head.weight
-            )
+    for hidden, targets in [
+        (first_hidden, first_labels),
+        (second_hidden, second_labels),
+    ]:
+        expected += _reference_head(hidden, targets, model.head.weight)
     expected /= 2 + tail_rows
 
     with patch("torchtitan.components.validate.utils.device_type", "cpu"):

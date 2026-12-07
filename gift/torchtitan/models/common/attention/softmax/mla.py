@@ -20,7 +20,7 @@ from torchtitan.models.common.regularization import (
     aux_loss_args,
     declare_aux_loss,
     hidden_z_loss,
-    hidden_token_mask,
+    resolve_hidden_batch_metadata,
 )
 from torchtitan.protocols.optim import (
     IOptimSpecProvider,
@@ -194,6 +194,7 @@ class MLA(SoftmaxAttention, IOptimSpecProvider):
         positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seqlen, _ = x.size()
+        metadata = resolve_hidden_batch_metadata()
 
         # Query projection
         if self.q_lora_rank == 0:
@@ -208,7 +209,8 @@ class MLA(SoftmaxAttention, IOptimSpecProvider):
                         q_latent,
                         coef=self._mla_q_latent_z_loss_coef,
                         abs_zero_grad=self._mla_q_latent_abs_zero_grad,
-                        token_mask=hidden_token_mask(self),
+                        token_mask=metadata.token_mask,
+                        weights=metadata.hidden_z_weights.intermediate,
                     ),
                     *aux_loss_args(self, "hidden_z_loss.q_latent"),
                 )
@@ -238,19 +240,34 @@ class MLA(SoftmaxAttention, IOptimSpecProvider):
                     kv,
                     coef=self._mla_kv_latent_z_loss_coef,
                     abs_zero_grad=self._mla_kv_latent_abs_zero_grad,
-                    token_mask=hidden_token_mask(self),
+                    token_mask=metadata.token_mask,
+                    weights=metadata.hidden_z_weights.intermediate,
                 ),
                 *aux_loss_args(self, "hidden_z_loss.kv_latent"),
             )
-        kv = self.wkv_b(kv)
-        kv = kv.view(bsz, seqlen, -1, self.qk_nope_head_dim + self.v_head_dim)
+        output = self.forward_latents(q, kv, k_pe, attention_masks=attention_masks)
+        if self.gate is not None:
+            output = self.gate(x, output)
+        return self.wo(output)
+
+    def forward_latents(
+        self,
+        q: torch.Tensor,
+        kv_latent: torch.Tensor,
+        k_pe: torch.Tensor,
+        *,
+        attention_masks: AttentionMasksType | None,
+    ) -> torch.Tensor:
+        """Attend from local rotated queries and normalized KV latents."""
+        bsz, seqlen = q.shape[:2]
+        kv = self.wkv_b(kv_latent)
+        kv = kv.view(*kv.shape[:2], -1, self.qk_nope_head_dim + self.v_head_dim)
         k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_heads, -1)], dim=-1)
+        k = torch.cat(
+            [k_nope, k_pe.expand(*k_nope.shape[:-1], self.qk_rope_head_dim)], dim=-1
+        )
 
         output = self.inner_attention(
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale
         ).contiguous()
-        output = output.view(bsz, seqlen, -1)
-        if self.gate is not None:
-            output = self.gate(x, output)
-        return self.wo(output)
+        return output.view(bsz, seqlen, -1)

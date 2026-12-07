@@ -317,9 +317,7 @@ def normalize_final_answer(final_answer: str) -> str:
 
 
 def _check_single(response: str, doc: dict) -> int:
-    unnormalized = get_unnormalized_answer(response)
-    answer = normalize_final_answer(unnormalized)
-    return 1 if is_equiv(answer, doc["answer"]) else 0
+    return 1 if verify(gold=parse(doc["solution"]), target=parse(response)) else 0
 
 
 def score_all_responses(resps: list, docs: list) -> list:

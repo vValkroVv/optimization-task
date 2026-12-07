@@ -56,6 +56,7 @@ def dispatcher_for(
     if config is not None:
         config._capacity_num_tokens = dispatcher._capacity_num_tokens
         replacement = config.build()
+        replacement.prepare_capacity_keep_mask = dispatcher.prepare_capacity_keep_mask
         dispatcher = replacement
     dispatcher.wire_meshes(ep_mesh=ep_mesh)
     return dispatcher

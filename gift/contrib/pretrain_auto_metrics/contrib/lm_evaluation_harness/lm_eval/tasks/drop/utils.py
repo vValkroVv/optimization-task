@@ -76,12 +76,15 @@ def process_results(doc, results):
 
 
 def _check_single(response, doc):
+    line = response.strip().split("\n")[0]
+    candidates = {line, re.split(r"\.\s", line)[0]}
     max_em = 0.0
     for gold_answer in doc["answers"]:
         if not gold_answer[0].strip():
             continue
-        exact_match, _ = get_metrics([response], gold_answer)
-        max_em = max(max_em, exact_match)
+        for candidate in candidates:
+            exact_match, _ = get_metrics([candidate], gold_answer)
+            max_em = max(max_em, exact_match)
     return int(max_em)
 
 

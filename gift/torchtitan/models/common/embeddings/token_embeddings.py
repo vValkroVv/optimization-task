@@ -71,26 +71,6 @@ def mask_embedding_output(
     """Zero physical PAD positions after embedding lookup, preserving real EOS."""
     if not required or token_mask is None:
         return hidden
-    if not isinstance(hidden, torch.Tensor) or not isinstance(token_mask, torch.Tensor):
-        raise ValueError("Physical embedding padding requires tensor inputs")
-    if token_mask.dtype != torch.bool:
-        raise ValueError("Physical embedding token_mask must have boolean dtype")
-    if token_mask.device != hidden.device:
-        raise ValueError(
-            "Physical embedding token_mask and output must be on the same device: "
-            f"got {token_mask.device} and {hidden.device}"
-        )
-    if hidden.ndim < 2:
-        raise ValueError(
-            "Physical embedding output must include token and feature axes"
-        )
-    expected_shape = tuple(hidden.shape[:-1])
-    if tuple(token_mask.shape) != expected_shape:
-        raise ValueError(
-            "Physical embedding token_mask shape must match the expected global "
-            "token axes: "
-            f"expected {expected_shape}, got {tuple(token_mask.shape)}"
-        )
     return hidden.masked_fill(~token_mask.unsqueeze(-1), 0)
 
 

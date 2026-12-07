@@ -9,6 +9,7 @@ import copy
 import torch
 from torch import nn
 
+from tests.utils import make_loss_metadata
 from torchtitan.components.loss import ChunkedCELoss
 
 
@@ -47,7 +48,8 @@ def test_bf16_compute_keeps_fp32_decoder_buffer_and_bf16_leaf_gradients():
             token_losses = torch.nn.functional.cross_entropy(
                 logits.flatten(0, 1), targets.flatten(), reduction="none"
             ).view_as(targets)
-            objective = (token_losses.sum(-1) / counts).sum() / 4
+            row_weights = (counts * hidden.shape[0]).float().reciprocal()
+            objective = (token_losses * row_weights[:, None]).sum() * 0.5
             objective.backward()
             chunk_gradients.append(features.grad.detach().float())
             expected_loss += objective.detach()
@@ -56,7 +58,8 @@ def test_bf16_compute_keeps_fp32_decoder_buffer_and_bf16_leaf_gradients():
 
         actual_loss = loss_fn(
             hidden,
-            loss_fn.pack_targets(labels, pre_shift_target_counts=counts),
+            labels,
+            batch_metadata=make_loss_metadata(labels, counts=counts),
         )
         # This is the real tensor passed to the decoder bridge, before autograd
         # converts it back to the BF16 input/parameter gradient dtype.

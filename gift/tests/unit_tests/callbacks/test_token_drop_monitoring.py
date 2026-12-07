@@ -10,6 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 
+from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.sources.dispatcher_source import (
     DispatcherSource,
     _UnitWindow,
@@ -35,6 +36,7 @@ def test_drop_metrics_ignore_recompute_and_validation(monkeypatch):
             parallel_dims=SimpleNamespace(get_optional_mesh=lambda name: None)
         )
     )
+    source.reducer = ParallelReducer(state.parallel_dims)
     source.batch_start(state)
     scores = torch.tensor([[0.75, 0.25], [0.5, 0.5]])
     keep = torch.tensor([[True, False], [False, False]])
@@ -80,6 +82,7 @@ def _source_with_drop_totals(names, totals, parallel_dims):
     source._needs_sums = {MaxVioWindow.global_}
     source.active = True
     state = snapshot(SimpleNamespace(parallel_dims=parallel_dims))
+    source.reducer = ParallelReducer(parallel_dims)
     source.batch_start(state)
     # Include one observed layer without dropping and one unobserved layer.
     for unit in source.units:

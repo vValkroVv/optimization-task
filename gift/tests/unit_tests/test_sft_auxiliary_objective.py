@@ -217,7 +217,6 @@ def test_real_moe_uses_one_physical_prefix_population_for_all_consumers(
     metadata = BatchMetadata(
         token_mask=physical,
         token_labels_mask=source_supervision if prefix else None,
-        pre_shift_target_counts=source_supervision.sum(dim=1),
     )
     tracker = AuxLossTracker([model], parallel_dims=_DIMS, device=torch.device("cpu"))
     tracker.set_execution_scale(1.0)

@@ -95,7 +95,7 @@ class SGLANGGENERATEAPI(LocalCompletionsAPI):
             offset = min(offset, len(logprobs_list), len(top_logprobs_list))
             logprobs = sum(x[0] for x in logprobs_list[offset:])
             is_greedy = all(
-                x[1] != y[0][1]
+                x[1] == y[0][1]
                 for x, y in zip(
                     logprobs_list[offset:],
                     top_logprobs_list[offset:],

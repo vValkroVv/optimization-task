@@ -232,6 +232,155 @@ def test_obm_builder_exports_both_aime_rollout_metrics(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("container", ["metric", "metrics"])
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_obm_builder_exports_nested_mean16(
+    tmp_path: Path, container: str, encrypted: bool
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cache_path = cache_dir / "hmmt.jsonl"
+    rows = [
+        {"uid": uid, "rollouts": [{"matched": i < correct} for i in range(16)]}
+        for uid, correct in [("a", 15), ("b", 0)]
+    ]
+    cache_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    metric = {
+        "name": "accuracy/pass@16",
+        "value": 0.5,
+        "extra_metrics": [{"name": "accuracy/mean@16", "value": 15 / 32}],
+    }
+    metrics_path = tmp_path / "all_metrics.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {"name": "hmmt", container: metric if container == "metric" else [metric]}
+        )
+        + "\n"
+    )
+    _write_population(tmp_path, rows)
+    metrics_path.write_text(metrics_path.read_text() * 2)
+    if encrypted:
+        for path in (cache_path, metrics_path):
+            with gzip.open(encoded_path(path), "wt", encoding="utf-8") as stream:
+                stream.write(path.read_text())
+            path.unlink()
+    builder = ObmCacheScoresBuilder(tmp_path)
+    builder.existing_rows_loader = lambda: [
+        {"benchmark": "hmmt/accuracy/mean@16", "uid": "stale", "score": 1.0}
+    ]
+
+    output = builder.build(tmp_path)
+
+    assert output is not None
+    exported = list(iter_compressed_jsonl_bytes(output.read_bytes()))
+    full_rows = [row for row in exported if row["benchmark"] != "hmmt"]
+    assert [
+        (row["benchmark"], row["uid"].split(":")[-1], row["score"]) for row in full_rows
+    ] == [
+        ("hmmt/accuracy/pass@16", "a", 1.0),
+        ("hmmt/accuracy/pass@16", "b", 0.0),
+        ("hmmt/accuracy/mean@16", "a", 0.9375),
+        ("hmmt/accuracy/mean@16", "b", 0.0),
+    ]
+    assert all(row["metric_name"] == "mean" for row in full_rows)
+    assert sum(row["score"] for row in full_rows[2:]) / 2 == 15 / 32
+
+
+@pytest.mark.parametrize("container", ["metric", "metrics"])
+def test_obm_builder_deduplicates_primary_and_extra_mean(tmp_path, container):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    row = {"uid": "a", "rollouts": [{"matched": i < 15} for i in range(16)]}
+    (cache / "hmmt.jsonl").write_text(json.dumps(row) + "\n")
+    metric = {
+        "name": "accuracy/mean@16",
+        "value": 15 / 16,
+        "extra_metrics": [{"name": "accuracy/mean@16", "value": 15 / 16}],
+    }
+    (tmp_path / "all_metrics.jsonl").write_text(
+        json.dumps(
+            {
+                "name": "hmmt",
+                container: metric if container == "metric" else [metric, metric],
+            }
+        )
+        + "\n"
+    )
+    _write_population(tmp_path, [row])
+
+    rows = _full_rows(tmp_path, "hmmt/accuracy/mean@16")
+
+    assert len(rows) == 1
+    assert rows[0]["uid"].split(":")[-1] == "a"
+    assert rows[0]["metric_name"] == "mean"
+    assert rows[0]["score"] == 0.9375
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_obm_builder_removes_old_scores_after_failed_retry(tmp_path, partial):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    rows = [{"uid": "a", "rollouts": [{"matched": True}] * 16}]
+    for name in ("hmmt", "other"):
+        (cache / f"{name}.jsonl").write_text(json.dumps(rows[0]) + "\n")
+    metric = {
+        "name": "accuracy/pass@16",
+        "value": 1.0,
+        "extra_metrics": [{"name": "accuracy/mean@16", "value": 1.0}],
+    }
+    metrics_path = tmp_path / "all_metrics.jsonl"
+    metrics_path.write_text(json.dumps({"name": "hmmt", "metric": metric}) + "\n")
+    _write_population(tmp_path, rows)
+    with metrics_path.open("a") as stream:
+        stream.write(json.dumps({"name": "hmmt", "error": "failed"}) + "\n")
+        if partial:
+            stream.write(json.dumps({"name": "other", "metric": metric}) + "\n")
+    other = {"benchmark": "other/accuracy/mean@16", "uid": "keep", "score": 0.5}
+    builder = ObmCacheScoresBuilder(
+        tmp_path, {cache / "hmmt.jsonl"} if partial else None
+    )
+    builder.existing_rows_loader = lambda: [
+        {"benchmark": f"hmmt/accuracy/{metric}@16", "uid": "old", "score": 1.0}
+        for metric in ("pass", "mean")
+    ] + [other]
+    output = builder.build(tmp_path)
+    assert output is not None
+    exported = list(iter_compressed_jsonl_bytes(output.read_bytes()))
+    assert not any(row["benchmark"].startswith("hmmt/") for row in exported)
+    assert other in exported
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_obm_builder_handles_failed_retry_without_cache(tmp_path, partial):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    other_path = cache / "other.jsonl"
+    other_path.write_text('{"uid": "keep", "score": 0.5}\n')
+    metric = {
+        "name": "accuracy/pass@16",
+        "value": 1.0,
+        "extra_metrics": [{"name": "accuracy/mean@16", "value": 1.0}],
+    }
+    (tmp_path / "all_metrics.jsonl").write_text(
+        json.dumps({"name": "hmmt", "metric": metric})
+        + "\n"
+        + json.dumps({"name": "hmmt", "error": "failed"})
+        + "\n"
+    )
+    old_rows = [
+        {"benchmark": f"hmmt/accuracy/{name}@16", "uid": "old", "score": 1.0}
+        for name in ("pass", "mean")
+    ]
+    builder = ObmCacheScoresBuilder(tmp_path, {other_path} if partial else None)
+    builder.existing_rows_loader = lambda: old_rows
+    output = builder.build(tmp_path)
+    assert output is not None
+    exported = list(iter_compressed_jsonl_bytes(output.read_bytes()))
+    assert exported == [{"benchmark": "other", "uid": "keep", "score": 0.5}] + (
+        old_rows if partial else []
+    )
+
+
 def test_obm_builder_reads_encrypted_obm_without_naming_it_in_logs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

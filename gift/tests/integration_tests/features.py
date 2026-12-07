@@ -11,20 +11,28 @@ import os
 from tests.integration_tests import OverrideDefinitions
 
 
-def _use_flex_attention_for_context_parallel(
+def _use_varlen_attention_for_context_parallel(
     t: OverrideDefinitions,
 ) -> OverrideDefinitions:
-    """Keep the FlexAttention config on every context-parallel variant."""
+    """Run decoder CP variants with the packed VARLEN a2a adapter."""
     new_args = []
+    uses_cp = False
     for variant in t.override_args:
         prefix: list[str] = []
-        has_cp = any("context_parallel_degree" in arg for arg in variant)
-        if has_cp:
-            prefix.append(
-                "--config-file configs/experiments/llama3_debug_flex_attn.yaml"
+        if any(
+            arg.startswith("--parallelism.context_parallel.degree") for arg in variant
+        ):
+            uses_cp = True
+            prefix.extend(
+                (
+                    "--config-file configs/experiments/llama3_debug_varlen_attn.yaml",
+                    "--parallelism.context_parallel.attention_mode a2a",
+                )
             )
         new_args.append(tuple(prefix) + tuple(variant))
-    return dataclasses.replace(t, override_args=tuple(new_args))
+    return dataclasses.replace(
+        t, override_args=tuple(new_args), skip_rocm_test=t.skip_rocm_test or uses_cp
+    )
 
 
 def _checkpoint_path(output_dir: str) -> str:
@@ -417,7 +425,7 @@ def build_features_test_list(
         OverrideDefinitions(
             [
                 [
-                    "--parallelism.context_parallel_degree=4",
+                    "--parallelism.context_parallel.degree=4",
                 ]
             ],
             "CP",
@@ -440,7 +448,7 @@ def build_features_test_list(
             [
                 [
                     "--parallelism.data_parallel_shard_degree=2",
-                    "--parallelism.context_parallel_degree=2",
+                    "--parallelism.context_parallel.degree=2",
                 ]
             ],
             "FSDP+CP",
@@ -452,7 +460,7 @@ def build_features_test_list(
                 [
                     "--parallelism.data_parallel_shard_degree=1",
                     "--parallelism.data_parallel_replicate_degree=2",
-                    "--parallelism.context_parallel_degree=2",
+                    "--parallelism.context_parallel.degree=2",
                 ]
             ],
             "HSDP+CP (without dp_shard)",
@@ -464,7 +472,7 @@ def build_features_test_list(
                 [
                     "--parallelism.data_parallel_shard_degree=2",
                     "--parallelism.data_parallel_replicate_degree=2",
-                    "--parallelism.context_parallel_degree=2",
+                    "--parallelism.context_parallel.degree=2",
                 ]
             ],
             "HSDP+CP (with dp_shard)",
@@ -476,7 +484,7 @@ def build_features_test_list(
                 [
                     "--parallelism.data_parallel_shard_degree=4",
                     "--parallelism.tensor_parallel_degree=1",
-                    "--parallelism.context_parallel_degree=2",
+                    "--parallelism.context_parallel.degree=2",
                 ]
             ],
             "FSDP+CP (8 GPUs)",
@@ -546,7 +554,7 @@ def build_features_test_list(
                     "--validator.dataloader.dataset c4_test",
                     "--validator.dataloader.infinite false",
                     "--parallelism.tensor_parallel_degree=1",
-                    "--parallelism.context_parallel_degree=2",
+                    "--parallelism.context_parallel.degree=2",
                     "--parallelism.pipeline_parallel_degree=2",
                     "--parallelism.pipeline_parallel_schedule Interleaved1F1B",
                 ],
@@ -613,7 +621,7 @@ def build_features_test_list(
             [
                 [
                     "--comm.mode torchcomms",
-                    "--parallelism.context_parallel_degree 2",
+                    "--parallelism.context_parallel.degree 2",
                     "--parallelism.pipeline_parallel_degree 2",
                     "--compile.enable",
                 ],
@@ -653,5 +661,5 @@ def build_features_test_list(
     ]
 
     return [
-        _use_flex_attention_for_context_parallel(t) for t in integration_tests_flavors
+        _use_varlen_attention_for_context_parallel(t) for t in integration_tests_flavors
     ]

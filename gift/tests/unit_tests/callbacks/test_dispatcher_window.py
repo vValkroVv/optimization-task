@@ -19,6 +19,7 @@ import pytest
 import torch
 from torch import nn
 
+from torchtitan.callbacks.base import PreparedTokens
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.sources.dispatcher_source import (
     DispatcherSource,
@@ -159,7 +160,7 @@ def test_batch_buffers_accumulate_in_place_and_zero_at_batch_start():
     layers[0].dispatcher.dispatch_monitor(_observation([1.0, 2.0, 3.0, 4.0]))
     accum = source._accum["layers.0"]
     assert torch.equal(accum.local, torch.tensor([2.0, 4.0, 6.0, 8.0]))
-    assert int(accum.cursor) == 2 and int(accum.routed) == 20
+    assert int(accum.cursor) == 2 and int(accum.sums["global"].sum()) == 20
     buffers = (accum.local, accum.sums["global"], accum.rows["global"])
     source.batch_start(state)
     assert source._accum["layers.0"] is accum
@@ -303,13 +304,12 @@ def test_masks_flow_from_the_batch_to_the_masked_windows():
     source.batch_start(state)
     # A 10-token microbatch: last 4 tokens are padding, first 2 are prefix.
     hist = [1.0, 2.0, 3.0, 4.0]  # T = 10, ids sorted by expert
-    attention = torch.tensor([1, 1, 1, 1, 1, 1, 0, 0, 0, 0])
+    attention = torch.tensor([1, 1, 1, 1, 1, 1, 0, 0, 0, 0], dtype=torch.bool)
     labels = torch.tensor([-100, -100, 5, 5, 5, 5, 5, 5, 5, 5])
-    source.after_dataloader(
+    source.batch_prepared(
         snapshot(
             SimpleNamespace(step=1, parallel_dims=_SingleRankDims()),
-            input_dict={"attention_mask": attention},
-            labels=labels,
+            prepared_tokens=(PreparedTokens(labels, attention),),
         )
     )
     source.microbatch_start(state)
@@ -366,11 +366,13 @@ def test_masks_route_to_their_pp_chunks():
     attention = torch.cat(
         [torch.ones(10), torch.tensor([1.0, 1, 1, 1, 1, 1, 0, 0, 0, 0])]
     )
-    source.after_dataloader(
+    source.batch_prepared(
         snapshot(
             SimpleNamespace(step=1, parallel_dims=_PPDims()),
-            input_dict={"attention_mask": attention},
-            labels=torch.full((20,), 5),
+            prepared_tokens=tuple(
+                PreparedTokens(torch.full((2, 5), 5), mask.reshape(2, 5))
+                for mask in attention.bool().chunk(2)
+            ),
         )
     )
     source.microbatch_start(state)
@@ -449,7 +451,7 @@ def test_the_metadata_probe_leaves_no_trace_whatever_the_step_number():
     _run_batch(source, layer, step=101, dims=dims, dispatches=2, probe=True)
     accum = source._accum["layers.0"]
     real = torch.tensor([1.0, 2.0, 3.0, 4.0])
-    assert int(accum.cursor) == 2 and int(accum.routed) == 20
+    assert int(accum.cursor) == 2 and int(accum.sums["global"].sum()) == 20
     assert torch.equal(accum.local, 2 * real)
     assert torch.equal(accum.sums["global"], 2 * real)
     assert torch.equal(accum.rows["global"], torch.stack([real, real]))

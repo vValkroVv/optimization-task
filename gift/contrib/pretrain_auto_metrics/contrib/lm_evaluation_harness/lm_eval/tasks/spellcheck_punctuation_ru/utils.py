@@ -1,35 +1,71 @@
 import json
+from collections import Counter, namedtuple
 from typing import Dict, List
 
+from errant.commands.compare_m2 import evaluate_edits, process_edits
 from sage.evaluation import Scorer
+from sage.evaluation.ruerrant_wrapper.scorer import RuErrantScorer
 
 from lm_eval.api.filter import Filter
 from lm_eval.api.registry import register_filter
 
 
+CATEGORIES = ("SPELL", "CASE", "PUNCT", "YO")
+ProcessingArgs = namedtuple("ProcessingArgs", ["dt", "ds", "single", "multi", "filt", "cse"])
+EvaluationArgs = namedtuple("EvaluationArgs", ["beta", "verbose"])
+
+
 @register_filter("sage_scorer")
 class SageScorer(Filter):
     def __init__(self):
-        self.scorer = Scorer()
+        self.errant = RuErrantScorer("ru_core_news_lg")
+        self.processing_args = ProcessingArgs(False, False, False, False, [], True)
+        self.evaluation_args = EvaluationArgs(1.0, False)
 
     def apply(self, results, docs) -> List[Dict[str, float]]:
-        golds = [doc["correction"] for doc in docs]
-        srcs = [doc["source"] for doc in docs]
-        answers = [resp[0] for resp in results]
-
-        scores = self.scorer.score(
-            sources=srcs, corrections=golds, answers=answers, metrics=["errant"]
-        )
-        scores = {k: v / 100.0 for k, v in scores.items()}
-        f1_score = [
-            scores["SPELL_F1"],
-            scores["CASE_F1"],
-            scores["PUNCT_F1"],
-            scores["YO_F1"],
+        counts = [
+            self.count_edits(doc["source"], doc["correction"], resp[0])
+            for resp, doc in zip(results, docs)
         ]
-        f1_score = sum(f1_score) / len(f1_score)
-        scores["F1"] = f1_score
-        return [scores] * len(results)
+        scores = [{"F1": 0.0} for _ in counts]
+        for cat in CATEGORIES:
+            tp, fp, fn = zip(*(c.get(cat, [0, 0, 0]) for c in counts))
+            precision = self.pseudo_values(tp, [t + f for t, f in zip(tp, fp)])
+            recall = self.pseudo_values(tp, [t + f for t, f in zip(tp, fn)])
+            f1 = self.pseudo_values(
+                [2 * t for t in tp], [2 * t + p + n for t, p, n in zip(tp, fp, fn)]
+            )
+            for score, p, r, f in zip(scores, precision, recall, f1):
+                score[f"{cat}_Precision"] = p
+                score[f"{cat}_Recall"] = r
+                score[f"{cat}_F1"] = f
+                score["F1"] += f / len(CATEGORIES)
+        return scores
+
+    def count_edits(self, source: str, correction: str, answer: str) -> Dict[str, List[int]]:
+        if not answer:
+            return {}
+        parse = self.errant.annotator.parse
+        src = parse(source)
+        hyp_edits = self.errant.annotate_errors(src, parse(answer))
+        ref_edits = self.errant.annotate_errors(src, parse(correction))
+        _, cat_dict = evaluate_edits(
+            process_edits(hyp_edits, self.processing_args),
+            process_edits(ref_edits, self.processing_args),
+            Counter({"tp": 0, "fp": 0, "fn": 0}),
+            0,
+            self.evaluation_args,
+        )
+        return cat_dict
+
+    @staticmethod
+    def pseudo_values(numerators, denominators) -> List[float]:
+        total = sum(denominators)
+        if not total:
+            return [1.0] * len(numerators)
+        value = sum(numerators) / total
+        n = len(numerators)
+        return [value + n * (a - value * b) / total for a, b in zip(numerators, denominators)]
 
 
 def process_results(doc, results):

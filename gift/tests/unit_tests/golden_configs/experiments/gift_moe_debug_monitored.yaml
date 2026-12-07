@@ -773,7 +773,6 @@ trainer:
       use_ema: true
     monitoring:
       __type__: callback:monitoring
-      debug_full_tensor: false
       empty_cuda_cache_before_optimizer: true
       log_interval: 10
       sources:
@@ -904,18 +903,12 @@ trainer:
               p: null
               q: null
               threshold: null
-            reduce: &ReduceConfig_8ff22750f8b404ab
+            reduce: &ReduceConfig_aaa53410e471b61d
               __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceConfig
-              group: null
+              group: loss
               mode: ReduceMode.online
-              op: ReduceOp.mean
-              stages:
-              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
-                group: dp
-                op: ReduceOp.max
-              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
-                group: cp
-                op: ReduceOp.max
+              op: ReduceOp.max
+              stages: []
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -930,18 +923,12 @@ trainer:
               q: null
               threshold: null
             - *StatOpConfig_d00ceb15065b035d
-            reduce: &ReduceConfig_656a4d08e9afb77f
+            reduce: &ReduceConfig_3d356ab430b64ba8
               __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceConfig
-              group: null
+              group: loss
               mode: ReduceMode.online
               op: ReduceOp.mean
-              stages:
-              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
-                group: dp
-                op: ReduceOp.mean
-              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
-                group: cp
-                op: ReduceOp.mean
+              stages: []
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -956,13 +943,13 @@ trainer:
               q: null
               threshold: null
             - *StatOpConfig_d00ceb15065b035d
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
             name: mean
             pipeline: *sequence_a26fdaa81bd22a03
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -976,7 +963,7 @@ trainer:
               p: null
               q: null
               threshold: null
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -990,13 +977,13 @@ trainer:
               p: null
               q: null
               threshold: null
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
             name: max
             pipeline: *sequence_005252ed48084a2a
-            reduce: *ReduceConfig_8ff22750f8b404ab
+            reduce: *ReduceConfig_aaa53410e471b61d
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -1004,16 +991,10 @@ trainer:
             pipeline: *sequence_3e6de7c27a78fb99
             reduce:
               __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceConfig
-              group: null
+              group: loss
               mode: ReduceMode.online
-              op: ReduceOp.mean
-              stages:
-              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
-                group: dp
-                op: ReduceOp.min
-              - __type__: torchtitan.config.schema.callbacks.metrics.sample.ReduceStageConfig
-                group: cp
-                op: ReduceOp.min
+              op: ReduceOp.min
+              stages: []
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -1027,7 +1008,7 @@ trainer:
               p: null
               q: null
               threshold: null
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -1041,7 +1022,7 @@ trainer:
               p: null
               q: null
               threshold: null
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -1055,7 +1036,7 @@ trainer:
               p: null
               q: null
               threshold: null
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -1069,7 +1050,7 @@ trainer:
               p: null
               q: null
               threshold: 1000.0
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           - __type__: torchtitan.config.schema.callbacks.metrics.sample.MetricConfig
             dtensor_mode: DTensorMode.partial_stats
@@ -1083,7 +1064,7 @@ trainer:
               p: null
               q: null
               threshold: 100.0
-            reduce: *ReduceConfig_656a4d08e9afb77f
+            reduce: *ReduceConfig_3d356ab430b64ba8
             steps: []
           moe:
             __type__: torchtitan.config.schema.callbacks.sources.modelling_source.MoECaptureConfig
@@ -1249,6 +1230,7 @@ trainer:
                 p: null
                 q: null
                 threshold: null
+                use_allgather: false
               reduce: *ReduceConfig_c8091b2592b441f4
               steps: []
             weight_stats:
@@ -1471,8 +1453,15 @@ trainer:
     weight_decay: 0.1
   parallelism:
     __type__: torchtitan.config.configs.ParallelismConfig
-    context_parallel_degree: 1
-    context_parallel_load_balancer: headtail
+    context_parallel:
+      __type__: torchtitan.config.cp_config.CPConfig
+      attention_mode: sequence
+      degree: 1
+      gdn_mode: fla
+      load_balancer: null
+      mtp_mode: extra_tokens
+      save_gdn_received_qkv: false
+      sdpa_rotate_method: allgather
     data_parallel_replicate_degree: 1
     data_parallel_shard_degree: -1
     disable_loss_parallel: false

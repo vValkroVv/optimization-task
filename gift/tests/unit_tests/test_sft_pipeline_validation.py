@@ -12,6 +12,8 @@ import torch.nn.functional as F
 from torch.distributed.pipelining import ScheduleGPipe
 
 from tests.unit_tests.sft_validation_helpers import _validator
+from types import SimpleNamespace
+from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 from torchtitan.components.batch import (
     prepare_decoder_batch,
     prepare_pipeline_inputs,
@@ -35,6 +37,11 @@ class _TokenModel(torch.nn.Module):
         self.lm_head = torch.nn.Linear(5, 5, bias=False)
         self.future = torch.nn.Linear(5, 5, bias=False) if kind == "mtp" else None
         self._num_mtp_heads = int(self.future is not None)
+        self._needs_token_labels_mask = False
+        self._needs_mtp_horizons = False
+        self.attention_config = SimpleNamespace(
+            mask_type=MaskType.CAUSAL, attention_mask_kind=AttentionMaskKind.NONE
+        )
 
     def forward(self, tokens, **kwargs):
         hidden = self.embedding(tokens)
@@ -139,7 +146,8 @@ def test_native_sft_train_eval_train_matches_reference_after_optimizer(
                     [model],
                     parallel_dims=validator.parallel_dims,
                     parallelism=validator.parallelism,
-                    device=labels.device,
+                    needs_hidden_z_weights=False,
+                    needs_final_hidden_z_weights=False,
                     sft_mode=True,
                 )
                 for data, target in batches
@@ -151,7 +159,7 @@ def test_native_sft_train_eval_train_matches_reference_after_optimizer(
                 kwarg_mbs=kwarg_mbs,
                 target_mbs=[target for _, target, _, _ in prepared],
                 losses=losses,
-                loss_kwargs={"document_aware_loss": True} if kind == "mtp" else {},
+                loss_kwargs={},
                 return_outputs=False,
             )
             expected = _row_loss(reference, tokens, labels, counts) / 2
@@ -225,6 +233,7 @@ def _training_boundary():
 
     trainer = Trainer.__new__(Trainer)
     trainer.loss_fn = CrossEntropyLoss.Config().build()
+    trainer._emit_batch_prepared = Mock()
     trainer.model_parts = [torch.nn.Identity()]
     trainer.parallel_dims = SimpleNamespace(
         pp_enabled=True, dp_enabled=False, cp_enabled=False
@@ -234,7 +243,6 @@ def _training_boundary():
         training=SimpleNamespace(local_batch_size=2, seq_len=3),
     )
     trainer.aux_loss = SimpleNamespace(
-        needs_target_counts=False,
         set_execution_scale=Mock(),
         keep_microbatches=Mock(),
     )
@@ -395,7 +403,6 @@ def test_actual_validator_restores_nondefault_auxiliary_bindings(fail, lazy_trac
         for index, value in enumerate(state_tensors):
             value.fill_(index + 0.37)
         saved_tensors = [value.clone() for value in state_tensors]
-        tracker.set_target_counts(torch.tensor([9, 7]))
         pending = torch.tensor(0.75, requires_grad=True)
         model.final_hidden_z_loss_value = pending
         provider = loss._final_hidden_z_loss_provider
@@ -403,7 +410,7 @@ def test_actual_validator_restores_nondefault_auxiliary_bindings(fail, lazy_trac
         bindings = {
             name: value
             for name, value in vars(model).items()
-            if name.startswith("aux_loss_scale") or name == "pre_shift_target_counts"
+            if name.startswith("aux_loss_scale")
         }
         total_bindings = totals.copy()
         validator.aux_loss = None if lazy_tracker else tracker

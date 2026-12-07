@@ -22,6 +22,7 @@ from tests.unit_tests.test_gift_3_5_sft_integration import (
     _model,
     _trainer,
 )
+from tests.utils import make_loss_metadata
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.protocols.batch import BatchMetadata
 from torchtitan.components.loss import CrossEntropyLoss
@@ -29,6 +30,7 @@ from torchtitan.components.validate import Validator
 from torchtitan.datasets.streaming.text.collators import TextSFTCollator
 from torchtitan.distributed.activation_checkpoint import apply_ac
 from torchtitan.models.common.attention import (
+    create_varlen_metadata_from_cu_seqlens,
     GatedDeltaNet,
     MLA,
     MaskType,
@@ -82,7 +84,19 @@ def _segments(value, cu):
     return list(zip(ends, ends[1:]))
 
 
-def _segmented_conv(qkv, weight, heads, value_heads, key_dim, value_dim, cu, norm, eps):
+def _segmented_conv(
+    qkv,
+    weight,
+    heads,
+    value_heads,
+    key_dim,
+    value_dim,
+    cu,
+    norm,
+    eps,
+    *,
+    cu_seqlens_cpu=None,
+):
     pieces = [
         _cpu_qkv_conv(
             qkv[:, start:end],
@@ -100,7 +114,7 @@ def _segmented_conv(qkv, weight, heads, value_heads, key_dim, value_dim, cu, nor
     return tuple(torch.cat([piece[i] for piece in pieces], 1) for i in range(3))
 
 
-def _segmented_scan(q, k, v, decay, beta, a_log, dt_bias, cu):
+def _segmented_scan(q, k, v, decay, beta, a_log, dt_bias, cu, *, cu_seqlens_cpu=None):
     return torch.cat(
         [
             _cpu_gdn_scan(
@@ -307,6 +321,9 @@ def test_prompt_turn_eos_and_future_causality_through_train_eval_preparation(ker
     validator.dl_config = trainer.config.dataloader
     validator.parallel_dims = _DIMS
     validator.parallelism = trainer.config.parallelism
+    validator.loss_fn = trainer.loss_fn
+    validator.aux_loss = None
+    validator._batch_pad_token_id = trainer._batch_pad_token_id
     train = trainer.post_dataloading_process(inputs, labels)
     evaluation = validator.post_dataloading_process(inputs, labels, [model])
     for actual, expected in zip(train[:2], evaluation[:2]):
@@ -350,6 +367,7 @@ def test_prompt_turn_eos_and_future_causality_through_train_eval_preparation(ker
     loss(
         logits,
         answer_labels,
+        batch_metadata=make_loss_metadata(answer_labels),
     ).backward()
     assert model.tok_embeddings.weight.grad[10].abs().sum() > 0
     assert model.tok_embeddings.weight.grad[99].abs().sum() > 0
@@ -422,7 +440,17 @@ def test_reference_fixture_detects_each_missing_gdn_reset(monkeypatch, missing_r
         monkeypatch.setattr(
             fla_custom_ops,
             "qkv_conv1d_unpack_op",
-            lambda qkv, weight, heads, value_heads, key_dim, value_dim, cu, norm, eps: (
+            lambda qkv,
+            weight,
+            heads,
+            value_heads,
+            key_dim,
+            value_dim,
+            cu,
+            norm,
+            eps,
+            *,
+            cu_seqlens_cpu=None: (
                 _cpu_qkv_conv(
                     qkv, weight, heads, value_heads, key_dim, value_dim, None, norm, eps
                 )
@@ -432,7 +460,16 @@ def test_reference_fixture_detects_each_missing_gdn_reset(monkeypatch, missing_r
         monkeypatch.setattr(
             gdn,
             "gdn_chunk_op",
-            lambda q, k, v, decay, beta, a_log, dt_bias, cu: _cpu_gdn_scan(
+            lambda q,
+            k,
+            v,
+            decay,
+            beta,
+            a_log,
+            dt_bias,
+            cu,
+            *,
+            cu_seqlens_cpu=None: _cpu_gdn_scan(
                 q, k, v, decay, beta, a_log, dt_bias, None
             ),
         )
@@ -585,6 +622,9 @@ def test_hybrid_varlen_diagnostic_main_token_ce_document_isolation(
     validator.dl_config = trainer.config.dataloader
     validator.parallel_dims = _DIMS
     validator.parallelism = trainer.config.parallelism
+    validator.loss_fn = trainer.loss_fn
+    validator.aux_loss = None
+    validator._batch_pad_token_id = trainer._batch_pad_token_id
     evaluation = validator.post_dataloading_process(inputs, labels, [packed])
     prepared_metadata = prepared[3]["batch_metadata"]
     evaluation_metadata = evaluation[3]["batch_metadata"]
@@ -616,28 +656,24 @@ def test_hybrid_varlen_diagnostic_main_token_ce_document_isolation(
         actual = packed(prepared[0], **prepared[3])
         ends = [0, 5, 12, 16, 24]
         flat = tokens.flatten().unsqueeze(0)
-        expected = torch.cat(
-            [
+        flat_labels_mask = inputs["token_labels_mask"].flatten().unsqueeze(0)
+        separate_outputs = []
+        for start, end in zip(ends, ends[1:]):
+            length = end - start
+            separate_outputs.append(
                 separate(
                     flat[:, start:end],
+                    attention_masks=create_varlen_metadata_from_cu_seqlens(
+                        torch.tensor([0, length], dtype=torch.int32)
+                    ),
                     batch_metadata=BatchMetadata(
-                        token_mask=torch.ones(1, end - start, dtype=torch.bool),
-                        positions=torch.arange(
-                            end - start, dtype=torch.int32
-                        ).unsqueeze(0),
-                        token_labels_mask=inputs["token_labels_mask"]
-                        .flatten()[start:end]
-                        .unsqueeze(0),
-                        pre_shift_target_counts=inputs["token_labels_mask"]
-                        .flatten()[start:end]
-                        .sum()
-                        .view(1),
+                        token_mask=torch.ones(1, length, dtype=torch.bool),
+                        positions=torch.arange(length, dtype=torch.int32).unsqueeze(0),
+                        token_labels_mask=flat_labels_mask[:, start:end],
                     ),
                 )
-                for start, end in zip(ends, ends[1:])
-            ],
-            1,
-        ).reshape_as(actual)
+            )
+        expected = torch.cat(separate_outputs, dim=1).reshape_as(actual)
         assert len(metadata) == 6 and all(item is metadata[0] for item in metadata)
         assert metadata[0].cu_seq_q.tolist() == ends
         _close(actual, expected, "cpu")
@@ -645,10 +681,12 @@ def test_hybrid_varlen_diagnostic_main_token_ce_document_isolation(
         actual_loss = loss(
             actual,
             labels,
+            batch_metadata=prepared_metadata,
         )
         expected_loss = loss(
             expected,
             labels,
+            batch_metadata=prepared_metadata,
         )
         _close(actual_loss, expected_loss, "cpu")
         actual_loss.backward()

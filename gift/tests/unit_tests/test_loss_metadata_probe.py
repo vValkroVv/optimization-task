@@ -8,9 +8,9 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import ChunkedCELoss, CrossEntropyLoss, MTPLoss
 from torchtitan.distributed.pipeline_parallel import MetadataSilentStage
-from torchtitan.protocols.batch import BatchMetadata
 from tests.utils import make_loss_metadata
 
 
@@ -25,10 +25,10 @@ def single_rank_group(tmp_path: Path):
         dist.destroy_process_group()
 
 
-def test_mtp_backward_shape_probe_receives_empty_metadata(
+def test_mtp_backward_shape_probe_receives_shape_only_metadata(
     monkeypatch, single_rank_group
 ):
-    _, loss, hidden, targets = _case("mtp", "cpu", torch.float32)
+    _, loss, hidden, targets, _ = _case("mtp", "cpu", torch.float32)
     seen = []
     original_call = MTPLoss.__call__
 
@@ -43,7 +43,16 @@ def test_mtp_backward_shape_probe_receives_empty_metadata(
     stage._backward_metadata_inference(
         loss_fn=loss, target=targets, loss_kwargs=loss_kwargs
     )
-    assert seen == [BatchMetadata()]
+    (probe,) = seen
+    assert probe.token_mask is None
+    torch.testing.assert_close(
+        probe.ce_weights, torch.ones_like(targets, dtype=torch.float32)
+    )
+    assert probe.mtp_loss.targets.shape == (*targets.shape, 3)
+    torch.testing.assert_close(
+        probe.mtp_loss.ce_weights,
+        torch.ones_like(probe.mtp_loss.targets, dtype=torch.float32),
+    )
     assert "batch_metadata" not in loss_kwargs
 
 
@@ -59,22 +68,22 @@ def _case(kind: str, device: str, dtype: torch.dtype):
     if kind != "ce":
         loss.set_lm_head(head)
     labels = torch.tensor([[1, 2, 3, -100], [-100, 2, -100, -100]], device=device)
-    targets = loss.pack_targets(
-        labels, pre_shift_target_counts=torch.tensor([4, 2], device=device)
+    future_targets = (
+        (shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2))
+        if kind == "mtp"
+        else ()
+    )
+    metadata = make_loss_metadata(
+        labels, counts=torch.tensor([4, 2], device=device), mtp_targets=future_targets
     )
     shape = (3, 2, 4, 5) if kind == "mtp" else (2, 4, 5)
     hidden = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-    return head, loss, hidden, targets
+    return head, loss, hidden, labels, metadata
 
 
-def _call(kind, head, loss, hidden, targets):
+def _call(kind, head, loss, hidden, targets, metadata):
     pred = head(hidden) if kind == "ce" else hidden
-    return loss(
-        pred,
-        targets,
-        batch_metadata=make_loss_metadata(targets),
-        **({"document_aware_loss": True} if kind == "mtp" else {}),
-    )
+    return loss(pred, targets, batch_metadata=metadata)
 
 
 @pytest.mark.parametrize("kind", ["chunked", "mtp"])
@@ -89,7 +98,7 @@ def test_real_metadata_probe_preserves_training(
     """Real PyTorch inference leaves both empty and accumulated head grads intact."""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required for this precision case")
-    head, loss, hidden, targets = _case(kind, device, dtype)
+    head, loss, hidden, targets, loss_metadata = _case(kind, device, dtype)
     reference_head = deepcopy(head)
     reference_loss = deepcopy(loss)
     if kind != "ce":
@@ -115,8 +124,10 @@ def test_real_metadata_probe_preserves_training(
     for target in (targets[:], targets.clone()):
         actual_hidden = hidden.detach().clone().requires_grad_()
         expected_hidden = hidden.detach().clone().requires_grad_()
-        actual = _call(kind, head, loss, actual_hidden, target)
-        expected = _call(kind, reference_head, reference_loss, expected_hidden, target)
+        actual = _call(kind, head, loss, actual_hidden, target, loss_metadata)
+        expected = _call(
+            kind, reference_head, reference_loss, expected_hidden, target, loss_metadata
+        )
         actual.backward()
         expected.backward()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -141,7 +152,7 @@ def test_real_metadata_probe_preserves_training(
 @pytest.mark.parametrize("kind", ["chunked", "mtp"])
 def test_nested_probe_exception_restores_training(kind):
     """An inner exception preserves the outer probe, then normal gradients resume."""
-    head, loss, hidden, targets = _case(kind, "cpu", torch.float32)
+    head, loss, hidden, targets, loss_metadata = _case(kind, "cpu", torch.float32)
     reference_head = deepcopy(head)
     reference_loss = deepcopy(loss)
     reference_loss.set_lm_head(reference_head)
@@ -149,19 +160,21 @@ def test_nested_probe_exception_restores_training(kind):
     with loss.metadata_probe():
         with pytest.raises(ValueError, match="inference failed"):
             with loss.metadata_probe():
-                _call(kind, head, loss, hidden, targets).backward()
+                _call(kind, head, loss, hidden, targets, loss_metadata).backward()
                 assert head.weight.grad is None
                 raise ValueError("inference failed")
         probe_hidden = hidden.detach().clone().requires_grad_()
-        _call(kind, head, loss, probe_hidden, targets).backward()
+        _call(kind, head, loss, probe_hidden, targets, loss_metadata).backward()
         assert probe_hidden.grad is not None
         assert head.weight.grad is None
     with pytest.raises(ValueError, match="outer failed"):
         with loss.metadata_probe():
             raise ValueError("outer failed")
     actual_hidden = hidden.detach().clone().requires_grad_()
-    actual = _call(kind, head, loss, actual_hidden, targets)
-    expected = _call(kind, reference_head, reference_loss, reference_hidden, targets)
+    actual = _call(kind, head, loss, actual_hidden, targets, loss_metadata)
+    expected = _call(
+        kind, reference_head, reference_loss, reference_hidden, targets, loss_metadata
+    )
     actual.backward()
     expected.backward()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -190,12 +203,14 @@ def test_metadata_probe_excludes_mtp_acceptance(device, dtype, single_rank_group
     loss.acceptance_sinks.append(sink)
     hidden = torch.ones(2, 1, 5, 1, device=device, dtype=dtype, requires_grad=True)
     labels = torch.tensor([[1, 1, 1, 1, -100]], device=device)
-    targets = loss.pack_targets(
-        labels, pre_shift_target_counts=torch.tensor([5], device=device)
+    metadata = make_loss_metadata(
+        labels,
+        counts=torch.tensor([5], device=device),
+        mtp_targets=(shift_mtp_labels(labels, 1),),
     )
     stage = MetadataSilentStage(nn.Identity(), 0, 1, torch.device(device))
     stage._forward_metadata_inference((hidden,), has_backward=True)
-    stage._backward_metadata_inference(loss_fn=loss, target=targets)
+    stage._backward_metadata_inference(loss_fn=loss, target=labels)
     assert not sink
 
     outputs = []
@@ -203,8 +218,8 @@ def test_metadata_probe_excludes_mtp_acceptance(device, dtype, single_rank_group
         value = (sign * hidden).detach().requires_grad_()
         output = loss(
             value,
-            targets,
-            batch_metadata=make_loss_metadata(targets),
+            labels,
+            batch_metadata=metadata,
         )
         output.backward()
         outputs.append(output)

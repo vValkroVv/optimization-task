@@ -57,7 +57,8 @@ def _prepare(data, labels, model):
         [model],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
     )
 
 

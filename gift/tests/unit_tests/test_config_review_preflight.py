@@ -48,7 +48,7 @@ def test_world_size_cli_flag(capsys):
 def test_qwen_vision_context_parallel_fails_before_runtime():
     result = run_pre_submit(
         "configs/experiments/qwen3_vl_debug.yaml",
-        [("parallelism.context_parallel_degree", "2")],
+        [("parallelism.context_parallel.degree", "2")],
     )
     assert not result.ok
     assert any(

@@ -19,8 +19,11 @@ class SeqLengthWarmupConfig(CallbackConfig):
     def __post_init__(self) -> None:
         if self.min_seq_len <= 0:
             raise ValueError("SeqLengthWarmup min_seq_len must be positive")
-        if self.max_seq_len is not None and self.max_seq_len < self.min_seq_len:
-            raise ValueError("SeqLengthWarmup max_seq_len must be >= min_seq_len")
+        if self.max_seq_len is not None:
+            if self.max_seq_len <= 0:
+                raise ValueError("SeqLengthWarmup max_seq_len must be positive")
+            if self.warmup_steps > 0 and self.max_seq_len < self.min_seq_len:
+                raise ValueError("SeqLengthWarmup max_seq_len must be >= min_seq_len")
         if self.warmup_steps < 0:
             raise ValueError("SeqLengthWarmup warmup_steps must be non-negative")
         if self.log_interval <= 0:

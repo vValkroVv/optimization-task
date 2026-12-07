@@ -16,7 +16,6 @@ import torch
 from torch.distributed._composable.fsdp import fully_shard
 from torch.testing._internal.common_fsdp import FSDPTest
 
-from torchtitan.components.loss import cross_entropy_loss
 from torchtitan.distributed import ParallelDims
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 
@@ -363,7 +362,7 @@ class TestGraphTrainerAutoParallelNumerics(unittest.TestCase):
 class TestSimpleFSDP(FSDPTest):
     def init_test(self):
         self.optimizer = torch.optim.Adam
-        self.loss_fn = cross_entropy_loss
+        self.loss_fn = torch.nn.functional.mse_loss
         data_parallel_shard_degree = -1
         if self.mode == "replicate":
             self.dp_mesh_dim_names = ["dp_replicate"]

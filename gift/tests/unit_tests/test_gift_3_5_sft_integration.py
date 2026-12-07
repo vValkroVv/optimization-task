@@ -31,6 +31,7 @@ from tests.unit_tests.streaming_helpers import StubTokenizer
 from tests.unit_tests.norm_helpers import (
     CPUReferenceGatedRMSNorm as _CPUReferenceGatedRMSNorm,
 )
+from torchtitan.callbacks.base import Event
 from torchtitan.config.schema.models.common.norms.fused_gated_rmsnorm import (
     FusedRMSNormGatedConfig,
 )
@@ -69,8 +70,20 @@ _ROWS = [
 ]
 
 
-def _cpu_qkv_conv(qkv, weight, heads, value_heads, key_dim, value_dim, cu, norm, eps):
-    assert cu is None
+def _cpu_qkv_conv(
+    qkv,
+    weight,
+    heads,
+    value_heads,
+    key_dim,
+    value_dim,
+    cu,
+    norm,
+    eps,
+    *,
+    cu_seqlens_cpu=None,
+):
+    assert cu is None and cu_seqlens_cpu is None
     # FLA packs each key head's q, k, then its grouped value heads.
     width = qkv.shape[-1]
     conv = F.silu(
@@ -95,8 +108,8 @@ def _cpu_qkv_conv(qkv, weight, heads, value_heads, key_dim, value_dim, cu, norm,
     )
 
 
-def _cpu_gdn_scan(q, k, v, raw_decay, beta, a_log, dt_bias, cu):
-    assert cu is None
+def _cpu_gdn_scan(q, k, v, raw_decay, beta, a_log, dt_bias, cu, *, cu_seqlens_cpu=None):
+    assert cu is None and cu_seqlens_cpu is None
     ratio = v.shape[2] // q.shape[2]
     q, k = q.repeat_interleave(ratio, 2), k.repeat_interleave(ratio, 2)
     decay = -a_log.float().exp() * F.softplus(raw_decay.float() + dt_bias.float())
@@ -175,7 +188,10 @@ def _trainer(model, device="cpu", *, parallel_dims=None):
     trainer.device = torch.device(device)
     trainer.train_context = nullcontext
     trainer.loss_fn = loss
-    trainer._sample_loss = True
+    trainer._batch_pad_token_id = config.dataloader.pad_token_id
+    trainer.callbacks = SimpleNamespace(
+        handler=SimpleNamespace(callbacks=[], schedule={Event.batch_prepared: ()})
+    )
     trainer.gradient_accumulation_steps = 2
     trainer.aux_loss = AuxLossTracker(
         [model],
@@ -351,7 +367,7 @@ def test_selected_preset_resolves_required_sft_defaults():
     assert config.parallelism.expert_parallel_degree == 1
     assert config.parallelism.pipeline_parallel_degree == 1
     assert config.parallelism.tensor_parallel_degree == 1
-    assert config.parallelism.context_parallel_degree == 1
+    assert config.parallelism.context_parallel.degree == 1
     assert not config.parallelism.enable_sequence_parallel
     assert config.activation_checkpoint.mode == "selective"
     assert not config.compile.enable
@@ -476,6 +492,7 @@ def test_selected_cpu_model_matches_main_and_aux_oracle(
     validator.loss_fn = trainer.loss_fn
     validator._sample_loss = True
     validator.dl_config = trainer.config.dataloader
+    validator._batch_pad_token_id = trainer._batch_pad_token_id
     validator.aux_loss = trainer.aux_loss
     validator._builtin_loss = trainer.loss_fn
     metrics = []

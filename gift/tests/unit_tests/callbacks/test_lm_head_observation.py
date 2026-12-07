@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from tests.unit_tests.callbacks.trainer_stub import make_trainer, snapshot
+from torchtitan.callbacks.base import PreparedTokens
 from torchtitan.callbacks.builtin.monitoring import MonitoringCallback
 from torchtitan.callbacks.metrics.reducers import ParallelReducer
 from torchtitan.callbacks.metrics.stats import apply_stat_op
@@ -21,6 +22,7 @@ from torchtitan.callbacks.sources.modelling_source import (
 )
 from torchtitan.callbacks.sources.trainer_source import TrainerSource
 from torchtitan.components import _lm_head_observation, loss as loss_module
+from torchtitan.components.batch import row_loss_weights, shift_mtp_labels
 from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
 from torchtitan.config.schema.callbacks.metrics.sample import (
     AxisSpec,
@@ -37,7 +39,28 @@ from torchtitan.models.common.regularization import (
     apply_softcap,
     attach_hidden_z_loss,
 )
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import BatchMetadata, HiddenZWeights, MTPLossInputs
+
+
+def _batch_metadata(labels, num_mtp, token_mask=None):
+    targets = torch.stack(
+        [shift_mtp_labels(labels, head) for head in range(num_mtp + 1)], dim=-1
+    )
+    weights = []
+    for head_labels in targets.unbind(-1):
+        valid = head_labels.ne(IGNORE_INDEX)
+        weights.append(row_loss_weights(valid, valid.sum(dim=-1)))
+    physical = torch.ones_like(labels, dtype=torch.bool) if token_mask is None else token_mask
+    return BatchMetadata(
+        ce_weights=weights[0],
+        mtp_loss=MTPLossInputs(targets, torch.stack(weights, dim=-1)),
+        hidden_z_weights=HiddenZWeights(
+            intermediate=row_loss_weights(physical, physical.sum(dim=-1))
+        ),
+        token_mask=token_mask,
+        token_count_mask=None if token_mask is None else token_mask.cpu(),
+        num_valid_tokens=None if token_mask is None else int(token_mask.sum()),
+    )
 
 
 def _run(
@@ -52,10 +75,16 @@ def _run(
     loss_weights=(0.3,),
     num_chunks=2,
     label_rows=None,
+    padded=False,
 ):
     if label_rows is None:
         label_rows = [[2, 20, IGNORE_INDEX, 30, 3], [3, 5, 6, 9, IGNORE_INDEX]]
     labels = torch.tensor(label_rows, device=device)
+    token_mask = None
+    if padded:
+        token_mask = torch.ones_like(labels, dtype=torch.bool)
+        token_mask[0, -2:] = False
+        labels = labels.masked_fill(~token_mask, IGNORE_INDEX)
     config = Unembedding.Config(in_features=4, out_features=vocab, logit_softcap=cap)
     head = config.build().to(device=device, dtype=torch.bfloat16)
     rng = torch.Generator(device=device).manual_seed(7)
@@ -83,10 +112,7 @@ def _run(
         )
     )
     loss.set_lm_head(head)
-    valid = labels.ne(IGNORE_INDEX)
-    batch = BatchMetadata(
-        token_labels_mask=valid, pre_shift_target_counts=valid.sum(-1)
-    )
+    batch = _batch_metadata(labels, len(loss_weights), token_mask)
     dims = SimpleNamespace(
         pp=1, cp=1, tp=1, pp_enabled=False, get_optional_mesh=lambda _: None
     )
@@ -94,7 +120,7 @@ def _run(
     trainer = make_trainer(
         model_parts=[model], parallel_dims=dims, loss_fn=loss, device=device
     )
-    state = snapshot(trainer, labels=labels)
+    state = snapshot(trainer, prepared_tokens=(PreparedTokens(labels, token_mask),))
     accuracy = None
     if mode in ("full", "topk", "hidden+topk"):
         accuracy = TrainerSource(TrainerSource.Config(topk_accuracy=[1, 5, 20]))
@@ -116,6 +142,7 @@ def _run(
         source.fit_start(state)
         source.active = True
         source.batch_start(state)
+        source.batch_prepared(state)
 
     saved = []
 
@@ -151,38 +178,42 @@ def _run(
             source.close()
 
 
-@pytest.mark.parametrize("folded", [False, True])
-def test_pipeline_mtp_accuracy_stitches_main_rows(folded):
+def test_pipeline_mtp_accuracy_stitches_prepared_main_targets():
     labels = torch.tensor([[1, 2, IGNORE_INDEX], [4, 5, 6]])
     state = SimpleNamespace(
-        labels=labels,
-        parallel_dims=SimpleNamespace(get_optional_mesh=lambda _: None),
-        loss_fn_type=MTPLoss,
-        mtp_loss_weights=[0.3],
+        labels=torch.full_like(labels, IGNORE_INDEX),
+        prepared_tokens=tuple(
+            PreparedTokens(row, None) for row in labels.split(1, dim=0)
+        ),
     )
     source = TrainerSource(TrainerSource.Config(topk_accuracy=[1]))
     source.active = True
-    for targets in labels:
-        ids = (
-            torch.stack((targets, torch.zeros_like(targets)))
-            if folded
-            else targets[None]
-        )
-        source._topk_chunks.extend(ids.unsqueeze(-1).split((1, 2), dim=1))
+    source._logits_hooked = True
+    source.batch_prepared(state)
+    for row in labels.split(1, dim=0):
+        source._topk_chunks.extend(row.unsqueeze(-1).split((1, 2), dim=1))
 
     source.after_forward(state)
 
-    torch.testing.assert_close(source._counts, torch.tensor([5.0, 5.0]))
+    torch.testing.assert_close(source._counts, torch.tensor([5, 5]))
 
 
-def _reference_stats(tensor):
+def _reference_stats(tensor, *, raw_stats):
     axes = AxisSpec(names=("batch", "sequence", "hidden"))
     values = []
-    for _, plan in _HEAD_STATS:
+    for name, plan in _HEAD_STATS:
         value = tensor.detach()
         for step in plan:
             value = apply_stat_op(value, axes, step)
-        values.append(value.float())
+        if raw_stats:
+            if name in ("mean", "amean"):
+                samples = tensor.detach() if name == "mean" else tensor.detach().abs()
+                value = samples.sum(dtype=torch.float64)
+            elif name == "l2norm":
+                value = apply_stat_op(tensor.detach(), axes, plan[0]).sum()
+            elif name in ("zero_ratio", "finite_ratio", "actabs_gt_1000", "actrel_gt_100"):
+                value = (value.double() * tensor.numel()).round()
+        values.append(value.double() if raw_stats else value.float())
     return torch.stack(values)
 
 
@@ -201,29 +232,35 @@ def cuda_calls(monkeypatch):
         scales,
         cap,
         *,
-        main_rows=0,
         topk=0,
         stats=False,
         grad_stats=False,
+        raw_stats=False,
     ):
         raw = logits.detach().clone().requires_grad_()
         public = apply_softcap(raw, cap)
-        losses = loss_module._cross_entropy_per_token(public.float(), labels)
+        losses = torch.nn.functional.cross_entropy(
+            public.float().flatten(0, -2),
+            labels.flatten(),
+            reduction="none",
+            ignore_index=IGNORE_INDEX,
+        ).view_as(labels)
         grad_raw, grad_public = torch.autograd.grad(
-            (losses * scales[:, None]).sum(), (raw, public)
+            (losses * scales).sum(), (raw, public)
         )
         logits.copy_(grad_raw)
-        ids = public.detach().topk(topk, dim=-1).indices[:main_rows] if topk else None
-        out = _reference_stats(public) if stats else None
-        grad = _reference_stats(grad_public) if grad_stats else None
+        main = public if public.ndim == 3 else public.select(-2, 0)
+        ids = main.detach().topk(topk, dim=-1).indices if topk else None
+        out = _reference_stats(public, raw_stats=raw_stats) if stats else None
+        grad = _reference_stats(grad_public, raw_stats=raw_stats) if grad_stats else None
         return losses.detach(), ids, out, grad
 
-    def observed(*args, main_rows, topk, stats, softcap_cache, grad_stats=None):
+    def observed(*args, topk, stats, softcap_cache, raw_stats, grad_stats=None):
         if grad_stats is None:
             grad_stats = stats
-        calls.append((main_rows, topk, stats, grad_stats))
+        calls.append((topk, stats, grad_stats))
         return simulate(
-            *args, main_rows=main_rows, topk=topk, stats=stats, grad_stats=grad_stats
+            *args, topk=topk, stats=stats, grad_stats=grad_stats, raw_stats=raw_stats
         )
 
     def plain(*args):
@@ -278,7 +315,7 @@ def test_pipeline_accuracy_keeps_consuming_ce_with_stock_hook(cuda_calls):
         sharding_backend=FSDP2Backend(),
     )
     callback.fit_start(snapshot(trainer, step=0))
-    observed = (1, 2, False, False)
+    observed = (2, False, False)
     expected_dispatch = {1: ["plain"] * 4, 2: [observed] * 4, 3: [], 4: []}
     results = []
     try:
@@ -286,8 +323,14 @@ def test_pipeline_accuracy_keeps_consuming_ce_with_stock_hook(cuda_calls):
             cuda_calls.clear()
             head.zero_grad(set_to_none=True)
             step_hidden = hidden.detach().requires_grad_()
-            state = snapshot(trainer, step=step, labels=labels)
+            micro_targets = labels.split(1, dim=0)
+            state = snapshot(
+                trainer,
+                step=step,
+                prepared_tokens=tuple(PreparedTokens(row, None) for row in micro_targets),
+            )
             callback.batch_start(state)
+            callback.batch_prepared(state)
             foreign_outputs = []
 
             def save_output(_module, _inputs, output):
@@ -298,14 +341,14 @@ def test_pipeline_accuracy_keeps_consuming_ce_with_stock_hook(cuda_calls):
             ):
                 values = []
                 for micro_hidden, micro_labels in zip(
-                    step_hidden.split(1, dim=1), labels.split(1, dim=0), strict=True
+                    step_hidden.split(1, dim=1), micro_targets, strict=True
                 ):
-                    valid = micro_labels.ne(IGNORE_INDEX)
-                    metadata = BatchMetadata(
-                        token_labels_mask=valid, pre_shift_target_counts=valid.sum(-1)
-                    )
                     values.append(
-                        loss(micro_hidden, micro_labels, batch_metadata=metadata)
+                        loss(
+                            micro_hidden,
+                            micro_labels,
+                            batch_metadata=_batch_metadata(micro_labels, 1),
+                        )
                     )
                 value = torch.stack(values).sum()
                 value.backward()
@@ -337,16 +380,16 @@ def test_pipeline_accuracy_keeps_consuming_ce_with_stock_hook(cuda_calls):
 @pytest.mark.parametrize(
     "cap,mode,hook,dispatch",
     [
-        (0.0, "full", None, (2, 20, True, True)),
-        (30.0, "full", None, (2, 20, True, True)),
-        (30.0, "output", None, (0, 0, True, False)),
-        (30.0, "grad_output", None, (0, 0, False, True)),
-        (30.0, "topk", None, (2, 20, False, False)),
+        (0.0, "full", None, (20, True, True)),
+        (30.0, "full", None, (20, True, True)),
+        (30.0, "output", None, (0, True, False)),
+        (30.0, "grad_output", None, (0, False, True)),
+        (30.0, "topk", None, (20, False, False)),
         (0.0, "hidden", None, "plain"),
-        (30.0, "hidden+topk", None, (2, 20, False, False)),
+        (30.0, "hidden+topk", None, (20, False, False)),
         (30.0, "full", "pre", None),
         (0.0, "full", "weight", None),
-        (0.0, "full", "hidden_z", (2, 20, True, True)),
+        (0.0, "full", "hidden_z", (20, True, True)),
         (30.0, "full", "hidden_z", None),
         (0.0, "off", "hidden_z", "plain"),
     ],
@@ -359,30 +402,45 @@ def test_observation_matches_public_hooks(cuda_calls, cap, mode, hook, dispatch)
 
     training, (ids, counts), records, saved = _run(**kwargs, use_cuda_ce=True)
     assert cuda_calls == ([] if dispatch is None else [dispatch, dispatch])
-    rows = 2 if dispatch else 4
-    torch.testing.assert_close(ids, tuple(chunk[:rows] for chunk in base_ids))
+    torch.testing.assert_close(ids, base_ids)
     torch.testing.assert_close((training, counts), (base, base_counts))
     assert list(records) == list(base_records)
     for name, record in records.items():
         torch.testing.assert_close(record.value, base_records[name].value)
         assert record.pending_stages == base_records[name].pending_stages
+        assert record.sum_count == base_records[name].sum_count
     if hook in ("pre", "weight"):
         assert len(saved) == (2 if hook == "pre" else 1)
         torch.testing.assert_close(saved, base_saved)
 
 
+def test_padded_head_observations_use_native_token_mask(cuda_calls):
+    base = _run(cap=30.0, padded=True)
+    result = _run(cap=30.0, padded=True, use_cuda_ce=True)
+    assert cuda_calls == []
+    torch.testing.assert_close(result[:2], base[:2])
+    assert list(result[2]) == list(base[2])
+    for name, record in result[2].items():
+        torch.testing.assert_close(record.value, base[2][name].value)
+        assert record.sum_count == base[2][name].sum_count
+    pooled = result[2]["activations_amean/lm_head_output.0"]
+    assert pooled.sum_count
+    assert pooled.value[-1].item() == 8 * 2 * 32  # Valid tokens * heads * vocab.
+
+
 def test_head_metric_runs_reduce_even_if_step_has_stat(cuda_calls):
-    mean = ReduceStageConfig(group="dp", op="mean")
+    mean = ReduceStageConfig(group=None, op="mean")
     metric = MetricConfig(
         name="amean",
-        reduce=ReduceConfig(group="dp"),
+        reduce=ReduceConfig(group="loss"),
         steps=[
             MetricStepConfig(kind="reduce", stat=StatOpConfig(op="abs"), reduce=mean),
             MetricStepConfig(kind="stat", stat=StatOpConfig(op="mean")),
-            MetricStepConfig(kind="reduce", reduce=mean),
+            MetricStepConfig(kind="reduce", reduce=ReduceStageConfig(group="loss")),
         ],
     )
     _, _, records, _ = _run(use_cuda_ce=True, metric=metric)
+    assert cuda_calls == []
     torch.testing.assert_close(
         records["activations_amean/lm_head_output.0"].value, torch.tensor(-3.0)
     )
@@ -397,9 +455,9 @@ def test_head_observation_releases_lut_without_cyclic_gc(exit_mode):
     gc_enabled = gc.isenabled()
     gc.disable()
     try:
-        with head.register_forward_hook(hook):
+        with head.register_forward_hook(hook, with_kwargs=True):
             compatible, observation = _lm_head_observation.select_head_observation(
-                head, 1, allow_modelling=True
+                head, allow_modelling=True
             )
             assert compatible and observation is not None
             observer_ref = weakref.ref(observation)
@@ -481,9 +539,7 @@ def test_cuda_observation_preserves_unobserved_training_bits(
     _, (native_ids, native_counts), native_records, _ = _run(**kwargs, mode=mode)
     if mode == "full":
         assert len(ids) == kwargs.get("num_chunks", 2)
-    torch.testing.assert_close(
-        ids, tuple(chunk[:2] for chunk in native_ids), rtol=0, atol=0
-    )
+    torch.testing.assert_close(ids, native_ids, rtol=0, atol=0)
     torch.testing.assert_close(counts, native_counts, rtol=0, atol=0)
     assert native_records
     assert list(records) == list(native_records)

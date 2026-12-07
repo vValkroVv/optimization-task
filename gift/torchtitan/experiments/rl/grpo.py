@@ -286,7 +286,7 @@ class RLTrainer(Configurable):
             * dp_shard
             * p.tensor_parallel_degree
             * p.pipeline_parallel_degree
-            * p.context_parallel_degree
+            * p.context_parallel.degree
         )
 
     def _shard_episodes(self, episodes: list[Episode]) -> list[list[Episode]]:

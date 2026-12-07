@@ -43,6 +43,7 @@ import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 from torch.distributed.fsdp import FSDPModule  # noqa: E402
 
+from tests.utils import make_loss_metadata
 from torchtitan.components.loss import ChunkedCELoss  # noqa: E402
 
 _B, _S, _D, _V = 2, 8, 4, 16
@@ -141,19 +142,19 @@ def _inputs(*, requires_grad: bool = True) -> Any:
     torch.manual_seed(1)
     hidden = torch.randn(_B, _S, _D, requires_grad=requires_grad)
     labels = torch.randint(0, _V, (_B, _S))
-    targets = (
-        ChunkedCELoss.Config()
-        .build()
-        .pack_targets(labels, pre_shift_target_counts=(labels != -100).sum(dim=-1))
-    )
-    return hidden, targets
+    return hidden, labels
 
 
 def _run(
     loss_fn: ChunkedCELoss, *, sync_all_reduce: bool = True, **kwargs: Any
 ) -> torch.Tensor:
     hidden, labels = _inputs(**kwargs)
-    return loss_fn(hidden, labels, sync_all_reduce=sync_all_reduce)
+    return loss_fn(
+        hidden,
+        labels,
+        sync_all_reduce=sync_all_reduce,
+        batch_metadata=make_loss_metadata(labels),
+    )
 
 
 def test_the_unit_is_held_gathered_and_released_once_at_the_end() -> None:
@@ -258,11 +259,11 @@ def test_an_unsharded_head_is_left_alone() -> None:
     plain = nn.Linear(_D, _V, bias=False)
     reference = _loss(lm_head=plain)
     hidden, labels = _inputs()
-    expected = reference(hidden, labels)
+    expected = reference(hidden, labels, batch_metadata=make_loss_metadata(labels))
 
     loss_fn = _loss()
     hidden, labels = _inputs()
-    actual = loss_fn(hidden, labels)
+    actual = loss_fn(hidden, labels, batch_metadata=make_loss_metadata(labels))
 
     assert torch.allclose(expected, actual)
 
@@ -285,7 +286,12 @@ def test_the_protocol_calls_do_not_change_the_number() -> None:
     many.lm_head = head
     many.reset_components()
 
-    assert torch.allclose(one(hidden, labels), many(hidden, labels), atol=1e-6)
+    metadata = make_loss_metadata(labels)
+    assert torch.allclose(
+        one(hidden, labels, batch_metadata=metadata),
+        many(hidden, labels, batch_metadata=metadata),
+        atol=1e-6,
+    )
 
 
 def test_validation_takes_no_backward() -> None:

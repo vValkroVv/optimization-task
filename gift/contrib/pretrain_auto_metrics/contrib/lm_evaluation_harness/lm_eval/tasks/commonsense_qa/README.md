@@ -45,6 +45,7 @@ Homepage: https://www.tau-nlp.org/commonsenseqa
 #### Tasks
 
 * `commonsense_qa`: Represents the "random" split from the paper. Uses an MMLU-style prompt, as (presumably) used by Llama evaluations.
+* `commonsense_qa_cloze`: Cloze formulation without lettered options: `Question: ...\nAnswer:` followed by each answer text, scored by log-likelihood (`acc`, `acc_norm`). This is the format used for small base models in the FineWeb ablations and OLMES (CF); the lettered `commonsense_qa` stays near chance for models below ~7B. 24 validation questions repeat an answer text among the options; duplicate options are dropped so that the gold is a single choice (a list-valued target renders the few-shot answers as indices).
 
 ### Checklist
 

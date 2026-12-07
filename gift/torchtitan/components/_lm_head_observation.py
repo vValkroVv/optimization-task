@@ -26,16 +26,18 @@ class HeadObservation:
         hooks: HeadHooks,
         topk: "HeadTopKHook | None",
         modelling: "HeadModellingHook | None",
-        main_rows: int,
+        *,
+        native_topk: bool = False,
     ) -> None:
         self.head = head
         self.hooks = hooks
-        self.topk = topk if topk is not None and topk.should_capture() else None
+        topk_active = topk is not None and topk.should_capture()
+        self.native_topk = native_topk and topk_active
+        self.topk = topk if topk_active and not native_topk else None
         self.modelling = modelling
         self.k = self.topk.k if self.topk is not None else 0
         self.output_stats = modelling is not None and modelling.output_stats
         self.grad_stats = modelling is not None and modelling.grad_stats
-        self.main_rows = main_rows
         self.softcap_cache: dict[tuple[float, torch.device], torch.Tensor] = {}
 
     @property
@@ -100,32 +102,33 @@ class HeadObservation:
             labels,
             scales,
             cap,
-            main_rows=self.main_rows if self.k else 0,
             topk=self.k,
             stats=self.output_stats,
             grad_stats=self.grad_stats,
+            raw_stats=self.output_stats or self.grad_stats,
             softcap_cache=self.softcap_cache,
         )
         if result is None:
             return None
         losses, ids, output, grad_output = result
-        if self.output_stats or self.grad_stats:
-            assert self.modelling is not None
-            self.modelling.emit(logits, output, grad_output)
-        if self.topk is not None:
-            assert ids is not None
-            self.topk.emit(ids)
+        for hook in self.hooks[0]:
+            if hook is self.modelling and (self.output_stats or self.grad_stats):
+                self.modelling.emit(logits, output, grad_output)
+            elif hook is self.topk:
+                assert ids is not None
+                self.topk.emit(ids)
         return losses
 
     def capture_reference(self, logits: torch.Tensor) -> None:
-        if self.modelling is not None:
-            self.modelling.capture_output(logits)
-        if self.topk is not None:
-            self.topk.capture_output(logits, self.main_rows)
+        for hook in self.hooks[0]:
+            if hook is self.modelling:
+                self.modelling.capture_output(self.head, logits)
+            elif hook is self.topk:
+                self.topk.capture_output(logits)
 
 
 def select_head_observation(
-    head: torch.nn.Module, main_rows: int, *, allow_modelling: bool
+    head: torch.nn.Module, *, allow_modelling: bool, native_topk: bool = False
 ) -> tuple[bool, HeadObservation | None]:
     """Return CE hook compatibility and any stock observers to hand off."""
     hooks = head_output_hooks(head)
@@ -159,4 +162,4 @@ def select_head_observation(
         or not same_module_hook(backward[0], modelling.backward)
     ):
         return False, None
-    return True, HeadObservation(head, hooks, topk, modelling, main_rows)
+    return True, HeadObservation(head, hooks, topk, modelling, native_topk=native_topk)

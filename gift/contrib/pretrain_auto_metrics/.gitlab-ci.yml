@@ -19,7 +19,7 @@ workflow:
 
 variables:
   REGISTRY_BASE: "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0"
-  PAM_IMAGE: "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_11_24_commit17b920fa"
+  PAM_IMAGE: "cr.ai.cloud.ru/19d74875-55e7-4f05-92d7-5bff1b43b8a0/pretrain-auto-metrics_custom:2026_12_04_commit5daeedc1"
   GENERATIONS_S3: "gigaeye-s3:gigaeye-pretrain-checkpoints/pretrain-auto-metrics-e2e-generations"
   DOCKERFILE_PATH: "Dockerfile"
   MYPY_CONFIG_FILE: "mypy.ini"
@@ -30,7 +30,7 @@ variables:
 .build:pam_docker_base:
   extends: .build:docker_base
   tags:
-    - advanced-heavy-6
+    - advanced
   before_script:
     - git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ai.cloud.ru/gigallms/ci-cd.git
     - bash ci-cd/scripts/download_dependencies_s3.sh
@@ -275,7 +275,7 @@ variables:
       git -C widesearch-bench checkout --detach FETCH_HEAD
       git -C widesearch-bench rev-parse HEAD > widesearch-bench/widesearch_version.txt
       git clone --no-checkout \
-          https://huggingface.co/datasets/ByteDance-Seed/WideSearch \
+          https://${WIDESEARCH_DATA_REPO_URL} \
           widesearch-bench/dataset
       git -C widesearch-bench/dataset fetch --depth 1 origin "${WIDESEARCH_DATA_REF}"
       git -C widesearch-bench/dataset checkout --detach FETCH_HEAD
@@ -362,7 +362,7 @@ build:custom_sglang:
 
 push:papaya_opensource:
   tags:
-    - advanced-heavy-6
+    - advanced_heavy
   extends:
     - .build:papaya_docker
   timeout: 8h
@@ -375,7 +375,7 @@ push:papaya_opensource:
 
 push:papaya_custom:
   tags:
-    - advanced-heavy-6
+    - advanced_heavy
   extends:
     - .build:papaya_docker
   timeout: 8h

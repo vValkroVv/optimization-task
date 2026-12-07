@@ -32,48 +32,45 @@ callbacks:
         metrics:
           - name: amax
             pipeline: [{op: abs_max}]
-            reduce: &over_data_max
-              stages: [{group: dp, op: max}, {group: cp, op: max}]
+            reduce: &loss_max {group: loss, op: max}
           - name: amean
             pipeline: [{op: abs}, {op: mean}]
-            reduce: &over_data_mean
-              stages: [{group: dp, op: mean}, {group: cp, op: mean}]
+            reduce: &loss_mean {group: loss, op: mean}
           - name: l2norm
             pipeline: [{op: norm, dim: -1}, {op: mean}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: mean
             pipeline: [{op: mean}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: std
             pipeline: [{op: std}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: rms
             pipeline: [{op: rms}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: max
             pipeline: [{op: max}]
-            reduce: *over_data_max
+            reduce: *loss_max
           - name: min
             pipeline: [{op: min}]
-            reduce:
-              stages: [{group: dp, op: min}, {group: cp, op: min}]
+            reduce: {group: loss, op: min}
           - name: zero_ratio
             pipeline: [{op: zero_ratio}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: finite_ratio
             pipeline: [{op: finite_ratio}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: kurtosis
             pipeline: [{op: kurtosis}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           # Massive-activation detectors: fraction of |x| above an absolute
           # threshold and above threshold * mean(|x|) (llm-f actabs/actrel).
           - name: actabs_gt_1000
             pipeline: [{op: actabs, threshold: 1000.0}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
           - name: actrel_gt_100
             pipeline: [{op: actrel, threshold: 100.0}]
-            reduce: *over_data_mean
+            reduce: *loss_mean
         moe:
           expert_weights: true
           per_expert_tokens: true

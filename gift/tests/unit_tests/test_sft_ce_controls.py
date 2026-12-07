@@ -1,17 +1,22 @@
 """CE scalar and element-gradient oracles, including pre-forward execution scaling."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.utils import make_loss_metadata
 from torchtitan.components.batch import (
     input_horizon_mask,
-    prepare_batch_metadata,
+    prepare_decoder_batch,
+    shift_mtp_labels,
     split_pipeline_batch,
 )
 from torchtitan.components.loss import ChunkedCELoss, CrossEntropyLoss, MTPLoss
+from torchtitan.config import ParallelismConfig
 from torchtitan.datasets.streaming.text.collators import TextSFTCollator
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 
 
 def fixture():
@@ -40,6 +45,30 @@ def oracle(logits, labels, physical, positions, raw, mode, eps):
     ).view_as(labels)
     losses = losses + eps * logits.float().logsumexp(-1).square() * (labels != -100)
     return (losses.sum(-1) / raw.clamp_min(1)).mean()
+
+
+def _prepare_metadata(data, labels, *, num_mtp_heads=0):
+    decoder = SimpleNamespace(
+        training=True,
+        _num_mtp_heads=num_mtp_heads,
+        _needs_token_labels_mask=True,
+        _needs_mtp_horizons=True,
+        attention_config=SimpleNamespace(
+            mask_type=MaskType.BLOCK_CAUSAL,
+            attention_mask_kind=AttentionMaskKind.VARLEN,
+        ),
+    )
+    _, _, _, kwargs = prepare_decoder_batch(
+        data,
+        labels,
+        [decoder],
+        parallel_dims=SimpleNamespace(cp_enabled=False),
+        parallelism=ParallelismConfig(),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
+        sft_mode=True,
+    )
+    return kwargs["batch_metadata"]
 
 
 @pytest.mark.parametrize("mode", ["reference_rows"])
@@ -84,11 +113,7 @@ def test_ce_scalar_and_element_gradients(mode, chunks, execution_scale, compiled
     loss.execution_scale = execution_scale
     values = []
     for part in [slice(None)]:
-        metadata = BatchMetadata(
-            token_mask=physical[part],
-            positions=positions[part],
-            pre_shift_target_counts=raw[part],
-        )
+        metadata = make_loss_metadata(labels[part], counts=raw[part])
         features = actual_hidden[part]
         value = loss(
             features if chunks else head(features),
@@ -109,7 +134,7 @@ def test_mtp_head_denominators_and_gradients(mode, chunks):
     stacked = torch.stack((hidden, hidden * 1.7, hidden * 0.4)).requires_grad_()
     reference = stacked.detach().clone().requires_grad_()
     expected_weight = weight.clone().requires_grad_()
-    targets = [labels] + [MTPLoss._shift_labels(labels, k, positions) for k in (1, 2)]
+    targets = [labels] + [shift_mtp_labels(labels, k, positions) for k in (1, 2)]
     expected = sum(
         scale
         * oracle(
@@ -130,23 +155,21 @@ def test_mtp_head_denominators_and_gradients(mode, chunks):
         num_chunks=chunks, z_loss_eps=0.02, loss_weights=[0.3, 0.7]
     ).build()
     loss.set_lm_head(head)
-    metadata = BatchMetadata(
-        positions=positions,
-        token_mask=physical,
-        pre_shift_target_counts=raw,
-        mtp_heads=tuple(
-            BatchMetadata(
-                positions=positions,
-                token_mask=physical,
-            )
-            for target in targets[1:]
-        ),
+    metadata = _prepare_metadata(
+        {
+            "input": torch.ones_like(labels),
+            "positions": positions,
+            "token_mask": physical,
+            "token_labels_mask": physical,
+            "pre_shift_target_counts": raw,
+        },
+        labels,
+        num_mtp_heads=2,
     )
     value = loss(
         stacked,
         labels,
         batch_metadata=metadata,
-        document_aware_loss=True,
     )
     value.backward()
     torch.testing.assert_close(value, expected)
@@ -218,9 +241,27 @@ def test_compiled_ce_policy_scalar_and_element_gradients(mode, chunks):
 
 
 def test_trainer_supplies_execution_scale_before_forward():
+    from torchtitan.callbacks.base import Event
     from tests.unit_tests.test_trainer_sample_loss import _trainer
 
     trainer = _trainer(CrossEntropyLoss.Config())
+    trainer._batch_pad_token_id = 0
+    trainer.callbacks.handler = SimpleNamespace(
+        callbacks=[], schedule={Event.batch_prepared: ()}
+    )
+    model = trainer.model_parts[0]
+    model._num_mtp_heads = 0
+    model._needs_token_labels_mask = True
+    model.attention_config = SimpleNamespace(
+        mask_type=MaskType.CAUSAL, attention_mask_kind=AttentionMaskKind.NONE
+    )
+    state = trainer.aux_loss._states[0]
+    seen = []
+    model.register_forward_pre_hook(
+        lambda *_: seen.append(
+            (state.execution_scale.clone(), trainer.loss_fn.execution_scale)
+        )
+    )
     trainer.forward_backward_step(
         input_dict={
             "input": torch.tensor([[1, 2, 3, 4]]),
@@ -230,14 +271,13 @@ def test_trainer_supplies_execution_scale_before_forward():
         },
         labels=torch.tensor([[2, 3, -100, -100]]),
     )
-    state = trainer.aux_loss._states[0]
-    torch.testing.assert_close(state.execution_scale, torch.tensor(0.5))
-    assert trainer.loss_fn.execution_scale == 0.5
+    ((aux_scale, loss_scale),) = seen
+    torch.testing.assert_close(aux_scale, torch.tensor(0.5))
+    assert loss_scale == 0.5
 
 
 def test_split_metadata_keeps_local_row_counts_int64():
     _, _, labels, physical, positions, raw = fixture()
-    model = torch.nn.Linear(1, 1)
     inputs = {
         "input": torch.ones_like(labels),
         "positions": positions,
@@ -254,13 +294,9 @@ def test_split_metadata_keeps_local_row_counts_int64():
     for row, (data, target) in enumerate(
         split_pipeline_batch(inputs, labels, batch_size=3, num_microbatches=3)
     ):
-        metadata = prepare_batch_metadata(
-            data,
-            target,
-            [model],
-            positions=data["positions"],
-            token_mask=data["token_mask"],
-            sft_mode=True,
+        metadata = _prepare_metadata(data, target)
+        torch.testing.assert_close(data["pre_shift_target_counts"], raw[row : row + 1])
+        torch.testing.assert_close(
+            metadata.ce_weights, (target != -100).float() / raw[row]
         )
-        torch.testing.assert_close(metadata.pre_shift_target_counts, raw[row : row + 1])
         torch.testing.assert_close(metadata.token_mask, data["token_mask"])

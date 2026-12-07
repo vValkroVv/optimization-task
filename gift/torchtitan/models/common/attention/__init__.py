@@ -36,6 +36,7 @@ from .softmax import (
 
 from .varlen_meta import (
     create_varlen_metadata_for_document,
+    create_varlen_metadata_from_cu_seqlens,
     pack_varlen_qkv,
     unpack_varlen_out,
     VarlenMetadata,
@@ -77,6 +78,7 @@ __all__ = [
     "VarlenMetadata",
     "create_attention_mask",
     "create_varlen_metadata_for_document",
+    "create_varlen_metadata_from_cu_seqlens",
     "get_causal_mask_mod",
     "get_document_mask_mod",
     "get_fixed_block_mask_mod",

@@ -16,7 +16,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 from tests.unit_tests.config_helpers import load_model_spec
-from torchtitan.config.configs import ParallelismConfig
+from torchtitan.config import CPConfig, ParallelismConfig
 from torchtitan.distributed import ParallelDims
 from torchtitan.models.llama3.parallelize import apply_fsdp
 
@@ -52,15 +52,15 @@ class TestParallelDimsValidation(unittest.TestCase):
         config = ParallelismConfig(
             data_parallel_replicate_degree=2,
             data_parallel_shard_degree=-1,
-            context_parallel_degree=1,
+            context_parallel=CPConfig(degree=2),
             tensor_parallel_degree=2,
             pipeline_parallel_degree=1,
             expert_parallel_degree=1,
         )
         parallel_dims = ParallelDims.from_config(config, world_size=8)
         self.assertEqual(parallel_dims.dp_replicate, 2)
-        self.assertEqual(parallel_dims.dp_shard, 2)  # auto-calculated: 8 / (2*1*2*1)
-        self.assertEqual(parallel_dims.cp, 1)
+        self.assertEqual(parallel_dims.dp_shard, 1)
+        self.assertEqual(parallel_dims.cp, 2)
         self.assertEqual(parallel_dims.tp, 2)
         self.assertEqual(parallel_dims.pp, 1)
         self.assertEqual(parallel_dims.ep, 1)
@@ -445,7 +445,7 @@ class TestSpmdMeshesLegacy(DTensorTestBase):
 
 
 class TestSpmdMeshesFullDTensor(DTensorTestBase):
-    """spmd_meshes() under full_dtensor."""
+    """Storage and compute meshes with CP enabled."""
 
     @property
     def world_size(self):
@@ -458,8 +458,8 @@ class TestSpmdMeshesFullDTensor(DTensorTestBase):
         ):
             pd = ParallelDims(
                 dp_replicate=2,
-                dp_shard=2,
-                cp=1,
+                dp_shard=1,
+                cp=2,
                 tp=2,
                 pp=1,
                 ep=1,
@@ -468,11 +468,14 @@ class TestSpmdMeshesFullDTensor(DTensorTestBase):
             )
             pd.build_mesh()
 
-            # Dense mesh keeps dp_shard separate (no 'fsdp' flatten), in
-            # canonical outer-to-inner order; cp filtered out (disabled).
             meshes = pd.spmd_meshes()
             dense = next(m for m in meshes if "tp" in (m.mesh_dim_names or ()))
-            self.assertEqual(dense.mesh_dim_names, ("dp_replicate", "dp_shard", "tp"))
+            self.assertEqual(dense.mesh_dim_names, ("dp_replicate", "fsdp", "tp"))
+            cp = pd.get_mesh("cp")
+            self.assertEqual(cp.mesh_dim_names, ("cp",))
+            self.assertEqual(cp.size(), 2)
+            self.assertEqual(dense["fsdp"].size(), cp.size())
+            self.assertEqual(dense["fsdp"].mesh, cp.mesh)
 
 
 class TestParallelDimsWorld8MeshOperations(DTensorTestBase):

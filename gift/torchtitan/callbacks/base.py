@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, ClassVar, TypeAlias
+from typing import Any, ClassVar, NamedTuple, TypeAlias
 
 import torch
 from torch.distributed.checkpoint.stateful import Stateful
@@ -22,6 +22,7 @@ class Event(StrEnum):
     before_dataloader = "before_dataloader"
     after_dataloader = "after_dataloader"
     microbatch_start = "microbatch_start"
+    batch_prepared = "batch_prepared"
     after_forward = "after_forward"
     before_optimizer_step = "before_optimizer_step"
     after_optimizer_step = "after_optimizer_step"
@@ -42,6 +43,7 @@ _FLUSH_EVENTS: frozenset[Event] = frozenset({Event.batch_end, Event.fit_end})
 _PAYLOAD: Mapping[Event, frozenset[str]] = {
     Event.after_dataloader: frozenset({"input_dict", "labels"}),
     Event.microbatch_start: frozenset({"microbatch_idx"}),
+    Event.batch_prepared: frozenset({"prepared_tokens"}),
     Event.after_forward: frozenset(
         {"input_dict", "labels", "loss", "global_valid_tokens", "microbatch_idx"}
     ),
@@ -59,6 +61,7 @@ STEP_EVENTS: frozenset[Event] = frozenset(
         Event.before_dataloader,
         Event.after_dataloader,
         Event.microbatch_start,
+        Event.batch_prepared,
         Event.after_forward,
         Event.before_optimizer_step,
         Event.after_optimizer_step,
@@ -86,6 +89,13 @@ class Mutation(StrEnum):
 # --------------------------------------------------------------------------- #
 
 
+class PreparedTokens(NamedTuple):
+    """Local MAIN targets and physical token mask for one model forward."""
+
+    labels: torch.Tensor
+    token_mask: torch.Tensor | None
+
+
 @dataclass(slots=True)
 class MutableState:
     """What a :class:`Mutator` sees: the trainer, plus the event's payload.
@@ -102,6 +112,7 @@ class MutableState:
     grad_norm: torch.Tensor | None = None
     global_valid_tokens: torch.Tensor | None = None
     microbatch_idx: int | None = None
+    prepared_tokens: tuple[PreparedTokens, ...] = ()
     metrics: dict[str, Any] | None = None
     # Filled by the callbacks of one event, emitted once when the event ends.
     _records: list = field(default_factory=list, repr=False)
@@ -175,6 +186,7 @@ class ObserverState:
     grad_norm: torch.Tensor | None = None
     global_valid_tokens: torch.Tensor | None = None
     microbatch_idx: int | None = None
+    prepared_tokens: tuple[PreparedTokens, ...] = ()
     metrics: Mapping[str, Any] | None = None
     last_saved_checkpoint: str | None = None
     # The trainer's device counter itself (or an int): converting it here would
@@ -314,6 +326,7 @@ class ObserverState:
             grad_norm=mutable.grad_norm,
             global_valid_tokens=mutable.global_valid_tokens,
             microbatch_idx=mutable.microbatch_idx,
+            prepared_tokens=mutable.prepared_tokens,
             metrics=_read_only(mutable.metrics),
             last_saved_checkpoint=trainer.checkpointer.last_saved_path,
             ntokens_seen=trainer.ntokens_seen,
@@ -366,6 +379,9 @@ class Callback:
         pass
 
     def microbatch_start(self, state: Any) -> None:
+        pass
+
+    def batch_prepared(self, state: Any) -> None:
         pass
 
     def after_forward(self, state: Any) -> None:

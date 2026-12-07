@@ -10,7 +10,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 
 from torchtitan.config.schema.protocols.sharding import Replicate
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import BatchMetadata, HiddenZWeights, SequenceShard
 from torchtitan.protocols.module import Module
 from torchtitan.protocols.sharding import LocalMapConfig, ShardingConfig
 
@@ -48,10 +48,15 @@ def test_metadata_sharding_preserves_row_context_and_places_masks(dims):
     )
     module._validate_input_sharding_keys()
     mask = torch.tensor([[True, True, False]])
+    weights = torch.tensor([[0.5, 0.5, 0.0]])
+    shard = SequenceShard(offset=3, length=3, valid_length=2)
     metadata = BatchMetadata(
         token_mask=mask,
         token_labels_mask=mask,
-        pre_shift_target_counts=torch.tensor([2]),
+        ce_weights=weights,
+        hidden_z_weights=HiddenZWeights(intermediate=weights, final=weights),
+        sequence_shape=(2, 3),
+        sequence_shard=shard,
     )
     args, kwargs = module._redistribute_inputs(
         dims,
@@ -64,12 +69,17 @@ def test_metadata_sharding_preserves_row_context_and_places_masks(dims):
     for name in (
         "token_mask",
         "token_labels_mask",
-        "pre_shift_target_counts",
+        "ce_weights",
     ):
         assert isinstance(getattr(context, name), DTensor)
         torch.testing.assert_close(
             getattr(context, name).to_local(), getattr(metadata, name)
         )
+    for weight in context.hidden_z_weights:
+        assert isinstance(weight, DTensor)
+        torch.testing.assert_close(weight.to_local(), weights)
+    assert context.sequence_shape == (2, 3)
+    assert context.sequence_shard == shard
     selected = context.token_mask
     actual = (args[0].sum(-1) * selected).to_local()
     torch.testing.assert_close(actual, torch.tensor([[2.0, 2.0, 0.0]]))

@@ -1,0 +1,18 @@
+dataset_path: ehovy/race
+output_type: multiple_choice
+training_split: train
+test_split: test
+process_docs: !function preprocess_race.process_docs_per_question
+doc_to_text: "Article: {{article}}\n\n{{demos}}Q: {{question}}\nA:"
+doc_to_target: "{{['A', 'B', 'C', 'D'].index(answer)}}"
+doc_to_choice: "{{options}}"
+num_fewshot: 0
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+  - metric: acc_norm
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

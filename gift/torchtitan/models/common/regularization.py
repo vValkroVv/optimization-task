@@ -6,7 +6,6 @@ z-loss on activation magnitudes, and tanh soft-capping of logits.
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -18,6 +17,12 @@ from torchtitan.config.schema.models.common.regularization import (
 )
 
 from torchtitan.models.common.aux_loss_math import hidden_z_loss
+from torchtitan.protocols.batch import (
+    BatchMetadata,
+    HiddenZWeights,
+    batch_metadata_scope as hidden_z_loss_sequence,
+    current_batch_metadata,
+)
 
 __all__ = [
     "AddAuxiliaryLoss",
@@ -27,6 +32,8 @@ __all__ = [
     "apply_softcap",
     "AuxLossState",
     "declare_aux_loss",
+    "get_hidden_z_weight_requirements",
+    "needs_cp_full_token_mask",
     "wire_aux_loss",
 ]
 
@@ -57,9 +64,35 @@ def declare_aux_loss(module: nn.Module, *kinds: str) -> None:
     setattr(module, _KINDS_ATTR, kept + tuple(k for k in kinds if k not in kept))
     if not hasattr(module, _TOTALS_ATTR):
         setattr(module, _TOTALS_ATTR, {})
-        module._hidden_token_mask = None
-        module._hidden_chunk_row_counts = None
-        cast(Any, module).pre_shift_target_counts = None
+
+
+def get_hidden_z_weight_requirements(
+    model_parts: list[nn.Module],
+) -> tuple[bool, bool]:
+    """Resolve intermediate/final weight consumers once after runtime setup."""
+    loss_kinds = {
+        kind
+        for part in model_parts
+        for module in part.modules()
+        for kind in getattr(module, _KINDS_ATTR, ())
+    }
+    return (
+        any(
+            kind.startswith("hidden_z_loss")
+            and kind not in ("hidden_z_loss.w1", "hidden_z_loss.w3")
+            for kind in loss_kinds
+        ),
+        "final_hidden_z_loss" in loss_kinds,
+    )
+
+
+def needs_cp_full_token_mask(model_parts: list[nn.Module]) -> bool:
+    """Resolve the installed projections' mask requirement once after setup."""
+    return any(
+        getattr(module, "_needs_cp_full_token_mask", False)
+        for part in model_parts
+        for module in part.modules()
+    )
 
 
 def wire_aux_loss(
@@ -147,15 +180,6 @@ def requires_physical_token_mask(
     )
 
 
-def requires_complete_hidden_row_counts(module: nn.Module) -> bool:
-    """Generic hidden penalties need full-row physical counts under CP."""
-    return module.training and any(
-        kind.startswith("hidden_z_loss")
-        and kind not in ("hidden_z_loss.w1", "hidden_z_loss.w3")
-        for kind in getattr(module, _KINDS_ATTR, ())
-    )
-
-
 # While True, the splices record nothing. Pipeline metadata inference runs a
 # real forward+backward with inputs materialized as ``torch.empty``; the aux
 # values computed off that garbage are noise (NaN in the step-1 totals was
@@ -218,34 +242,58 @@ class AddAuxiliaryLoss(torch.autograd.Function):
         return grad_output, grad_loss, None, None
 
 
+def _hidden_z_loss_for_activation(
+    module: nn.Module,
+    value: torch.Tensor,
+    metadata: BatchMetadata,
+    spec: HiddenZLoss,
+    *,
+    num_leading_axes: int = 0,
+) -> torch.Tensor:
+    compute = getattr(module, "_compute_hidden_z_loss", None)
+    if compute is not None:
+        return compute(value, metadata=metadata, spec=spec)
+    return hidden_z_loss(
+        value,
+        coef=spec.coef,
+        token_mask=metadata.token_mask,
+        num_leading_axes=num_leading_axes,
+        abs_zero_grad=spec.abs_zero_grad,
+        weights=metadata.hidden_z_weights.intermediate,
+    )
+
+
 def attach_hidden_z_loss(
     spec: HiddenZLoss, module: nn.Module
 ) -> torch.utils.hooks.RemovableHandle | None:
     """Register the hook that splices ``spec``'s z-loss into ``module``'s graph.
 
     The splice only rewrites the autograd graph. Masked hooks receive their
-    physical validity at the actual decoder/block forward boundary, which
-    also runs during activation checkpoint recomputation.
+    physical validity from explicit forward metadata or the enclosing decoder/block
+    scope, which also runs during activation checkpoint recomputation.
     """
     if spec.coef == 0.0:
         return None
-    coef = spec.coef
     declare_aux_loss(module, "hidden_z_loss")
 
     if spec.on == "output":
 
-        def _hook(mod, _args, output):
+        def _hook(mod, _args, kwargs, output):
             if not mod.training:
                 return output
-            loss = hidden_z_loss(
-                output,
-                coef=coef,
-                token_mask=hidden_token_mask(mod),
+            output_slice = getattr(mod, "hidden_z_loss_output_slice", None)
+            loss_output = (
+                output if output_slice is None else output_slice(output, kwargs)
+            )
+            metadata = resolve_hidden_batch_metadata(kwargs.get("batch_metadata"))
+            loss = _hidden_z_loss_for_activation(
+                mod,
+                loss_output,
+                metadata,
+                spec,
                 num_leading_axes=getattr(
                     mod, "_hidden_z_loss_output_num_leading_axes", 0
                 ),
-                abs_zero_grad=spec.abs_zero_grad,
-                row_token_counts=getattr(mod, "_hidden_chunk_row_counts", None),
             )
             return AddAuxiliaryLoss.apply(
                 output,
@@ -253,39 +301,25 @@ def attach_hidden_z_loss(
                 *aux_loss_args(mod, "hidden_z_loss"),
             )
 
-        handle = module.register_forward_hook(_hook)
-        cleanup = getattr(module, "_hidden_mask_cleanup", None)
-        if cleanup is not None:
-            # Config attaches this output hook after the owner's constructor.
-            # Release borrowed masks after every consumer, including this hook.
-            module._hidden_mask_cleanup_handle.remove()
-            module._hidden_mask_cleanup_handle = module.register_forward_hook(
-                cleanup, always_call=True
-            )
-        return handle
+        return module.register_forward_hook(_hook, with_kwargs=True)
 
-    def _pre_hook(mod, args):
+    def _pre_hook(mod, args, kwargs):
         if not mod.training:
-            return args
+            return args, kwargs
         x = args[0]
-        loss = hidden_z_loss(
-            x,
-            coef=coef,
-            abs_zero_grad=spec.abs_zero_grad,
-            token_mask=hidden_token_mask(mod),
-            row_token_counts=getattr(mod, "_hidden_chunk_row_counts", None),
-        )
+        metadata = resolve_hidden_batch_metadata(kwargs.get("batch_metadata"))
+        loss = _hidden_z_loss_for_activation(mod, x, metadata, spec)
         spliced = AddAuxiliaryLoss.apply(
             x,
             loss,
             *aux_loss_args(mod, "hidden_z_loss"),
         )
-        return (spliced,) + args[1:]
+        return (spliced,) + args[1:], kwargs
 
     # The cap-zero LM-head CE path can reuse logits with this input-only hook.
     # Compare the live callable by identity, independent of its handle lifetime.
     module._hidden_z_loss_input_hook = _pre_hook
-    return module.register_forward_pre_hook(_pre_hook)
+    return module.register_forward_pre_hook(_pre_hook, with_kwargs=True)
 
 
 def apply_softcap(x: torch.Tensor, cap: float) -> torch.Tensor:
@@ -300,129 +334,32 @@ def apply_softcap(x: torch.Tensor, cap: float) -> torch.Tensor:
     return (cap * torch.tanh(x.float() / cap)).to(x.dtype)
 
 
-def hidden_token_mask(module: nn.Module) -> torch.Tensor | None:
-    """Bound physical validity; None means every input position is real."""
-    return getattr(module, "_hidden_token_mask", None)
-
-
-def bind_hidden_token_mask(
-    owner: nn.Module, *, own_spec: HiddenZLoss | None = None
-) -> None:
-    """Rebind hook context inside the owner, including checkpoint recomputation.
-
-    Keep names rather than module references: pipeline construction can copy
-    the owner and prune layers. Each hook binds only that invocation's modules.
-    Training and validation owners pass required keyword ``batch_metadata``.
-    """
-    consumer_paths = [
-        name
-        for name, child in owner.named_modules()
-        if name
-        and (
-            any(
-                (
-                    kind.startswith("hidden_z_loss")
-                    and kind not in ("hidden_z_loss.w1", "hidden_z_loss.w3")
-                )
-                or kind == "final_hidden_z_loss"
-                for kind in getattr(child, _KINDS_ATTR, ())
-            )
-        )
-    ]
-    if (own_spec is not None and own_spec.coef != 0.0) or any(
-        (
-            kind.startswith("hidden_z_loss")
-            and kind not in ("hidden_z_loss.w1", "hidden_z_loss.w3")
-        )
-        or kind == "final_hidden_z_loss"
-        for kind in getattr(owner, _KINDS_ATTR, ())
-    ):
-        consumer_paths.insert(0, "")
-        # The owner's config attaches its own hidden hook after construction.
-        if not hasattr(owner, "_hidden_token_mask"):
-            owner._hidden_token_mask = None
-            owner._hidden_chunk_row_counts = None
-    if not consumer_paths:
-        return
-
-    owner._hidden_mask_binding_stack = []
-
-    def bind(module, args, kwargs):
-        borrowed = []
-        # A failed nested bind must release its own frame, not the outer one.
-        module._hidden_mask_binding_stack.append(borrowed)
-        metadata = kwargs["batch_metadata"]
-        mask = metadata.token_mask
-        for path in consumer_paths:
-            try:
-                child = module.get_submodule(path)
-            except AttributeError:
-                # A copied pipeline stage may have pruned this consumer.
-                continue
-            borrowed.append(
-                (
-                    child,
-                    child._hidden_token_mask,
-                    getattr(child, "pre_shift_target_counts", None),
-                )
-            )
-            child._hidden_token_mask = mask
-            if (
-                "final_hidden_z_loss" in getattr(child, _KINDS_ATTR, ())
-                and metadata.pre_shift_target_counts is not None
-            ):
-                child.pre_shift_target_counts = metadata.pre_shift_target_counts
-
-    def release(module, args, output):
-        stack = module._hidden_mask_binding_stack
-        if not stack:
-            return
-        for child, mask, counts in reversed(stack.pop()):
-            child._hidden_token_mask = mask
-            if "final_hidden_z_loss" in getattr(child, _KINDS_ATTR, ()):
-                child.pre_shift_target_counts = counts
-
-    owner.register_forward_pre_hook(bind, with_kwargs=True, prepend=True)
-    owner._hidden_mask_cleanup = release
-    owner._hidden_mask_cleanup_handle = owner.register_forward_hook(
-        release, always_call=True
-    )
+def resolve_hidden_batch_metadata(
+    metadata: BatchMetadata | None = None,
+) -> BatchMetadata:
+    """Prefer explicit forward metadata; nested hooks borrow the current scope."""
+    if metadata is None:
+        metadata = current_batch_metadata()
+    return metadata if metadata is not None else BatchMetadata()
 
 
 @contextmanager
 def hidden_loss_chunk(
-    module: nn.Module,
     *,
     token_start: int,
     token_end: int,
-    batch_metadata=None,
-    row_token_counts: torch.Tensor | None = None,
+    weights: torch.Tensor | None,
+    token_mask: torch.Tensor | None = None,
 ):
-    """Borrow an LM-head chunk's mask and its full-invocation populations.
-
-    The enclosing loss computes full-row counts once. This context also covers
-    each chunk's internal backward, and restores exact incoming state on error.
-    """
-    active = "hidden_z_loss" in getattr(module, _KINDS_ATTR, ())
-    if not active:
+    """Scope prepared chunk weights; None leaves the caller's scope unchanged."""
+    if weights is None:
         yield
         return
-    full_mask = getattr(batch_metadata, "token_mask", None)
-    if full_mask is not None and row_token_counts is None:
-        raise ValueError("Chunked hidden loss requires full row_token_counts")
-    saved = (
-        module._hidden_token_mask,
-        module._hidden_chunk_row_counts,
+    chunk = BatchMetadata(
+        token_mask=token_mask[:, token_start:token_end]
+        if token_mask is not None
+        else None,
+        hidden_z_weights=HiddenZWeights(intermediate=weights[:, token_start:token_end]),
     )
-    try:
-        if batch_metadata is not None:
-            module._hidden_token_mask = (
-                full_mask[:, token_start:token_end] if full_mask is not None else None
-            )
-        module._hidden_chunk_row_counts = row_token_counts
+    with hidden_z_loss_sequence(chunk):
         yield
-    finally:
-        (
-            module._hidden_token_mask,
-            module._hidden_chunk_row_counts,
-        ) = saved

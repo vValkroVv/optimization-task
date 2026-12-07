@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from torchtitan.config.moe import TokenDropConfig
 from torchtitan.models.common.moe.dispatch.base import BaseEPTokenDispatcher
-from torchtitan.models.common.moe.dispatch.capacity import select_capacity_routes
+from torchtitan.models.common.moe.dispatch.capacity import local_capacity_keep_mask
 from torchtitan.models.common.moe.dispatch.deepep import DeepEPTokenDispatcher
 
 
@@ -120,7 +120,7 @@ def test_matches_reference_with_ties_and_empty_experts(
         branchless_capacity_drop=branchless_capacity_drop,
     )
     group = SimpleNamespace(size=lambda: 2)
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores, ids, num_experts=4, policy=policy, ep_group=group
     )
     expected = reference(scores, ids, 4, capacity)
@@ -132,14 +132,14 @@ def test_empty_source_and_small_relative_quota(branchless_capacity_drop):
     policy = TokenDropConfig(
         expert_capacity_factor=1.0, branchless_capacity_drop=branchless_capacity_drop
     )
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         torch.empty(0, 2),
         torch.empty(0, 2, dtype=torch.long),
         num_experts=4,
         policy=policy,
     )
     assert keep.shape == (0, 2)
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         torch.ones(1, 2), torch.tensor([[0, 1]]), num_experts=4, policy=policy
     )
     assert not keep.any()
@@ -170,7 +170,7 @@ def test_group_gate_uses_destination_total_and_enters_collective(
     monkeypatch.setattr(
         "torchtitan.models.common.moe.dispatch.capacity.funcol.all_reduce", collective
     )
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores, ids, num_experts=4, policy=policy, ep_group=group
     )
     assert keep.sum() == (2 if overloaded else 4)
@@ -197,7 +197,7 @@ def test_expert_outputs_and_all_gradients_match_reference(
     )
 
     def forward(x, scores, weights):
-        keep = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+        keep = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
         expert_out = torch.einsum("td,tkdf->tkf", x, weights[ids])
         return (expert_out * (scores * keep).unsqueeze(-1)).sum(1)
 
@@ -302,7 +302,7 @@ def _group_capacity_worker(rank, store_path):
                 )
             )
             for branchless_capacity_drop in (False, True):
-                keep = select_capacity_routes(
+                keep = local_capacity_keep_mask(
                     scores,
                     ids,
                     num_experts=4,
@@ -341,7 +341,7 @@ def test_conditional_skips_selection_and_preserves_inactive_routes(
     sort = Mock(side_effect=AssertionError("No overload: sorting must be skipped"))
     monkeypatch.setattr(torch, "argsort", sort)
     monkeypatch.setattr(torch, "topk", sort)
-    keep = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+    keep = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
     torch.testing.assert_close(keep, (ids >= 0) & (scores != 0))
     sort.assert_not_called()
 
@@ -364,7 +364,7 @@ def test_device_only_selection_does_not_read_tensor_scalars(drop_by_group_capaci
             branchless_capacity_drop=True,
         )
         with RejectScalarRead():
-            keep = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+            keep = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
         torch.testing.assert_close(keep, reference(scores, ids, 2, capacity))
 
 
@@ -397,7 +397,9 @@ def test_execution_modes_have_identical_training_updates_without_ties(
 
             def forward(x, gate, experts):
                 scores = (x @ gate).softmax(-1).gather(1, ids)
-                keep = select_capacity_routes(scores, ids, num_experts=4, policy=policy)
+                keep = local_capacity_keep_mask(
+                    scores, ids, num_experts=4, policy=policy
+                )
                 routed = torch.einsum("td,tkdf->tkf", x, experts[ids])
                 return (routed * (scores * keep).unsqueeze(-1)).sum(1)
 
@@ -464,7 +466,7 @@ def test_group_gate_requires_both_local_and_global_overload(
 
     selector = Mock(wraps=capacity_module._sorted_capacity_mask)
     monkeypatch.setattr(capacity_module, "_sorted_capacity_mask", selector)
-    keep = select_capacity_routes(
+    keep = local_capacity_keep_mask(
         scores,
         ids,
         num_experts=4,
@@ -495,7 +497,7 @@ def test_branchless_uses_one_stable_sort_even_without_overload(
     monkeypatch.setattr(
         torch, "topk", Mock(side_effect=AssertionError("Compact pairs need no topk"))
     )
-    keep = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+    keep = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
     sort.assert_called_once()
     assert sort.call_args.kwargs["stable"]
     torch.testing.assert_close(keep, reference(scores, ids, 2, capacity))
@@ -526,7 +528,7 @@ def test_only_conditional_mode_reads_one_overload_scalar(
         branchless_capacity_drop=branchless_capacity_drop,
     )
     with RecordScalarReads() as trace:
-        select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+        local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
     assert trace.num_scalar_reads == (0 if branchless_capacity_drop else 1)
 
 
@@ -540,7 +542,7 @@ def test_float64_selection_preserves_distinct_scores(branchless_capacity_drop):
         expert_capacity_tokens=1,
         branchless_capacity_drop=branchless_capacity_drop,
     )
-    keep = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+    keep = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
     torch.testing.assert_close(keep, torch.tensor([[False], [True]]))
 
 
@@ -553,7 +555,7 @@ def test_signed_scores_and_inactive_slots(branchless_capacity_drop):
         expert_capacity_tokens=1,
         branchless_capacity_drop=branchless_capacity_drop,
     )
-    keep = select_capacity_routes(scores, ids, num_experts=2, policy=policy)
+    keep = local_capacity_keep_mask(scores, ids, num_experts=2, policy=policy)
     torch.testing.assert_close(keep, reference(scores, ids, 2, 1))
 
 
@@ -589,7 +591,7 @@ def test_branchless_static_no_drop_skips_selection_after_collective(
         "torchtitan.models.common.moe.dispatch.capacity.funcol.all_reduce", collective
     )
     with RejectScalarRead():
-        keep = select_capacity_routes(
+        keep = local_capacity_keep_mask(
             scores,
             ids,
             num_experts=4,

@@ -27,12 +27,13 @@ from torchtitan.distributed import ParallelDims, utils as dist_utils
 from torchtitan.distributed.utils import set_batch_invariance
 from torchtitan.experiments.rl.types import OptimStepOutput, TrainingBatch
 from torchtitan.models.common.attention import create_varlen_metadata_for_document
+from torchtitan.components.batch import row_loss_weights
 from torchtitan.observability import structured_logger as sl
 from torchtitan.protocols.model_spec import ModelSpec
 from torchtitan.tools import utils
 from torchtitan.tools.logging import init_logger
 
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import BatchMetadata, HiddenZWeights
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,9 @@ class PolicyTrainer(Actor, Configurable):
         generator_dtype: str = "",
         output_dir: str,
     ):
+        issues = config.validate_model(model_spec.model)
+        if issues:
+            raise ValueError("; ".join(str(issue) for issue in issues))
         init_logger()
         sl.init_structured_logger(
             source="rl_trainer",
@@ -387,6 +391,11 @@ class PolicyTrainer(Actor, Configurable):
         attention_masks = create_varlen_metadata_for_document(positions)
         token_mask = local_batch.token_mask.to(device)
         token_labels_mask = local_batch.token_labels_mask.to(device)
+        final_weights = None
+        if getattr(model.config, "hidden_z_loss_eps", 0.0) != 0.0:
+            final_weights = row_loss_weights(
+                token_mask, token_labels_mask.sum(dim=-1, dtype=torch.int64)
+            )
         metadata = BatchMetadata(
             positions=positions,
             token_mask=token_mask,
@@ -395,7 +404,7 @@ class PolicyTrainer(Actor, Configurable):
                 if getattr(model, "_needs_token_labels_mask", True)
                 else None
             ),
-            pre_shift_target_counts=token_labels_mask.sum(dim=-1, dtype=torch.int64),
+            hidden_z_weights=HiddenZWeights(final=final_weights),
         )
 
         with sl.log_trace_span("model_forward"):

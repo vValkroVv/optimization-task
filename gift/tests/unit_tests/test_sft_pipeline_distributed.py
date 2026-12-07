@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import timedelta
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -12,8 +13,19 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
+from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 
-class _FirstStage(torch.nn.Module):
+
+class _DecoderStage(torch.nn.Module):
+    _num_mtp_heads = 0
+    _needs_token_labels_mask = False
+    attention_config = SimpleNamespace(
+        mask_type=MaskType.BLOCK_CAUSAL,
+        attention_mask_kind=AttentionMaskKind.NONE,
+    )
+
+
+class _FirstStage(_DecoderStage):
     def __init__(self):
         super().__init__()
         self.embedding = torch.nn.Embedding(9, 5)
@@ -23,7 +35,7 @@ class _FirstStage(torch.nn.Module):
         return self.projection(self.embedding(tokens)).tanh()
 
 
-class _LastStage(torch.nn.Module):
+class _LastStage(_DecoderStage):
     def __init__(self, kind):
         super().__init__()
         self.kind = kind
@@ -172,7 +184,8 @@ def _pipeline_rank(rank, root, kind, empty):
                     [model],
                     parallel_dims=validator.parallel_dims,
                     parallelism=validator.parallelism,
-                    device=torch.device("cpu"),
+                    needs_hidden_z_weights=False,
+                    needs_final_hidden_z_weights=False,
                     sft_mode=True,
                 )
                 for data, target in batches

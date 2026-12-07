@@ -58,10 +58,11 @@ LossFunction: TypeAlias = Callable[..., torch.Tensor]
 def cross_entropy_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
-    valid_target_counts: torch.Tensor,
+    *,
+    weights: torch.Tensor,
     z_loss_eps: float = 0.0,
 ) -> torch.Tensor:
-    """Sum row-normalized CE using pre-shift target counts or shifted MTP counts."""
+    """Reduce CE with token weights prepared on complete original rows."""
     logits = pred.float()
     token_losses = _cross_entropy_per_token(logits, labels)
     if z_loss_eps != 0.0:
@@ -76,12 +77,12 @@ def cross_entropy_loss(
     if (
         _is_tp_vocab_shard(logits)
         and isinstance(token_losses, DTensor)
-        and not isinstance(valid_target_counts, DTensor)
+        and not isinstance(weights, DTensor)
     ):
-        # Vocabulary reduction replicated the token losses. Weigh each local
-        # batch as usual while preserving that placement in CE backward.
+        # Loss-parallel CE already reduced the vocabulary. The prepared token
+        # weights are local to the same batch, including any CP sequence slice.
         token_losses = token_losses.to_local(grad_placements=(Replicate(),))
-    return _sum_row_normalized_losses(token_losses, valid_target_counts)
+    return _weighted_token_loss(token_losses, weights)
 
 
 def _cross_entropy_per_token(
@@ -95,46 +96,29 @@ def _cross_entropy_per_token(
     ).view_as(labels)
 
 
-def _sum_row_normalized_losses(
-    token_losses: torch.Tensor, valid_target_counts: torch.Tensor
+def _weighted_token_loss(
+    token_losses: torch.Tensor, weights: torch.Tensor
 ) -> torch.Tensor:
-    return (token_losses.sum(dim=-1) / valid_target_counts.clamp_min(1)).sum()
+    return (token_losses * weights).sum()
 
 
 def _ce_gradient_scales(
-    valid_target_counts: torch.Tensor, scale: float, mtp_weights: tuple[float, ...]
+    ce_weights: torch.Tensor, execution_scale: float, mtp_weights: tuple[float, ...]
 ) -> torch.Tensor:
-    counts = valid_target_counts.clamp_min(1).float()
-    numerator = counts.new_full((), scale)
     if not mtp_weights:
-        return numerator / counts
+        return ce_weights * execution_scale
 
-    # MTPLoss folds heads into the batch axis, with the main rows first.
-    main_counts, *mtp_counts = counts.unflatten(0, (len(mtp_weights) + 1, -1)).unbind()
-    return torch.cat(
-        [numerator / main_counts]
-        + [
-            numerator * weight / head_counts
-            for weight, head_counts in zip(mtp_weights, mtp_counts, strict=True)
-        ]
+    scale = ce_weights.new_full((), execution_scale)
+    # Match the order of the scalar multipliers in the reference backward.
+    return torch.stack(
+        [
+            head_weights * (scale * weight)
+            for head_weights, weight in zip(
+                ce_weights.unbind(-1), (1.0, *mtp_weights), strict=True
+            )
+        ],
+        dim=-1,
     )
-
-
-def unpack_language_targets(
-    labels: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Decode aligned labels, optional packed positions, and raw row counts."""
-    if labels.ndim == 3:
-        if labels.shape[1] not in (2, 3):
-            raise ValueError("Language targets must have two or three dense planes")
-        positions = labels[:, 2] if labels.shape[1] == 3 else None
-        return labels[:, 0], positions, labels[:, 1, 0]
-    return labels, None, None
-
-
-def _row_counts(labels: torch.Tensor) -> torch.Tensor:
-    """Count aligned valid targets per row."""
-    return (labels != IGNORE_INDEX).sum(dim=-1)
 
 
 def _mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -179,20 +163,6 @@ class BaseLoss(ABC, Configurable):
             logger.info("Compiling the loss function with torch.compile")
             self.fn = torch.compile(self.fn, backend=compile_config.backend)
 
-    def pack_targets(
-        self,
-        labels: torch.Tensor,
-        positions: torch.Tensor | None = None,
-        *,
-        pre_shift_target_counts: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Fold what this loss needs out of the batch into ``labels``.
-
-        A pipeline schedule microbatches the target tensor and nothing else.
-        """
-        del pre_shift_target_counts, positions
-        return labels
-
     def __call__(
         self,
         pred: torch.Tensor,
@@ -226,16 +196,12 @@ class BaseLoss(ABC, Configurable):
         """Close the current call, stamped with the identity of its return.
 
         The stamp is what ``keep_microbatches`` matches against the schedule's
-        ``losses``. Closing also separates calls for losses that never open a
-        slot themselves: ``add_component`` folds into the last slot only while
-        it is unfinished, so the next call starts a fresh one. A weak
-        reference, twice over: a strong one would keep every microbatch's
+        ``losses``. Each public call opens its slot with ``_begin_call``.
+        A weak reference avoids keeping every microbatch's
         autograd graph alive until reset on the non-PP path, and a bare
         ``id()`` could alias a freed probe tensor's address with a later real
         loss.
         """
-        if len(self._calls) <= len(self._call_outputs):
-            self._begin_call()  # a call that recorded no components still counts
         if (
             self._final_hidden_z_loss_provider is not None
             and not self._in_metadata_probe
@@ -257,13 +223,6 @@ class BaseLoss(ABC, Configurable):
         return (self.component_name,)
 
     def add_component(self, name: str, value: torch.Tensor) -> None:
-        # A new slot when there is none, or when the last one was already
-        # closed by _finish_call: without this, a loss that does not call
-        # _begin_call itself (ChunkedCELoss) folded every microbatch of the
-        # step into one dict, and nothing could take the pipeline's shape
-        # probe back out of it.
-        if len(self._calls) <= len(self._call_outputs):
-            self._begin_call()
         current = self._calls[-1]
         previous = current.get(name)
         current[name] = value if previous is None else previous + value
@@ -330,7 +289,7 @@ class BaseLoss(ABC, Configurable):
 
 
 class CrossEntropyLoss(BaseLoss):
-    """Row-averaged CE for aligned targets with optional pre-shift target counts."""
+    """CE with token weights prepared on complete rows before layout or CP."""
 
     # pyrefly: ignore [bad-override]
     Config: TypeAlias = CrossEntropyLossConfig
@@ -344,30 +303,21 @@ class CrossEntropyLoss(BaseLoss):
         )
         self._maybe_compile(compile_config)
 
-    def _normalization(self, labels, raw_counts):
-        if self._in_metadata_probe:
-            return labels.new_ones((labels.shape[0],))
-        return raw_counts if raw_counts is not None else _row_counts(labels)
+    @staticmethod
+    def _ce_weights(batch_metadata: BatchMetadata | None) -> torch.Tensor:
+        weights = batch_metadata.ce_weights if batch_metadata is not None else None
+        if weights is None:
+            raise ValueError("CE loss requires weights prepared with the batch")
+        return weights
 
-    def pack_targets(
+    def _weighted_loss(
         self,
+        pred: torch.Tensor,
         labels: torch.Tensor,
-        positions: torch.Tensor | None = None,
-        *,
-        pre_shift_target_counts: torch.Tensor | None = None,
+        weights: torch.Tensor,
     ) -> torch.Tensor:
-        """Keep row loss metadata in the target tensor across microbatching."""
-        if pre_shift_target_counts is None:
-            if positions is not None:
-                raise ValueError("Packed positions require pre_shift_target_counts")
-            return labels
-        count_plane = (
-            pre_shift_target_counts.to(labels.dtype).unsqueeze(-1).expand_as(labels)
-        )
-        planes = (labels, count_plane)
-        if positions is not None:
-            planes += (positions.to(labels.dtype),)
-        return torch.stack(planes, dim=1)
+        """Prepared weights already include original-row averaging."""
+        return self.fn(pred, labels, weights=weights) * self.execution_scale
 
     def __call__(
         self,
@@ -376,13 +326,9 @@ class CrossEntropyLoss(BaseLoss):
         *,
         batch_metadata: BatchMetadata | None = None,
     ) -> torch.Tensor:
+        weights = self._ce_weights(batch_metadata)
         self._begin_call()
-        labels, _, pre_shift_target_counts = unpack_language_targets(labels)
-        if batch_metadata is not None:
-            pre_shift_target_counts = batch_metadata.pre_shift_target_counts
-        counts = self._normalization(labels, pre_shift_target_counts)
-        loss = self.fn(pred, labels, counts)
-        loss = loss * (self.execution_scale / labels.shape[0])
+        loss = self._weighted_loss(pred, labels, weights)
         self.add_component(self.component_name, loss.detach())
         return self._finish_call(loss)
 
@@ -460,7 +406,7 @@ class GradAccumulator:
                     local_shape, dtype=dtype, device=reference.device
                 )
                 return
-            local = reference.to_local()
+            local = reference.to_local(grad_placements=reference.placements)
         else:
             local = reference
 
@@ -487,7 +433,7 @@ class GradAccumulator:
                     f"chunk_grad placement {chunk_grad.placements} does not "
                     f"match first chunk's placement {self._placements}"
                 )
-            chunk_grad = chunk_grad.to_local()
+            chunk_grad = chunk_grad.to_local(grad_placements=chunk_grad.placements)
         elif self._placements is not None:
             # Earlier chunks were DTensor but this one is a plain tensor;
             # mixing the two would silently drop the implied reduction.
@@ -591,13 +537,12 @@ def _consume_tp_vocab_ce(
     labels: torch.Tensor,
     scales: torch.Tensor,
     softcap: float,
-    num_heads: int,
 ) -> tuple[DTensor, torch.Tensor] | None:
     if not _is_tp_vocab_shard(logits):
         return None
     with torch.no_grad():
         local = logits.to_local(grad_placements=logits.placements)
-    if not cuda_ce_supported(local, labels):
+    if not cuda_ce_supported(local, labels, scales):
         return None
     local_shape, offsets = compute_local_shape_and_global_offset(
         logits.shape, logits.device_mesh, logits.placements
@@ -605,24 +550,15 @@ def _consume_tp_vocab_ce(
     if local.shape != local_shape:
         return None
 
-    # Keep one CE call per head so the collectives match MTPLoss's reference.
     local = local.detach()
-    losses = tuple(
-        cuda_ce_tp(
-            head_logits,
-            head_labels,
-            head_scales,
-            softcap,
-            vocab_start=offsets[-1],
-            global_vocab=logits.shape[-1],
-            group=(logits.device_mesh, 0),
-        )
-        for head_logits, head_labels, head_scales in zip(
-            local.chunk(num_heads, dim=0),
-            labels.chunk(num_heads, dim=0),
-            scales.chunk(num_heads),
-            strict=True,
-        )
+    losses = cuda_ce_tp(
+        local,
+        labels,
+        scales,
+        softcap,
+        vocab_start=offsets[-1],
+        global_vocab=logits.shape[-1],
+        group=(logits.device_mesh, 0),
     )
     grad = DTensor.from_local(
         local,
@@ -632,7 +568,7 @@ def _consume_tp_vocab_ce(
         shape=logits.shape,
         stride=logits.stride(),
     )
-    return grad, losses[0] if num_heads == 1 else torch.cat(losses)
+    return grad, losses
 
 
 class ChunkedCELoss(CrossEntropyLoss):
@@ -679,7 +615,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         self._cuda_ce_logged = False
         self._cuda_ce_fallback_logged = False
         self._ce_gradient_scales = _ce_gradient_scales
-        self._reduce_cuda_ce = _sum_row_normalized_losses
+        self._reduce_cuda_ce = _weighted_token_loss
         if (
             self._use_cuda_ce
             and compile_config is not None
@@ -690,16 +626,22 @@ class ChunkedCELoss(CrossEntropyLoss):
                 _ce_gradient_scales, backend=compile_config.backend
             )
             self._reduce_cuda_ce = torch.compile(
-                _sum_row_normalized_losses, backend=compile_config.backend
+                _weighted_token_loss, backend=compile_config.backend
             )
         self.lm_head: nn.Module | None = None
+        self._lm_head_hidden_consumers: tuple[nn.Module, ...] = ()
         # set by the trainer; only real PP losses use it (probes stay synced)
         self.is_last_accumulation_step = True
         self._head_has_own_fsdp_group = False
 
     def set_lm_head(self, lm_head: nn.Module) -> None:
-        """Set the lm_head module. Must be called before the first __call__."""
+        """Bind the head after its regularizers are attached, before the first call."""
         self.lm_head = lm_head
+        self._lm_head_hidden_consumers = tuple(
+            module
+            for module in lm_head.modules()
+            if "hidden_z_loss" in getattr(module, "_aux_loss_kinds", ())
+        )
         if _is_plain_fsdp(lm_head):
             # available before lazy init; tied embeddings share the head's group
             self._head_has_own_fsdp_group = lm_head._get_fsdp_state()._modules == (
@@ -726,27 +668,42 @@ class ChunkedCELoss(CrossEntropyLoss):
                 ):
                     group.reduce_scatter_unused_params = True
 
+    def _lm_head_hidden_weights(
+        self, batch_metadata: BatchMetadata
+    ) -> torch.Tensor | None:
+        """Select prepared weights only for active LM-head hidden-z consumers."""
+        if self._in_metadata_probe:
+            return None
+        if not any(module.training for module in self._lm_head_hidden_consumers):
+            return None
+        weights = batch_metadata.hidden_z_weights.intermediate
+        if weights is None:
+            raise ValueError("LM-head hidden-z requires prepared intermediate weights")
+        return weights
+
+    # pyrefly: ignore [bad-override]
     def __call__(
         self,
         pred: torch.Tensor,
         labels: torch.Tensor,
         *,
         sync_all_reduce: bool = True,
-        batch_metadata: BatchMetadata | None = None,
+        batch_metadata: BatchMetadata,
     ) -> torch.Tensor:
         """Project dense chunks, then graft their accumulated gradient to the decoder."""
+        assert self.lm_head is not None, "Set lm_head before calling ChunkedCELoss"
+        ce_weights = self._ce_weights(batch_metadata)
+        hidden_weights = self._lm_head_hidden_weights(batch_metadata)
+        self._begin_call()
         shape_probe = self._in_metadata_probe
-        labels, _, pre_shift_target_counts = unpack_language_targets(labels)
-        if batch_metadata is not None:
-            pre_shift_target_counts = batch_metadata.pre_shift_target_counts
-        counts = self._normalization(labels, pre_shift_target_counts)
         total_loss, accumulated_grad = self._chunked_loss_and_grad(
             pred,
             labels,
             component=self.component_name,
             shape_probe=shape_probe,
-            valid_target_counts=counts,
+            ce_weights=ce_weights,
             batch_metadata=batch_metadata,
+            hidden_weights=hidden_weights,
             sync_all_reduce=sync_all_reduce,
         )
         if accumulated_grad is None:
@@ -758,22 +715,22 @@ class ChunkedCELoss(CrossEntropyLoss):
         hidden_states: torch.Tensor,
         labels: torch.Tensor,
         *,
-        num_heads: int = 1,
-        mtp_weights: tuple[float, ...] = (),
         component: str | None = None,
         argmax_sink: list[torch.Tensor] | None = None,
         shape_probe: bool = False,
-        valid_target_counts: torch.Tensor,
+        ce_weights: torch.Tensor,
+        mtp_weights: tuple[float, ...] = (),
         batch_metadata: BatchMetadata | None = None,
+        hidden_weights: torch.Tensor | None = None,
         sync_all_reduce: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run chunked ``lm_head`` + cross-entropy over the sequence.
 
         Returns ``(total_loss, grad w.r.t. hidden_states)``, the gradient
-        ``None`` in validation. ``num_heads`` are the heads ``MTPLoss`` folded
-        into the batch axis, split back out in ``_chunk_loss``; ``component``
-        names the metrics term, ``None`` leaving that to the caller. CE divisors
-        can differ from hidden-loss metadata for folded MTP batches. For a
+        ``None`` in validation. MTP keeps a trailing head axis: hidden states
+        [B,S,H,D], targets and CE weights [B,S,H]. Shared physical masks and
+        hidden weights stay [B,S]; hidden-z averages over H by broadcasting.
+        ``component`` names the metrics term, ``None`` leaving that to the caller. For a
         torch-FSDP head in its own group, ``sync_all_reduce=False`` defers
         the HSDP replica all-reduce across gradient-accumulation steps.
         """
@@ -794,20 +751,16 @@ class ChunkedCELoss(CrossEntropyLoss):
             and any(p.requires_grad for p in lm_head.parameters())
         )
 
-        def _chunk(t):
-            return tuple(c.contiguous() for c in torch.chunk(t, num_chunks, dim=1))
+        if labels.shape != ce_weights.shape or labels.shape != hidden_states.shape[:-1]:
+            raise ValueError("Hidden, target, and CE weight token axes must match")
 
-        # ``detach`` + ``requires_grad_`` makes each chunk a leaf so it
-        # accumulates ``.grad`` for ``GradAccumulator``.
-        h_chunks = [
-            c.detach().requires_grad_(needs_input_grad) for c in _chunk(hidden_states)
-        ]
-        label_chunks = list(_chunk(labels))
+        # Keep views here; materialize only the current chunk as a detached leaf.
+        h_chunks = torch.chunk(hidden_states.detach(), num_chunks, dim=1)
+        label_chunks = torch.chunk(labels, num_chunks, dim=1)
 
         optimize_head = self._use_cuda_ce and requires_grad and not shape_probe
         vocab_parallel = optimize_head and _head_uses_vocab_parallel(lm_head)
-        # Chunk gradients occupy disjoint sequence slices. For a BF16 local
-        # tensor the FP32 round trip only widens values that are already BF16.
+        # Disjoint FP32 slices would only widen values that are already BF16.
         buffer_dtype = (
             torch.bfloat16
             if optimize_head
@@ -819,7 +772,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         grad_accumulator = (
             GradAccumulator(
                 hidden_states,
-                num_chunks=num_chunks,
+                num_chunks=len(h_chunks),
                 dtype=buffer_dtype,
                 chunk_placements=h_chunks[0].placements
                 if isinstance(h_chunks[0], DTensor)
@@ -828,7 +781,6 @@ class ChunkedCELoss(CrossEntropyLoss):
             if needs_input_grad
             else None
         )
-
         total_loss = hidden_states.new_zeros((), dtype=torch.float32)
 
         observation = None
@@ -840,8 +792,9 @@ class ChunkedCELoss(CrossEntropyLoss):
             and hidden_states.dtype == torch.bfloat16
             and (vocab_parallel or not isinstance(hidden_states, DTensor))
             and not self._cuda_ce_has_vocab_z_loss
-            and argmax_sink is None
-            and num_heads == len(mtp_weights) + 1
+            and type(labels) is torch.Tensor
+            and type(ce_weights) is torch.Tensor
+            and ce_weights.dtype == torch.float32
             and labels.dtype == torch.int64
         ):
             from torchtitan.distributed.gfsdp._direct_head_dw import (
@@ -885,24 +838,27 @@ class ChunkedCELoss(CrossEntropyLoss):
                     )
                 )
             ):
-                main_batch = hidden_states.shape[0] // num_heads
                 compatible, observation = select_head_observation(
                     lm_head,
-                    main_batch,
+                    native_topk=vocab_parallel,
                     allow_modelling=(
                         not vocab_parallel
                         and needs_input_grad
                         and type(hidden_states) is torch.Tensor
-                        and type(labels) is torch.Tensor
                         and labels.device == hidden_states.device
+                        and (
+                            batch_metadata is None
+                            or (
+                                batch_metadata.num_valid_tokens is None
+                                and batch_metadata.token_count_mask is None
+                            )
+                        )
                     ),
                 )
                 if compatible:
                     prepare_cuda_ce()
                     ce_scales = self._ce_gradient_scales(
-                        valid_target_counts,
-                        self.execution_scale / main_batch,
-                        mtp_weights,
+                        ce_weights, self.execution_scale, mtp_weights
                     )
 
         # Keep the weight unsharded across chunks, coalesce the per-chunk grad
@@ -928,6 +884,7 @@ class ChunkedCELoss(CrossEntropyLoss):
             ]
             if (
                 optimize_head
+                and needs_input_grad
                 and self._cuda_ce_direct_dw
                 and not plain_fsdp
                 and sync_all_reduce
@@ -944,20 +901,13 @@ class ChunkedCELoss(CrossEntropyLoss):
                 )
         # Exceptions release borrowed weights now; success can defer to decoder.
         from torchtitan.models.common.regularization import hidden_loss_chunk
+        from torchtitan.protocols.batch import sequence_chunk_scope
 
-        row_token_counts = None
-        if "hidden_z_loss" in getattr(lm_head, "_aux_loss_kinds", ()):
-            physical = batch_metadata.token_mask if batch_metadata is not None else None
-            row_token_counts = (
-                physical.sum(dim=-1, dtype=torch.int64)
-                if physical is not None
-                else hidden_states.new_full(
-                    (hidden_states.shape[0],), hidden_states.shape[1], dtype=torch.int64
-                )
-            )
+        token_mask = batch_metadata.token_mask if batch_metadata is not None else None
         capture = (
             observation if observation is not None and observation.active else None
         )
+        native_topk = observation is not None and observation.native_topk
         project = capture.project if capture is not None else lm_head
         consume = capture.consume if capture is not None else cuda_ce
         completed = False
@@ -972,8 +922,11 @@ class ChunkedCELoss(CrossEntropyLoss):
                 fsdp_head.set_is_last_backward(False)
             with capture or nullcontext(), direct_dw or nullcontext():
                 last_idx = len(label_chunks) - 1
-                for i, label_chunk in enumerate(label_chunks):
-                    h_chunk = h_chunks[i]
+                for i, (h_view, label_view) in enumerate(
+                    zip(h_chunks, label_chunks, strict=True)
+                ):
+                    h_chunk = h_view.contiguous().requires_grad_(needs_input_grad)
+                    label_chunk = label_view.contiguous()
                     if fsdp_head is not None and i == last_idx:
                         # One final reduce-scatter; shared norm/tied-embedding groups
                         # must keep gathered weights for the decoder backward.
@@ -1013,56 +966,75 @@ class ChunkedCELoss(CrossEntropyLoss):
                             )
 
                     token_end = token_offset + label_chunk.shape[1]
-                    with hidden_loss_chunk(
-                        lm_head,
-                        token_start=token_offset,
-                        token_end=token_end,
-                        batch_metadata=batch_metadata,
-                        row_token_counts=row_token_counts,
+                    weight_chunk = ce_weights[:, token_offset:token_end]
+                    scale_chunk = (
+                        ce_scales[:, token_offset:token_end].contiguous()
+                        if ce_scales is not None
+                        else None
+                    )
+                    with (
+                        sequence_chunk_scope(
+                            token_offset, token_end, metadata=batch_metadata
+                        ),
+                        hidden_loss_chunk(
+                            token_start=token_offset,
+                            token_end=token_end,
+                            token_mask=token_mask,
+                            weights=hidden_weights,
+                        ),
                     ):
                         projection_kwargs: dict[str, object] = {}
                         if direct_dw is not None:
                             projection_kwargs["direct_head_dw"] = direct_dw
-                        native_tp_observation = vocab_parallel and capture is not None
                         raw_logits = (
-                            ce_scales is not None
+                            scale_chunk is not None
                             and softcap > 0.0
-                            and not native_tp_observation
+                            and argmax_sink is None
+                            and not native_topk
                         )
                         if raw_logits:
                             projection_kwargs["raw_logits"] = True
                         logits = project(h_chunk, **projection_kwargs)
-                        if capture is not None and vocab_parallel:
-                            # Keep the existing distributed top-k over public logits.
-                            capture.capture_reference(logits)
+                        if argmax_sink is not None:
+                            # Acceptances use the public, rounded logits and the
+                            # native argmax's tie rule, before CE overwrites them.
+                            with torch.no_grad():
+                                indices = logits.detach().argmax(dim=-1)
+                                if (
+                                    isinstance(indices, DTensor)
+                                    and indices.device_mesh.mesh_dim_names
+                                    == (MeshAxisName.TP,)
+                                    and indices.placements == (Replicate(),)
+                                ):
+                                    indices = indices.to_local(
+                                        grad_placements=(Replicate(),)
+                                    )
+                                argmax_sink.append(indices)
                         dlogits = token_losses = None
+                        kernel_cap = softcap if raw_logits else 0.0
                         if (
-                            ce_scales is not None
+                            scale_chunk is not None
                             and logits.requires_grad
                             and logits._base is None
                             and logits.shape[-1] == lm_head.out_features
                         ):
                             if vocab_parallel and isinstance(logits, DTensor):
                                 result = _consume_tp_vocab_ce(
-                                    logits,
-                                    label_chunk,
-                                    ce_scales,
-                                    softcap if raw_logits else 0.0,
-                                    num_heads,
+                                    logits, label_chunk, scale_chunk, kernel_cap
                                 )
                                 if result is not None:
                                     dlogits, token_losses = result
                                     del result
-                            elif cuda_ce_supported(logits, label_chunk):
+                            elif cuda_ce_supported(logits, label_chunk, scale_chunk):
                                 dlogits = logits.detach()
                                 token_losses = consume(
-                                    dlogits, label_chunk, ce_scales, softcap
+                                    dlogits, label_chunk, scale_chunk, kernel_cap
                                 )
                         if token_losses is None:
                             dlogits = None
                             if raw_logits:
                                 logits = apply_softcap(logits, softcap)
-                            if capture is not None and not native_tp_observation:
+                            if capture is not None:
                                 capture.capture_reference(logits)
                             if optimize_head and not self._cuda_ce_fallback_logged:
                                 logger.warning(
@@ -1070,21 +1042,14 @@ class ChunkedCELoss(CrossEntropyLoss):
                                 )
                                 self._cuda_ce_fallback_logged = True
                         elif not self._cuda_ce_logged:
-                            logger.info("CUDA CE active (softcap=%g)", softcap)
+                            logger.info("CUDA CE active (softcap=%g)", kernel_cap)
                             self._cuda_ce_logged = True
                         chunk_loss = self._chunk_loss(
                             logits,
                             label_chunk,
-                            num_heads=num_heads,
-                            valid_target_counts=valid_target_counts,
+                            ce_weights=weight_chunk,
                             token_losses=token_losses,
                         )
-                        if argmax_sink is not None:
-                            # Greedy predictions for the acceptance counters, taken from
-                            # the logits this loop already materializes; cat over the
-                            # sequence restores the full [B, S] argmax per head.
-                            with torch.no_grad():
-                                argmax_sink.append(logits.detach().argmax(dim=-1))
 
                         total_loss = total_loss + chunk_loss.detach()
                         if component is not None:
@@ -1096,6 +1061,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                             (chunk_grad,) = torch.autograd.grad(chunk_loss, h_chunk)
                             assert grad_accumulator is not None
                             grad_accumulator.add(chunk_grad)
+                            del chunk_grad
                         elif requires_grad:
                             if dlogits is None:
                                 chunk_loss.backward()
@@ -1114,7 +1080,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                                 assert h_chunk.grad is not None
                                 grad_accumulator.add(h_chunk.grad)
                                 h_chunk.grad = None
-                        del dlogits, token_losses, logits, chunk_loss
+                    del dlogits, token_losses, logits, chunk_loss, h_chunk, label_chunk
                     token_offset = token_end
             completed = True
         finally:
@@ -1139,8 +1105,8 @@ class ChunkedCELoss(CrossEntropyLoss):
                     defer = (
                         completed
                         and requires_grad
-                        and not shape_probe
                         and hidden_states.requires_grad
+                        and not shape_probe
                         and forward is None
                         and shares_fsdp_group_outside_head(group, fsdp_head)
                     )
@@ -1165,19 +1131,13 @@ class ChunkedCELoss(CrossEntropyLoss):
         logits: torch.Tensor,
         labels: torch.Tensor,
         *,
-        num_heads: int,
-        valid_target_counts: torch.Tensor,
+        ce_weights: torch.Tensor,
         token_losses: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Loss for one chunk of ``lm_head`` output."""
-        chunk_loss = (
-            self.fn(logits, labels, valid_target_counts)
-            if token_losses is None
-            else self._reduce_cuda_ce(token_losses, valid_target_counts)
-        )
-        # Sequence chunks share their invocation's full row and target counts.
-        chunk_loss = chunk_loss * (self.execution_scale / labels.shape[0])
-        return chunk_loss
+        if token_losses is None:
+            return self._weighted_loss(logits, labels, ce_weights)
+        return self._reduce_cuda_ce(token_losses, ce_weights) * self.execution_scale
 
     def _finish(
         self,
@@ -1276,34 +1236,14 @@ class _DecoderOutputGradientBackProp(torch.autograd.Function):
 
 
 class MTPLoss(ChunkedCELoss):
-    """Chunked cross-entropy loss for Multi-Token Prediction (MTP).
+    """Chunked CE for MAIN/MTP hidden states ``[H, B, S, D]``, MAIN first.
 
-    ``pred`` is the stacked hidden states ``[num_mtp + 1, B, S, D]`` produced by
-    a ``Decoder`` with MTP enabled (in training): index 0 is the main
-    next-token head (post the model's final norm); indices ``1..num_mtp`` are the
-    MTP heads (each post its own final norm).
+    The shared ``lm_head`` projects ``[B, S, H, D]`` chunks. Physical masks and
+    hidden-z weights broadcast across heads; hidden-z averages over heads.
 
-    The heads are folded into the batch axis (``[H, B, S, D]`` -> ``[H*B, S, D]``),
-    so the shared ``lm_head`` runs once per chunk for all heads; ``_chunk_loss``
-    splits the logits back and applies per-head weights. Chunks are ``H`` times
-    bigger: scale ``num_chunks`` accordingly.
-
-    Labels for MTP head ``k`` are the main labels rolled left by ``k``. The
-    per-call ``document_aware_loss`` policy uses metadata positions for SFT;
-    pretraining ignores those positions for target eligibility. With document
-    positions, the input horizon must stay in one
-    document, and a target input must also stay in that document when present.
-    A known tail label remains eligible when its target input lies beyond the row.
-    The total loss is
-    ``main_CE + sum_k loss_weights[k] * CE_k``. The next-token head uses
-    pre-shift target counts when supplied; MTP heads use valid shifted-target counts.
-    The caller supplies the outer microbatch/rank averaging denominator.
-
-    ``batch_metadata`` is required. Pipeline shape probes pass an empty container;
-    real calls supply the row counts and any needed masks or document positions.
-
-    The trainer wires ``lm_head`` / ``_skip_lm_head`` for any ``ChunkedCELoss``,
-    so MTPLoss is set up automatically.
+    ``batch_metadata.mtp_loss`` supplies targets and CE weights prepared before CP.
+    The objective is ``main_CE + sum_k loss_weights[k] * CE_k``.
+    The trainer wires the head through ``ChunkedCELoss``.
     """
 
     component_name = "loss_ce"
@@ -1320,6 +1260,10 @@ class MTPLoss(ChunkedCELoss):
         super().__init__(config, compile_config=compile_config)
         self.loss_weights = list(config.loss_weights)
         self.acceptance_sinks: list[list[dict[str, torch.Tensor]]] = []
+
+        self.gather_acceptance_tail: (
+            Callable[[torch.Tensor, int], torch.Tensor] | None
+        ) = None
 
     def declared_components(self) -> tuple[str, ...]:
         """``loss_ce``, the weighted MTP mean, and per-head terms when N > 1.
@@ -1339,8 +1283,6 @@ class MTPLoss(ChunkedCELoss):
             ]
         return tuple(names)
 
-    # MTP requires context; standalone callers of the CE parent may omit it.
-    # pyrefly: ignore [bad-override]
     def __call__(
         self,
         pred: torch.Tensor,
@@ -1348,9 +1290,7 @@ class MTPLoss(ChunkedCELoss):
         *,
         sync_all_reduce: bool = True,
         batch_metadata: BatchMetadata,
-        document_aware_loss: bool = False,
     ) -> torch.Tensor:
-        pre_shift_target_counts = batch_metadata.pre_shift_target_counts
         if pred.ndim == 3:
             return super().__call__(
                 pred,
@@ -1363,113 +1303,94 @@ class MTPLoss(ChunkedCELoss):
         num_heads = pred.shape[0]
         self._begin_call()
         shape_probe = self._in_metadata_probe
-        labels, _, _ = unpack_language_targets(labels)
-        positions = batch_metadata.positions if document_aware_loss else None
-        head_labels = [labels] + [
-            self._shift_labels(labels, index, positions)
-            for index in range(1, num_heads)
-        ]
-        folded_labels = torch.cat(head_labels, dim=0)
-        if batch_metadata.mtp_heads:
-            if len(batch_metadata.mtp_heads) != num_heads - 1:
-                raise ValueError(
-                    "BatchMetadata MTP head count does not match predictions"
-                )
-            metadata_heads = (batch_metadata, *batch_metadata.mtp_heads)
-        else:
-            # Direct callers may supply trunk context without prebuilt children.
-            metadata_heads = (batch_metadata,) * num_heads
-        count_parts = []
-        for index, targets in enumerate(head_labels):
-            raw = pre_shift_target_counts if index == 0 else _row_counts(targets)
-            head_counts = self._normalization(targets, raw)
-            count_parts.append(head_counts)
-        counts = torch.cat(count_parts)
-        folded_metadata = None
-        if "hidden_z_loss" in getattr(self.lm_head, "_aux_loss_kinds", ()):
-            folded_token_mask = None
-            if batch_metadata.token_mask is not None:
-                physical_masks: list[torch.Tensor] = []
-                for head in metadata_heads:
-                    physical_mask = head.token_mask
-                    if physical_mask is None:
-                        raise ValueError(
-                            "MTP heads require physical token masks when the trunk "
-                            "has a physical token mask"
-                        )
-                    physical_masks.append(physical_mask)
-                folded_token_mask = torch.cat(physical_masks)
-            folded_metadata = batch_metadata._replace(
-                token_mask=folded_token_mask,
-                input_horizon_mask=None,
-                mtp_heads=(),
+        inputs = batch_metadata.mtp_loss
+        if inputs is None:
+            raise ValueError(
+                "MTP loss requires targets and weights prepared with the batch"
             )
+        if (
+            inputs.targets.shape[-1] != num_heads
+            or num_heads != len(self.loss_weights) + 1
+        ):
+            raise ValueError("Prepared MTP targets must match prediction heads")
+        targets = inputs.targets
+        ce_weights = inputs.ce_weights
         sink = [] if self.acceptance_sinks and not shape_probe else None
         total, grad = self._chunked_loss_and_grad(
-            pred.flatten(0, 1),
-            folded_labels,
-            num_heads=num_heads,
+            pred.movedim(0, 2),
+            targets,
+            ce_weights=ce_weights,
             mtp_weights=tuple(self.loss_weights),
-            valid_target_counts=counts,
-            batch_metadata=folded_metadata,
+            batch_metadata=batch_metadata,
+            hidden_weights=self._lm_head_hidden_weights(batch_metadata),
             argmax_sink=sink,
             shape_probe=shape_probe,
             sync_all_reduce=sync_all_reduce,
         )
         if sink is not None:
-            head_argmaxes = list(torch.chunk(torch.cat(sink, dim=1), num_heads, dim=0))
-            counters = self._acceptance_counters(head_argmaxes, labels, positions)
+            head_argmaxes = list(torch.cat(sink, dim=1).unbind(-1))
+            acceptance_targets = targets
+            if isinstance(targets, DTensor) and targets.placements == (Replicate(),):
+                acceptance_targets = targets.to_local(grad_placements=(Replicate(),))
+            counters = self._acceptance_counters(
+                head_argmaxes,
+                prepared_labels=list(acceptance_targets.unbind(-1)),
+            )
             for subscriber in self.acceptance_sinks:
                 subscriber.append(counters)
         if grad is None:
             return self._finish_call(total)
-        return self._finish_call(
-            self._finish(pred, grad.unflatten(0, (num_heads, -1)), total)
-        )
+        return self._finish_call(self._finish(pred, grad.movedim(2, 0), total))
 
     def _chunk_loss(
         self,
         logits: torch.Tensor,
         labels: torch.Tensor,
         *,
-        num_heads: int,
-        valid_target_counts: torch.Tensor,
+        ce_weights: torch.Tensor,
         token_losses: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Weighted sum of per-head CEs for one folded chunk; records per-head metrics.
+        """Weighted sum of MAIN/MTP CEs, retaining the explicit head axis.
 
         Main head weight is 1.0, MTP heads use ``loss_weights``.
         """
-        if num_heads == 1:
+        if logits.ndim == 3:
             return super()._chunk_loss(
                 logits,
                 labels,
-                num_heads=num_heads,
-                valid_target_counts=valid_target_counts,
+                ce_weights=ce_weights,
                 token_losses=token_losses,
             )
-        head_weights = [1.0, *self.loss_weights]
         num_mtp = len(self.loss_weights)
         mtp_weight_total = sum(self.loss_weights)
         chunk_loss: torch.Tensor | None = None
-        count_chunks = torch.chunk(valid_target_counts, num_heads)
-        loss_chunks = (
-            None if token_losses is None else token_losses.chunk(num_heads, dim=0)
+        per_head_losses = (
+            token_losses.unbind(2)
+            if token_losses is not None
+            else (None,) * (num_mtp + 1)
         )
-        for head_idx, (weight, head_logits, head_labels) in enumerate(
+        for head_idx, (
+            weight,
+            head_logits,
+            head_labels,
+            head_ce_weights,
+            head_losses,
+        ) in enumerate(
             zip(
-                head_weights,
-                torch.chunk(logits, num_heads, dim=0),
-                torch.chunk(labels, num_heads, dim=0),
+                (1.0, *self.loss_weights),
+                logits.unbind(2),
+                labels.unbind(2),
+                ce_weights.unbind(2),
+                per_head_losses,
+                strict=True,
             )
         ):
             head_loss = (
                 super()._chunk_loss(
                     head_logits,
                     head_labels,
-                    num_heads=1,
-                    valid_target_counts=count_chunks[head_idx],
-                    token_losses=None if loss_chunks is None else loss_chunks[head_idx],
+                    ce_weights=head_ce_weights,
+                    token_losses=head_losses,
                 )
                 * weight
             )
@@ -1487,46 +1408,11 @@ class MTPLoss(ChunkedCELoss):
         assert chunk_loss is not None
         return chunk_loss
 
-    @staticmethod
-    def _shift_labels(
-        labels: torch.Tensor,
-        k: int,
-        positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Shift targets while keeping the available input horizon in-document."""
-        if k < 0:
-            raise ValueError(f"MTP target offset must be non-negative, got {k}")
-        sequence_length = labels.shape[1]
-        shifted = torch.full_like(labels, IGNORE_INDEX)
-        if k >= sequence_length:
-            return shifted
-
-        shifted_width = sequence_length - k
-        shifted[:, :shifted_width] = labels[:, k:]
-        if positions is not None:
-            same_input_document = positions[:, k:] == positions[:, :shifted_width] + k
-            shifted[:, :shifted_width] = shifted[:, :shifted_width].masked_fill(
-                ~same_input_document, IGNORE_INDEX
-            )
-
-            # The shifted label may have a target input at t + k + 1. Check its
-            # document only while that input exists; the final known label can
-            # remain eligible after warmup removes its input token.
-            target_input_width = max(sequence_length - k - 1, 0)
-            if target_input_width:
-                same_target_document = (
-                    positions[:, k + 1 :] == positions[:, :target_input_width] + k + 1
-                )
-                shifted[:, :target_input_width] = shifted[
-                    :, :target_input_width
-                ].masked_fill(~same_target_document, IGNORE_INDEX)
-        return shifted
-
     def _acceptance_counters(
         self,
         head_argmaxes: list[torch.Tensor],
-        labels: torch.Tensor,
-        positions: torch.Tensor | None = None,
+        *,
+        prepared_labels: list[torch.Tensor],
     ) -> dict[str, torch.Tensor]:
         """One microbatch's acceptance counters from this forward's argmaxes.
 
@@ -1536,23 +1422,29 @@ class MTPLoss(ChunkedCELoss):
         slot (the training-time proxy for spec-decode acceptance). Chains are
         cumulative ANDs over heads 1..h. Counters are rank-local sums; the
         monitor owns their accumulation over microbatches and the reduce over
-        the loss mesh.
+        the loss mesh. Counts stay int64 until the monitor computes ratios.
         """
         with torch.no_grad():
             base = head_argmaxes[0]
+            seq_len = base.shape[1]
+            num_mtp_heads = len(head_argmaxes) - 1
+            base_window = torch.nn.functional.pad(
+                base, (0, num_mtp_heads), value=IGNORE_INDEX
+            )
+            if self.gather_acceptance_tail is not None:
+                future = self.gather_acceptance_tail(base, num_mtp_heads)
+                base_window[:, seq_len : seq_len + future.shape[1]].copy_(future)
             per_gt, per_base, per_valid = [], [], []
             chain_gt, chain_base = [], []
             cum_gt: torch.Tensor | None = None
             cum_base: torch.Tensor | None = None
             for h in range(1, len(head_argmaxes)):
-                label_h = self._shift_labels(labels, h, positions)
+                label_h = prepared_labels[h]
                 valid_h = label_h != IGNORE_INDEX
                 # Shift main predictions to the same target slot. Eligibility
                 # comes from label_h; applying its document mask twice can drop
                 # a valid known tail target.
-                base_h = torch.full_like(base, IGNORE_INDEX)
-                if h < base.shape[1]:
-                    base_h[:, : base.shape[1] - h] = base[:, h:]
+                base_h = base_window[:, h : h + seq_len]
                 match_gt = (head_argmaxes[h] == label_h) & valid_h
                 match_base = (head_argmaxes[h] == base_h) & valid_h
                 per_gt.append(match_gt.sum())
@@ -1563,10 +1455,10 @@ class MTPLoss(ChunkedCELoss):
                 chain_gt.append(cum_gt.sum())
                 chain_base.append(cum_base.sum())
             return {
-                "per_head_correct_gt": torch.stack(per_gt).float(),
-                "per_head_correct_base": torch.stack(per_base).float(),
-                "per_head_valid": torch.stack(per_valid).float(),
-                "chain_correct_gt": torch.stack(chain_gt).float(),
-                "chain_correct_base": torch.stack(chain_base).float(),
-                "main_valid": (labels != IGNORE_INDEX).sum().float(),
+                "per_head_correct_gt": torch.stack(per_gt),
+                "per_head_correct_base": torch.stack(per_base),
+                "per_head_valid": torch.stack(per_valid),
+                "chain_correct_gt": torch.stack(chain_gt),
+                "chain_correct_base": torch.stack(chain_base),
+                "main_valid": (prepared_labels[0] != IGNORE_INDEX).sum(),
             }

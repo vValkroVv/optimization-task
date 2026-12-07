@@ -4,10 +4,8 @@ from typing import ClassVar
 from torchtitan.config.configurable import config
 from torchtitan.config.schema.callbacks.metrics.sample import (
     MetricConfig,
-    MetricStepKind,
     ReduceConfig,
     ReduceOp,
-    ReduceStageConfig,
     StatOpConfig,
 )
 from torchtitan.config.schema.callbacks.sources.base import FilteredSourceConfig
@@ -20,29 +18,21 @@ class CaptureOutput(StrEnum):
 
 
 def _default_tensor_metrics() -> list[MetricConfig]:
-    def reduce_over_data(op: ReduceOp) -> ReduceConfig:
-        return ReduceConfig(
-            stages=[
-                ReduceStageConfig(group="dp", op=op),
-                ReduceStageConfig(group="cp", op=op),
-            ]
-        )
-
     return [
         MetricConfig(
             name="amax",
             pipeline=[StatOpConfig(op="abs_max")],
-            reduce=reduce_over_data(ReduceOp.max),
+            reduce=ReduceConfig(group="loss", op=ReduceOp.max),
         ),
         MetricConfig(
             name="amean",
             pipeline=[StatOpConfig(op="abs"), StatOpConfig(op="mean")],
-            reduce=reduce_over_data(ReduceOp.mean),
+            reduce=ReduceConfig(group="loss", op=ReduceOp.mean),
         ),
         MetricConfig(
             name="l2norm",
             pipeline=[StatOpConfig(op="norm", dim=-1), StatOpConfig(op="mean")],
-            reduce=reduce_over_data(ReduceOp.mean),
+            reduce=ReduceConfig(group="loss", op=ReduceOp.mean),
         ),
     ]
 
@@ -57,7 +47,7 @@ class MoECaptureConfig:
 
     # Over the batch-summed (E,) token histogram, excluding physical padding.
     token_metrics: list[MetricConfig] = field(default_factory=list)
-    # Over the batch-averaged (E,) per-expert mean router score, excluding padding.
+    # Over the per-expert scores averaged by valid token across the loss mesh.
     score_metrics: list[MetricConfig] = field(default_factory=list)
     bias_metrics: list[MetricConfig] = field(default_factory=list)
     # L1-normalized token fraction per expert: one series per expert per layer.
@@ -127,24 +117,17 @@ class ModellingSourceConfig(FilteredSourceConfig):
     swiglu_clip_namespace: str = "swiglu_clip"
 
     def __post_init__(self) -> None:
-        missing = [
+        invalid = [
             metric.name
             for metric in self.metrics
-            if not any(
-                step.kind == MetricStepKind.reduce
-                and step.reduce is not None
-                and bool(step.reduce.group)
-                and step.reduce.op != ReduceOp.none
-                for step in metric.effective_steps()
-            )
+            if not (stages := metric.effective_plan().reductions)
+            or any(stage.group == () for stage in stages)
         ]
-        if missing:
+        if invalid:
             raise ValueError(
-                f"ModellingSource metrics {missing} declare no reduce "
-                "stages, so there is no operator to combine the captures "
-                "of one batch with. A module runs once per microbatch: "
-                "with gradient accumulation this fails at the first log "
-                "step. Give each metric a reduce op."
+                f"ModellingSource metrics {invalid} declare no reduce stages "
+                "or contain an empty reduce group. Give each metric a reduce "
+                "op to combine captures, using group: null for local aggregation."
             )
 
     @property

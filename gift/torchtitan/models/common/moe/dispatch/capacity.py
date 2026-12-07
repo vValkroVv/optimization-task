@@ -96,23 +96,28 @@ def _conditional_capacity_mask_fake(
 
 
 @torch.no_grad()
-def select_capacity_routes(
+def capacity_group_overloaded(
+    counts: torch.Tensor,
+    *,
+    ep_size: int,
+    budget: int,
+    ep_group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Check destination-group demand, counting each original source once."""
+    if ep_group is not None:
+        counts = funcol.all_reduce(counts, "sum", ep_group)
+    return (counts.view(ep_size, -1).sum(1) > budget).any()
+
+
+@torch.no_grad()
+def prepare_capacity_routes(
     scores: torch.Tensor,
     expert_ids: torch.Tensor,
     *,
     num_experts: int,
-    policy: TokenDropConfig,
-    ep_group: dist.ProcessGroup | None = None,
-    max_num_tokens: int | None = None,
     token_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Keep highest-scoring routes within source-local expert quotas.
-
-    Zero scores and negative IDs are inactive. Conditional selection checks
-    overload on the host; branchless selection stays on device. Group gating
-    requires both local expert and destination group overload. Physical validity
-    excludes routes before counting; the quota still uses the original dense T.
-    """
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build buckets, validity and counts; the last bucket holds inactive routes."""
     if scores.ndim != 2 or expert_ids.shape != scores.shape:
         raise ValueError("Capacity routing expects matching [tokens, top_k] tensors")
     if token_mask is not None and (
@@ -123,14 +128,6 @@ def select_capacity_routes(
         raise ValueError(
             "Capacity token_mask must be boolean [tokens] on the scores device"
         )
-    ep_size = ep_group.size() if ep_group is not None else 1
-    capacity = policy.source_capacity(
-        num_tokens=scores.shape[0],
-        top_k=scores.shape[1],
-        num_experts=num_experts,
-        ep_size=ep_size,
-        max_num_tokens=max_num_tokens,
-    )
     ids = expert_ids.reshape(-1).long()
     weights = scores.detach().reshape(-1)
     valid = (ids >= 0) & (weights != 0)
@@ -139,25 +136,74 @@ def select_capacity_routes(
     buckets = torch.where(valid, ids, num_experts)
     counts = torch.zeros(num_experts + 1, dtype=torch.int64, device=ids.device)
     counts.scatter_add_(0, buckets, torch.ones_like(buckets))
-    needs_drop = (counts[:num_experts] > capacity).any()
+    return buckets, valid, counts
 
+
+@torch.no_grad()
+def local_capacity_keep_mask(
+    scores: torch.Tensor,
+    expert_ids: torch.Tensor,
+    *,
+    num_experts: int,
+    policy: TokenDropConfig,
+    ep_group: dist.ProcessGroup | None = None,
+    ep_size: int | None = None,
+    max_num_tokens: int | None = None,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Prepare the source quota and EP gate before selecting local routes."""
+    buckets, valid, counts = prepare_capacity_routes(
+        scores, expert_ids, num_experts=num_experts, token_mask=token_mask
+    )
+    ep_size = ep_group.size() if ep_group is not None else (ep_size or 1)
+    capacity = policy.source_capacity(
+        num_tokens=scores.shape[0],
+        top_k=scores.shape[1],
+        num_experts=num_experts,
+        ep_size=ep_size,
+        max_num_tokens=max_num_tokens,
+    )
+    drop_allowed: bool | torch.Tensor = True
     if policy.drop_by_group_capacity:
         # Match Foundry: reduce loads, but keep this source's capacity. Empty
         # sources also enter the collective before either path can return.
-        totals = counts[:num_experts]
-        if ep_group is not None:
-            # Functional collectives are saved by SAC and remain visible to
-            # compile even on an empty source whose mask does not use the gate.
-            totals = funcol.all_reduce(totals, "sum", ep_group)
-        loads = totals.view(ep_size, num_experts // ep_size).sum(1)
-        budget = capacity * num_experts
-        needs_drop = needs_drop & (loads > budget).any()
+        drop_allowed = capacity_group_overloaded(
+            counts[:num_experts],
+            ep_size=ep_size,
+            budget=capacity * num_experts,
+            ep_group=ep_group,
+        )
+    return select_capacity_routes(
+        scores,
+        buckets,
+        valid,
+        counts,
+        capacity=capacity,
+        drop_allowed=drop_allowed,
+        branchless_capacity_drop=policy.branchless_capacity_drop,
+    )
 
-    if policy.branchless_capacity_drop:
-        # Keep this after the group collective: peers may still need to drop.
+
+@torch.no_grad()
+def select_capacity_routes(
+    scores: torch.Tensor,
+    buckets: torch.Tensor,
+    valid: torch.Tensor,
+    counts: torch.Tensor,
+    *,
+    capacity: int,
+    drop_allowed: bool | torch.Tensor,
+    branchless_capacity_drop: bool,
+) -> torch.Tensor:
+    """Select prepared routes using an explicit quota and drop predicate."""
+    num_experts = counts.numel() - 1
+    weights = scores.detach().reshape(-1)
+    needs_drop = (counts[:num_experts] > capacity).any() & drop_allowed
+
+    if branchless_capacity_drop:
         num_routes = weights.numel()
         if num_routes == 0 or capacity >= num_routes:
-            return valid.view_as(expert_ids)
+            return valid.view_as(scores)
         if weights.is_cuda and weights.dtype in (
             torch.float16,
             torch.bfloat16,
@@ -168,7 +214,7 @@ def select_capacity_routes(
             if num_routes <= MAX_RADIX_ROUTES:
                 return capacity_mask(
                     weights, buckets, valid, counts, needs_drop, capacity
-                ).view_as(expert_ids)
+                ).view_as(scores)
         keep = _branchless_capacity_mask(weights, buckets, valid, counts, capacity)
         keep = torch.where(needs_drop, keep, valid)
     elif torch.compiler.is_compiling():
@@ -181,4 +227,4 @@ def select_capacity_routes(
         )
     else:
         keep = valid
-    return keep.view_as(expert_ids)
+    return keep.view_as(scores)

@@ -52,7 +52,7 @@ def parallelize_flux(
         )
 
     if parallel_dims.cp_enabled:
-        apply_cp(model, parallel_dims.get_mesh("cp"))
+        apply_cp(model, parallel_dims.get_mesh("cp"), parallelism=parallelism)
 
     if model_compile_enabled:
         apply_compile(model, compile_config)
@@ -138,7 +138,9 @@ def apply_fsdp(
     disable_fsdp_gradient_division(model)
 
 
-def apply_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
+def apply_cp(
+    model: nn.Module, cp_mesh: DeviceMesh, *, parallelism: ParallelismConfig
+) -> None:
     """
     Apply context parallelism to the Flux model.
 
@@ -146,6 +148,7 @@ def apply_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
         model: The Flux model with double_blocks and single_blocks containing
             inner attention modules.
         cp_mesh: Device mesh for context parallel dimension
+        parallelism: CP attention mode and input sharding layout.
 
     Note:
         - Uses SDPA attention type
@@ -153,7 +156,11 @@ def apply_cp(model: nn.Module, cp_mesh: DeviceMesh) -> None:
     """
     # Found by kernel type, covering the double-stream blocks' three sites and
     # the single-stream blocks' one alike.
-    apply_cp_to_forward(model, cp_mesh)
+    apply_cp_to_forward(
+        model,
+        cp_mesh,
+        config=parallelism.context_parallel,
+    )
 
     logger.info("Applied Context Parallel to the Flux model")
 

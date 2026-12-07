@@ -17,7 +17,7 @@ autometrics:
     prefill-policy: manual
     assignment-mode: min_load
     max-idle-secs: 0
-    decode-policy: round_robin
+    decode-policy: least_tokens
 
   convertation:
     mappers:
@@ -49,12 +49,14 @@ autometrics:
       hicache-io-backend: direct
       hicache-mem-layout: page_first_direct
     decode:
+      load-balance-method: total_tokens
       tp: 8
       ep: 8
       dp: 8
       mem-fraction-static: 0.75
       max-running-requests: 1536
-      max-mamba-cache-size: 3072
+      max-mamba-cache-size: 1568
+      gated-norm-impl: triton_fused
       auto-mtp: true
       disaggregation-decode-extra-slots: 4
       enable-gdn-spec-replay-commit: true

@@ -30,9 +30,6 @@ class GiftMoEModel(Decoder):
 
         Decoder.prepare_config(model_config, config=config, **kwargs)
 
-        # TODO: sequence- and context-parallelism with MTP. FSDP / TP (no SP) / EP
-        # / PP are supported.
-
         cls._set_sharding_config(model_config, parallelism)
 
     @classmethod

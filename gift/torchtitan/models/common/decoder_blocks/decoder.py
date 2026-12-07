@@ -6,23 +6,19 @@ stack of blocks, the final norm, and the LM head, plus the shared
 ``forward`` / ``init_states`` / attention-mask dispatch used by most models.
 """
 
-from typing import TypeAlias, cast
+from collections.abc import Callable
+from typing import Any, TypeAlias, cast
 
 import torch
 
 from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.models.common.regularization import hidden_z_loss_sequence
+from torchtitan.protocols.mtp import MTPBatch
 from torch.nn.attention.flex_attention import and_masks
 
 from torchtitan.config import ParallelismConfig
 from torchtitan.config.schema.components.lora import unwrap_frozen
-from torchtitan.config.schema.models.common.cross_section import (
-    model_fits_fp8,
-    model_fits_parallelism,
-    packed_sft_matches_model,
-    sft_embedding_padding_matches_model,
-    mtp_matches_loss,
-    seq_len_fits_model,
-)
+from torchtitan.config.schema.models.common.cross_section import model_fits_parallelism
 from torchtitan.config.schema.models.common.decoder_blocks.decoder import DecoderConfig
 from torchtitan.config.schema.protocols.model import BaseModelConfig
 from torchtitan.config.schema.trainer import TrainerConfig
@@ -116,9 +112,16 @@ class Decoder(BaseModel, IOptimSpecProvider):
         self.lm_head = config.lm_head.build()
 
         self.mtp = config.mtp.build() if config.mtp is not None else None
+        # Full-model count survives PP pruning, including stages without MTP.
         self._num_mtp_heads = (
             len(config.mtp.placed_layers()) if config.mtp is not None else 0
         )
+        self.prepare_mtp_embeddings: (
+            Callable[..., tuple[torch.Tensor, torch.Tensor, Any]] | None
+        ) = None
+        self.finish_mtp_embeddings: (
+            Callable[..., tuple[torch.Tensor, torch.Tensor]] | None
+        ) = None
         self._needs_mtp_horizons = self.mtp is not None and any(
             hasattr(module, "router_balance_without_prefix")
             for module in self.mtp.modules()
@@ -131,13 +134,6 @@ class Decoder(BaseModel, IOptimSpecProvider):
         # Resolved once at build: ``Config.attention`` walks the whole config
         # tree, which is milliseconds on a large model and must not run per step.
         self.attention_config = config.attention
-        self._needs_varlen_masks = (
-            self.attention_config.attention_mask_kind == AttentionMaskKind.VARLEN
-        )
-
-        from torchtitan.models.common.regularization import bind_hidden_token_mask
-
-        bind_hidden_token_mask(self, own_spec=config.hidden_z_loss)
 
     def init_states(
         self,
@@ -175,71 +171,90 @@ class Decoder(BaseModel, IOptimSpecProvider):
         attention_masks: AttentionMasksType | None = None,
         *,
         batch_metadata: BatchMetadata,
+        mtp_batch: MTPBatch | None = None,
         routed_experts: dict[str, torch.Tensor] | None = None,
     ):
-        positions = batch_metadata.positions
-        token_mask = batch_metadata.token_mask
-        # cu_seqlens are being created here, to avoid bad slicing during PP
-        if self._needs_varlen_masks and attention_masks is None:
-            if positions is None:
-                raise ValueError(
-                    "varlen attention requires positions or attention_masks"
-                )
-            attention_masks = create_varlen_metadata_for_document(positions)
-
-        # Needed for PP to carry token_embs to MTP
-        mtp_carry_input_embs = self.config.mtp is not None and self.training
-
-        # passthrough for nonexistent layers, allows easy configuration of pipeline parallel stages
-        h = tokens
-        if self.tok_embeddings is not None:
-            h = mask_embedding_output(
-                self.tok_embeddings(tokens),
-                token_mask,
-                required=self._requires_embedding_token_mask,
-            )
-        if mtp_carry_input_embs and self.tok_embeddings is not None:
-            input_embeds = h
-
+        """Run with attention masks prepared on the complete batch before forward."""
         if routed_experts is not None:
-            if self.mtp is not None:
+            if self.config.mtp is not None:
                 raise ValueError("Router replay with MTP is not supported")
             if routed_experts.keys() - self.layers.keys():
                 raise ValueError("Replay contains unknown decoder layers")
-        for layer_id, layer in self.layers.items():
-            replay = (
-                {"expert_indices": routed_experts[layer_id]}
-                if routed_experts is not None and layer_id in routed_experts
-                else {}
-            )
-            h = layer(
-                h,
-                self.freqs_cis,
-                attention_masks,
-                batch_metadata=batch_metadata,
-                **replay,
-            )
 
-        if self.mtp is not None and self.training:
-            return self._forward_mtp(
-                h,
-                input_embeds,
-                attention_masks,
-                batch_metadata=batch_metadata,
-            )
+        with hidden_z_loss_sequence(batch_metadata):
+            token_mask = batch_metadata.token_mask
 
-        if mtp_carry_input_embs and self.norm is None and self.lm_head is None:
-            return h, input_embeds
+            # Needed for PP to carry token_embs to MTP
+            mtp_carry_input_embs = self.config.mtp is not None and self.training
 
-        h = self._apply_final_norm(h, batch_metadata)
+            # passthrough for nonexistent layers, allows easy configuration of pipeline parallel stages
+            h = tokens
+            pending_mtp = None
+            if mtp_batch is not None and self.tok_embeddings is not None:
+                if self.prepare_mtp_embeddings is None or not self.training:
+                    raise ValueError(
+                        "MTP lookahead requires a configured training decoder"
+                    )
+                h, input_embeds, pending_mtp = self.prepare_mtp_embeddings(
+                    self.tok_embeddings, tokens, mtp_batch
+                )
+            elif self.tok_embeddings is not None:
+                h = mask_embedding_output(
+                    self.tok_embeddings(tokens),
+                    token_mask,
+                    required=self._requires_embedding_token_mask,
+                )
+            if (
+                mtp_carry_input_embs
+                and self.tok_embeddings is not None
+                and mtp_batch is None
+            ):
+                input_embeds = h
 
-        # _skip_lm_head is an attribute rather than a forward kwarg because PP backward
-        # calls .requires_grad on all stage inputs, which fails on bool kwargs.
-        # TODO: fix PP backward upstream to skip non-tensor inputs
-        if self._skip_lm_head:
-            return h
-        output = self.lm_head(h) if self.lm_head is not None else h
-        return output
+            for layer_id, layer in self.layers.items():
+                replay = (
+                    {"expert_indices": routed_experts[layer_id]}
+                    if routed_experts is not None and layer_id in routed_experts
+                    else {}
+                )
+                h = layer(
+                    h,
+                    self.freqs_cis,
+                    attention_masks,
+                    batch_metadata=batch_metadata,
+                    **replay,
+                )
+
+            lookahead_tail = None
+            if pending_mtp is not None:
+                assert self.finish_mtp_embeddings is not None
+                h, lookahead_tail = self.finish_mtp_embeddings(h, pending_mtp)
+
+            if self.mtp is not None and self.training:
+                return self._forward_mtp(
+                    h,
+                    input_embeds,
+                    attention_masks,
+                    batch_metadata=batch_metadata,
+                    mtp_batch=mtp_batch,
+                    lookahead_tail=lookahead_tail,
+                )
+
+            if mtp_carry_input_embs and self.norm is None and self.lm_head is None:
+                if lookahead_tail is not None:
+                    assert input_embeds is not None
+                    input_embeds = torch.cat((input_embeds, lookahead_tail), dim=1)
+                return h, input_embeds
+
+            h = self._apply_final_norm(h, batch_metadata)
+
+            # _skip_lm_head is an attribute rather than a forward kwarg because PP backward
+            # calls .requires_grad on all stage inputs, which fails on bool kwargs.
+            # TODO: fix PP backward upstream to skip non-tensor inputs
+            if self._skip_lm_head:
+                return h
+            output = self.lm_head(h) if self.lm_head is not None else h
+            return output
 
     def _forward_mtp(
         self,
@@ -248,6 +263,8 @@ class Decoder(BaseModel, IOptimSpecProvider):
         attention_masks: AttentionMasksType | None,
         *,
         batch_metadata: BatchMetadata,
+        mtp_batch: MTPBatch | None = None,
+        lookahead_tail: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Training-only MTP path: stack the main next-token hidden state (post
         final norm) on top of the per-head MTP hidden states, giving
@@ -265,7 +282,9 @@ class Decoder(BaseModel, IOptimSpecProvider):
             input_embeds,
             self.freqs_cis,
             attention_masks,
+            lookahead_tail,  # Positional so MTP backward hooks see its gradient.
             batch_metadata=batch_metadata,
+            mtp_batch=mtp_batch,
         )
         return torch.cat([main.unsqueeze(0), mtp_out], dim=0)
 
@@ -377,19 +396,11 @@ class Decoder(BaseModel, IOptimSpecProvider):
 
         # The checks both validation stages run, so a config that passes
         # pre-submit is not rejected here (and the reverse).
-        issues = model_fits_parallelism(model_config, parallelism)
-        if isinstance(config, TrainerConfig):
-            issues += packed_sft_matches_model(
-                model_config, config.dataloader, config.validator
-            )
-            issues += sft_embedding_padding_matches_model(
-                model_config, config.dataloader, config.validator
-            )
-            issues += model_fits_fp8(model_config, config.fp8, parallelism)
-            issues += seq_len_fits_model(
-                model_config, config.training.seq_len, parallelism
-            )
-            issues += mtp_matches_loss(model_config, config.loss)
+        issues = (
+            config.validate_model(model_config)
+            if isinstance(config, TrainerConfig)
+            else model_fits_parallelism(model_config, parallelism)
+        )
         errors = [str(issue) for issue in issues if issue.severity == "error"]
         if errors:
             raise ValueError("; ".join(errors))
@@ -429,7 +440,7 @@ class Decoder(BaseModel, IOptimSpecProvider):
                         pipeline_parallel_degree=parallelism.pipeline_parallel_degree,
                         pipeline_parallel_microbatch_size=parallelism.pipeline_parallel_microbatch_size,
                         tensor_parallel_degree=parallelism.tensor_parallel_degree,
-                        context_parallel_degree=parallelism.context_parallel_degree,
+                        context_parallel_degree=parallelism.context_parallel.degree,
                         expert_parallel_degree=parallelism.expert_parallel_degree,
                     )
                     moe_cfg.experts.token_dispatcher = dispatcher.with_capacity_context(

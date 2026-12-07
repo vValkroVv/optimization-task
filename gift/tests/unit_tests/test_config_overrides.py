@@ -78,7 +78,7 @@ def test_override_value_reads_as_yaml(raw, expected):
         ("compile.components", "model,loss", ["model", "loss"]),
         ("compile.components", "model, loss", ["model", "loss"]),
         ("compile.components", '[model, "a,b"]', ["model", "a,b"]),
-        ("parallelism.context_parallel_load_balancer", "disable", "disable"),
+        ("parallelism.context_parallel.load_balancer", "ptrr", "ptrr"),
         ("model.config.dim", "512", 512),
     ],
 )

@@ -1,6 +1,6 @@
 # GigaMetric shooter в PAM
 
-PAM-adapter, который запускает [GigaMetric](https://gitverse.ru/valid_sbeco/GigaMetric.git) как сабпроцесс на master-pod-е и читает результаты через `validation.pam_export`.
+PAM-adapter, который запускает [GigaMetric](https://gitverse.ru/valid_sbeco/GigaMetric.git) как сабпроцесс на master-pod-е и читает отдельный JSON результата.
 
 ## TL;DR
 
@@ -21,9 +21,9 @@ PAM на master-pod-e:
 
 1. Поднимает SGLang на `localhost:30000` с конверченным HF-чекпоинтом + obm_proxy на `127.0.0.1:{api_port}` (proxy перед SGLang).
 2. Регистрирует `GigaMetricEvaluator` (см. `node_runner/src/metrics/metrics_manager.py`).
-3. `setup()` распаковывает `/home/user/papayametric.tar.zst` в `/home/user/papayametric` и материализует `validation_config` (inline или из файла) в `/home/user/gigametric_configs/<validation_id>/`.
+3. `setup()` распаковывает `/home/user/papayametric.tar.zst` в `/home/user/papayametric` и формирует конфиг GigaMetric из выбранных пресетов в `/home/user/gigametric_configs/<validation_id>/`.
 4. `run()` стартует `/home/user/papayametric/run_validation.py` через `SubprocessManager`, cwd = распакованный GigaMetric tree, runtime python = baked `/home/user/papayametric_venv/bin/python`. Local-модель в `validation_config.models` адресуется по obm_proxy api_port.
-5. `get_metrics()` читает плоский dict `gigametric/<model_id>/<benchmark_id>/<metric>` из `<base_dir>/<validation_id>/state.json` через `validation.pam_export.get_pam_metrics`. Если задан `local_model_id` — фильтрует+решейпит в плоский `{<bench>: value}` для JD.
+5. `get_metrics()` читает `<base_dir>/<validation_id>.pam_metrics.json`. В формате `schema_version: 1` по списку `tasks` исключает неполные бенчмарки из `metrics`. Если задан `local_model_id`, оставляет его метрики и убирает сегмент модели из ключей.
 6. `after_run()` отправляет метрики в JD, тарит артефакты, симлинкает их для трансфера.
 
 ## Config (PAM-side)
@@ -33,23 +33,20 @@ PAM на master-pod-e:
 | Field | Type | Default | Note |
 |---|---|---|---|
 | `base_dir` | Path | `<metrics_dir>/runs` | Куда GigaMetric пишет `state.json`, `metrics.jsonl`, summary. |
-| `benchmarks` | dict[str, dict] | `{}` | Minimal mode: ключ — id запуска, значение — preset из `default.yaml` и плоские overrides. |
+| `benchmarks` | dict[str, dict] | `{}` | Minimal mode: ключ — id запуска, значение — preset из `pam.yaml` и плоские overrides. |
 | `max_concurrent_requests` | int \| None | `16 * inference_instances` | Число конкурентных item pipelines каждого бенчмарка в minimal mode. Явное значение отключает динамический дефолт. |
-| `validation_config` | dict | None | Inline-конфиг GigaMetric (см. `contrib/papayametric/validation/configs/example_full.yaml`). |
-| `validation_config_path` | Path | None | Альтернатива inline: путь к готовому YAML. |
 | `env` | dict[str, str] | `{}` | Доп. env-переменные для subprocess-а (`OPENAI_API_KEY`, и т.п.). |
 | `runtime_python` | str | `/home/user/papayametric_venv/bin/python` | Интерпретатор с base-deps GigaMetric. |
 | `local_model_id` | str | `None`; имя checkpoint-а в minimal mode | Id локальной модели, метрики которой уходят в JD. В minimal mode PAM использует его при генерации `models`. |
 | `shooter_version` | str | `image-baked` | Fallback-версия, если per-run `gigametric_version.txt` не записан. |
 
-Нужно задать ровно один источник: непустой `benchmarks`, `validation_config` или
-`validation_config_path`.
+В пользовательских конфигах PAM поддерживается только сокращённый формат с непустым `benchmarks`.
 
 ### Minimal mode
 
 Для обычного запуска достаточно перечислить benchmark id. PAM берёт `name`,
 `primary_metric`, aggregation и остальные defaults из встроенного в образ
-`validation/configs/default.yaml`, а локальную модель и URL генерирует сам.
+`validation/configs/pam.yaml`, а локальную модель и URL генерирует сам.
 
 ```yaml
 evaluators:
@@ -63,7 +60,7 @@ evaluators:
                 max_concurrent_requests: 32
 ```
 
-Ключ является benchmark id из `default.yaml`. Неизвестные поля benchmark-а
+Ключ является benchmark id из `pam.yaml`. Неизвестные поля benchmark-а
 автоматически попадают в его `parameters`.
 Поля `name`, `primary_metric`, `aggregation`, `credentials` и `parameters`
 остаются на уровне benchmark entry. Локальный override имеет приоритет над
@@ -73,7 +70,7 @@ evaluators:
 Если `max_concurrent_requests` не задан, PAM вычисляет бюджет
 `Q = 128 * inference_instances`, выставляет каждому бенчмарку `Q / 8`, а в
 `llm_config.semaphore` сгенерированной локальной модели записывает `Q`. При
-стандартном `depth_first` / `max_concurrency` это допускает до восьми
+стандартном режиме `max_concurrency` это допускает до восьми
 GigaMetric tasks одновременно. Это scheduler budget по item pipelines, а не
 строгий межпроцессный предел физических HTTP-запросов. Явный общий или
 per-benchmark `max_concurrent_requests` переопределяет только параллельность
@@ -85,7 +82,6 @@ per-benchmark `max_concurrent_requests` переопределяет тольк�
 По умолчанию PAM задаёт всем бенчам таймаут 21600 секунд, а LLM-запросам —
 таймаут 21600 секунд через `llm_config.parameters.timeout`, 20 повторов и
 паузу 10 секунд между повторами.
-Явные значения в полном `validation_config` сохраняются.
 
 ### Маршрут через obm_proxy
 
@@ -97,7 +93,7 @@ GigaMetric → http://127.0.0.1:{obm_proxy.api_port}/v1/chat/completions
           → SGLang :30000
 ```
 
-`GigaMetricEvaluatorConfig.apply_defaults` автоматически переписывает `validation_config.models[].llm_config.api_url`, если он указывает на `http://(localhost|127.0.0.1):30000/...` → `http://127.0.0.1:{obm_proxy.api_port}/...`. Внешние API-модели (GigaChat IFT и т.п.) остаются как есть.
+PAM подставляет адрес endpoint оцениваемой модели при формировании конфига GigaMetric.
 
 **Обязательно** одно из:
 * `autometrics.inference.reasoning-parser` / `tool-call-parser` / `chat-template` — opensource mode.
@@ -107,118 +103,55 @@ GigaMetric → http://127.0.0.1:{obm_proxy.api_port}/v1/chat/completions
 
 ### JD-формат метрик
 
-При `local_model_id` задан PAM **фильтрует** raw-output `pam_export.get_pam_metrics` по local-модели и **решейпит** ключи:
+При заданном `local_model_id` PAM фильтрует поле `metrics` по local-модели и убирает сегмент модели из ключей:
 
 | До (pam_export raw) | После (JD payload) |
 |---|---|
-| `gigametric/qwen_4b_local/math500/exact_match_avg = 0.42` | `math500 = 0.42` |
-| `gigametric/qwen_4b_local/ifbench/score = 0.9` | `ifbench = 0.9` |
+| `gigametric/qwen_4b_local/math500/exact_match_avg = 0.42` | `gigametric/math500/exact_match_avg = 0.42` |
+| `gigametric/qwen_4b_local/ifbench/score = 0.9` | `gigametric/ifbench/score = 0.9` |
 | `gigametric/gigachat_2_max_ift/math500/...` | (отфильтровано) |
 
 Совпадает с каноном `metrics_step_<step>.json` других шутеров (см. `metrics.zip`: `metrics/obm/metrics_step_0.json`).
+
+### Блокировка неполных замеров
+
+Проверка общая для `gigametric` и `gigametric_judged`, отдельно для каждой
+пары модель/бенчмарк. Для публикации требуются `status: completed`,
+`task_status: completed`, `answers > 0`, `aggregation_failed: false` и нулевые
+`errors`, `eval_errors`, `setup_errors`, `inference_errors`.
+Это учитывает ошибки модели, судьи и скрытые сбои подготовки/агентских вызовов.
+Неверный ответ модели с корректно вычисленной оценкой 0 остаётся допустимым.
+
+Все метрики проблемного бенчмарка исключаются до сохранения в JD и TensorBoard.
+Завершённые бенчмарки других задач и судей сохраняются, даже если общий процесс
+вернул ненулевой код. Старые образы сохраняют плоский словарь численных метрик.
+PAM публикует их без проверки полноты. Отсутствующий или повреждённый экспорт
+не разрешает публикацию. PAM не восстанавливает метрики из
+`state.json` и не выбирает экспорт другого `validation_id`.
+
+Счётчики отражают сохранённые записи, а не ожидаемый размер датасета. PAM
+доверяет статусам GigaMetric: обнаружить пропущенный сэмпл, который сам адаптер
+не отметил ошибкой или незавершённым прогоном, по этому контракту невозможно.
 
 ## Где артефакты
 
 | Путь | Что |
 |---|---|
-| `<base_dir>/<validation_id>/state.json` | Канонический статус прогона. Контракт между GigaMetric и PAM. |
+| `<base_dir>/<validation_id>.pam_metrics.json` | Метрики, статусы и счётчики ошибок; контракт между GigaMetric и PAM, остаётся вне архива. |
+| `<base_dir>/<validation_id>.tar.gz[.enc]` | Состояние и отчёты GigaMetric, включая `state.json` и версию. |
 | `<base_dir>/<validation_id>/gigametric_version.txt` | Per-run версия (если GigaMetric успел записать). |
 | `/home/user/papayametric_scoring/<validation_id>/` | Локальные scoring records, включая сырые ответы модели. |
+| `<base_dir>/scoring/<validation_id>.tar.gz[.enc]` | Архив scoring records, скопированный PAM с локального диска pod. |
 | `<artifacts>/metrics/gigametric/metrics_step_<step>.json` | JD-payload, который PAM отправляет в JDmetrics. |
 | `<artifacts>/gigametric_artifacts.tar.zst` | Тарбол всего metrics-dir для transfer-а. |
 
-## Полный `validation_config`
-
-Полный формат нужен для нескольких моделей, кастомного scheduler или benchmark
-entries, которых нет в `default.yaml`. PAM пробрасывает блок
-`evaluators.gigametric.validation_config` в `run_validation.py --config` как-есть.
-Контракт полей — на стороне GigaMetric
-(`contrib/papayametric/validation/core/config_loader.py`).
-
-### Скелет
-
-```yaml
-evaluators:
-    gigametric:
-        base_dir: /home/jovyan/${user}/gigametric_runs
-        local_model_id: my_local         # обязательно если model.api_url=localhost:30000
-        env:
-            GIGACHAT_IFT_TOKEN: ${oc.env:GIGACHAT_IFT_TOKEN,''}
-        validation_config:
-            validation_name: my_run
-            strategy: breadth_first
-            scheduler:
-                max_parallel_runs: auto
-                fail_fast: false
-            defaults:                     # уровень 1: defaults для всех benchmark/model
-                llm_config:
-                    max_retries: 20
-                    retry_wait_sec: 10
-                    parameters:
-                        timeout: 21600
-                benchmark_config:
-                    timeout: 21600
-                    fail_fast_consecutive_item_errors: 20
-                    parameters:
-                        max_concurrent_requests: 1
-            benchmarks:                   # уровень 2: per-bench параметры
-                math500:
-                    name: math500-adapter
-                    primary_metric: exact_match_avg
-                    parameters:
-                        num_items: 10     # override defaults для math500
-            models:
-                - id: my_local
-                  llm_config:
-                      model: openai
-                      api_url: http://localhost:30000/v1  # перепишет apply_defaults
-                      api_key: not-needed
-                      semaphore: 4
-                      parameters: {}
-                  benchmarks:
-                      - math500
-```
-
-### Где брать список доступных бенчмарков
-
-```bash
-cd contrib/papayametric
-/home/user/papayametric_venv/bin/python -c "
-from src.benchmarks.registry import BenchmarkAdapterRegistry
-for n in sorted(BenchmarkAdapterRegistry().list_adapters()): print(n)
-"
-```
-
-Исполняемые benchmark-preset с рекомендуемыми параметрами находятся в
-`contrib/papayametric/validation/configs/default.yaml`. Комментированный
-reference-конфиг находится в `validation/configs/example_full.yaml`. Полный
-каталог бенчей с описаниями и поддерживаемыми параметрами — в
-`contrib/papayametric/docs/CATALOG.md`.
-
-Адаптерный код: `contrib/papayametric/src/benchmarks/<adapter_name>.py`. local-конфиг адаптера (default параметры): `contrib/papayametric/src/benchmarks/<adapter_dir>/local_config.py`.
-
-### Приоритет параметров полного конфига
-
-Параметры (`max_concurrent_requests`, `num_items`, `timeout`, `temperature`, `max_tokens`, и т.п.) могут жить на 3 уровнях. Приоритет от высокого к низкому:
-
-| Приоритет | Источник | Пример |
-|---|---|---|
-| 1 (наивысший) | `validation_config.benchmarks.<bench>.parameters` | `benchmarks.math500.parameters.num_items: 10` |
-| 2 | `validation_config.defaults.benchmark_config.parameters` | `defaults.benchmark_config.parameters.max_concurrent_requests: 1` |
-| 3 (наименьший) | `local_config.py` адаптера | `BBACLocalConfig.max_concurrent_requests = 1` |
-
-То же для llm_config:
-| Приоритет | Источник |
-|---|---|
-| 1 | `validation_config.models[].llm_config` (и `.parameters`) |
-| 2 | `validation_config.defaults.llm_config` |
-| 3 | дефолты `LLMConfig` / handler-specific (`BaseLLMHandler`) |
-
-**Подводный камень `parameters: {}`:** OmegaConf.merge с `null` НЕ обнуляет nested-поля. Если хочешь отказаться от наследования `parameters`, напиши явный пустой dict `parameters: {}`, иначе унаследуются `defaults.llm_config.parameters` (которые могут включать `max_tokens=4096` и т.п., меняющие поведение SGLang). См. `contrib/papayametric/CLAUDE.md` правило #4.
-
-### Привязка бенча к модели
-
-`validation_config.models[].benchmarks` — список id из секции `validation_config.benchmarks`. Только перечисленные бенчи прогонятся для этой модели. Можно гонять несколько моделей по разным наборам бенчей в одном run.
+По умолчанию `base_dir` находится в артефактах checkpoint на общем диске.
+GigaMetric пишет отдельный JSON результата до архивации состояния и ответов.
+После выхода subprocess PAM читает только этот JSON: доступ к распакованным
+кэшам на временной ноде или распаковка архивов для проверки полноты не нужны.
+В JSON нет текстов ответов, промптов и исключений. Существующая архивация,
+шифрование и анонимизация логов остаются без изменений; при отсутствии
+результата архивы по-прежнему сохраняются в `base_dir` для диагностики.
 
 ## gigametric_judged: бенчи с LLM-судьёй
 
@@ -255,9 +188,6 @@ calling. Безопасный выбор — универсальная instruct
 
 * В `gigametric` (BASE) судейские бенчи не запускать — без судьи они дают ~0.
 * В `gigametric_judged` бенчи без записи в `judges` игнорируются (warning).
-* Внешний судья (GigaChat IFT по API и т.п.) — это режим обычного
-  `gigametric`: `judge_llm_config` с внешним `api_url`/`api_key` прямо в
-  validation_config, PAM-механика подъёма судьи не нужна.
 
 Пример: `configs/gigametric/qwen_4b_judged.yaml`. Метрики уходят в JD с
 `shooter_name="gigametric"`.
@@ -285,11 +215,10 @@ calling. Безопасный выбор — универсальная instruct
 * `node_runner/src/config_model.py` — `GigaMetricEvaluatorConfig`, `GigaMetricJudgedEvaluatorConfig`.
 * `Dockerfile` — `papayametric_bundle` stage + source archive/runtime venv.
 * `configs/gigametric/`:
-  * `mock.yaml` — end-to-end PAM↔GigaMetric wiring без API/GPU (mock_model). Smoke для CI.
   * `gm_smoke_minimal.yaml` — минимальный плоский пример с пятью бенчмарками.
-  * `gm_all_baskets_judged.yaml` — benchmark id из `default.yaml`, разделённые на обычный и judged-запуски.
-  * `gigachat_700b.yaml` — пример полного `validation_config` для GigaChat-700b.
-  * `qwen_4b.yaml` — пример полного `validation_config` для Qwen3-4B-Instruct.
+  * `gm_all_baskets_judged.yaml` — benchmark id из `pam.yaml`, разделённые на обычный и judged-запуски.
+  * `gigachat_700b.yaml` — сокращённый конфиг для GigaChat-700b.
+  * `qwen_4b.yaml` — сокращённый конфиг для Qwen3-4B-Instruct.
   * `qwen_4b_judged.yaml` — Qwen3-4B-Instruct, судейские бенчи через `gigametric_judged`.
 * `contrib/papayametric/` — submodule с upstream-фреймворком.
 

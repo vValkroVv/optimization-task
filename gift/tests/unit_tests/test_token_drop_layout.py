@@ -4,6 +4,7 @@ from dataclasses import asdict
 from types import SimpleNamespace
 
 from tests.unit_tests.config_helpers import load_experiment_config
+from torchtitan.config import CPConfig
 from torchtitan.models.common.decoder_blocks.decoder import Decoder
 
 import pytest
@@ -324,15 +325,20 @@ def test_startup_logs_absolute_capacity_and_unsharded_comparison(
     import logging
     from torchtitan.models.common.moe import MoE
 
-    config = load_experiment_config("gift_moe_debug.yaml")
+    config = load_experiment_config(
+        "gift_moe_debug.yaml",
+        "--model.config.blocks.mla_dense.attention.mask_type=block_causal",
+        "--model.config.blocks.mla_moe.attention.mask_type=block_causal",
+        "--model.config.blocks.mla_dense.attention.inner_attention.type=varlen",
+        "--model.config.blocks.mla_moe.attention.inner_attention.type=varlen",
+    )
     config.model_spec.model.mtp = None
     config.loss.loss_weights = []
     config.training.local_batch_size = 8
-    config.training.seq_len = 512
+    config.training.seq_len = 256
     config.parallelism.pipeline_parallel_degree = 2
     config.parallelism.pipeline_parallel_microbatch_size = 1
-    config.parallelism.tensor_parallel_degree = 2
-    config.parallelism.context_parallel_degree = 2
+    config.parallelism.context_parallel = CPConfig(degree=2, attention_mode="a2a")
     config.parallelism.expert_parallel_degree = 2
     moes = [cfg for _, cfg, *_ in config.model_spec.model.traverse(MoE.Config)]
     for moe in moes:
@@ -348,8 +354,8 @@ def test_startup_logs_absolute_capacity_and_unsharded_comparison(
     for message in messages:
         assert "max_tokens_per_forward=128" in message
         assert "mean_routes_per_expert=48.000" in message
-        assert "tokens_without_PP_TP_CP=4096" in message
-        assert "mean_routes_per_expert_without_PP_TP_CP=1536.000" in message
+        assert "tokens_without_PP_TP_CP=2048" in message
+        assert "mean_routes_per_expert_without_PP_TP_CP=768.000" in message
         assert f"peak_factor_source_quota={peak}; source_quota={quota}," in message
         assert f"EP_group_quota_per_expert={2 * quota} (EP=2)" in message
     for moe in moes:

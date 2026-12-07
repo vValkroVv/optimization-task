@@ -104,9 +104,9 @@ def test_autometrics_allows_no_benchmarks_in_other_modes(mode):
             "steps: [{kind: stat, stat: {op: abs_max}}], reduce: {group: dp, op: max}",
             False,
         ),
-        ("steps: [{kind: reduce, reduce: {}}]", False),
+        ("steps: [{kind: reduce, reduce: {}}]", True),
         ("steps: [{kind: reduce, reduce: {group: dp, op: none}}]", False),
-        ("reduce: {stages: [{}]}", False),
+        ("reduce: {stages: [{}]}", True),
         ("steps: [{kind: reduce, reduce: {group: []}}]", False),
         ("reduce: {stages: [{group: dp, op: none}]}", False),
     ],
@@ -116,5 +116,8 @@ def test_modelling_checks_the_executed_reduction_plan(plan, valid):
     if valid:
         assert decode(ModellingSourceConfig, data).metrics[0].name == "x"
     else:
-        with pytest.raises(ConfigSchemaError, match="declare no reduce stages"):
+        with pytest.raises(
+            ConfigSchemaError,
+            match="is not one of" if "op: none" in plan else "declare no reduce stages",
+        ):
             decode(ModellingSourceConfig, data)

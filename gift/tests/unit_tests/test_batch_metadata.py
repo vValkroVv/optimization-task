@@ -9,41 +9,39 @@ import torch.nn.functional as F
 from torchtitan.callbacks.builtin.seq_length_warmup import SeqLengthWarmup
 from torchtitan.components.batch import prepare_decoder_batch, split_pipeline_batch
 from torchtitan.components.loss import ChunkedCELoss, CrossEntropyLoss, MTPLoss
-from torchtitan.config import ParallelismConfig
+from torchtitan.config import CPConfig, ParallelismConfig
 from torchtitan.datasets.streaming.text.collators import (
     TextPretrainCollator,
     TextSFTCollator,
 )
 from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 from torchtitan.models.common.decoder_blocks import Decoder
-from tests.utils import make_loss_metadata
 
 
-def test_dense_mtp_preparation_does_not_build_unused_masks_or_target_counts(
-    monkeypatch,
-):
-    from tests.unit_tests.test_mtp import _make_tiny_decoder
+def test_dense_mtp_can_omit_unused_input_horizons(monkeypatch):
     from torchtitan.components import batch
 
     def unexpected(*args, **kwargs):
-        raise AssertionError("Dense MTP needs no derived metadata tensors")
+        raise AssertionError("Dense MTP needs no input horizon masks")
 
     monkeypatch.setattr(batch, "input_horizon_mask", unexpected)
-    monkeypatch.setattr(MTPLoss, "_shift_labels", unexpected)
-    model = _make_tiny_decoder(2)
+    model = _model(packed=False, heads=2)
+    model._needs_mtp_horizons = False
     labels = torch.arange(8).repeat(2, 1)
     raw = torch.full((2,), 8, dtype=torch.int64)
-    metadata = batch.prepare_batch_metadata(
+    _, _, _, kwargs = prepare_decoder_batch(
         {"pre_shift_target_counts": raw},
         labels,
         [model],
-        positions=None,
-        token_mask=None,
+        parallel_dims=SimpleNamespace(cp_enabled=False),
+        parallelism=ParallelismConfig(),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
     )
+    metadata = kwargs["batch_metadata"]
     assert len(metadata.mtp_heads) == 2
-    for child in metadata.mtp_heads:
-        assert child.input_horizon_mask is None
-        assert child.pre_shift_target_counts is raw
+    assert all(child.input_horizon_mask is None for child in metadata.mtp_heads)
+    assert metadata.mtp_loss.targets.shape == (2, 8, 3)
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -74,6 +72,8 @@ def _model(*, training=True, packed=True, heads=2):
         attention_mask_kind=AttentionMaskKind.VARLEN,
     )
     model._num_mtp_heads = heads
+    model._needs_token_labels_mask = True
+    model._needs_mtp_horizons = True
     model.train(training)
     return model
 
@@ -98,14 +98,20 @@ def _collate(samples=None):
     )(_samples() if samples is None else samples)
 
 
-def _prepare(inputs, labels, *, training=True, packed=True, heads=2):
+def _prepare(inputs, labels, *, training=True, packed=True, heads=2, cp_mesh=None):
+    degree = cp_mesh.size() if cp_mesh is not None else 1
     return prepare_decoder_batch(
         inputs,
         labels,
         [_model(training=training, packed=packed, heads=heads)],
-        parallel_dims=SimpleNamespace(cp_enabled=False),
-        parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
+        parallel_dims=SimpleNamespace(
+            cp_enabled=degree > 1, cp=degree, get_mesh=lambda _axis: cp_mesh
+        ),
+        parallelism=ParallelismConfig(
+            context_parallel=CPConfig(degree=degree, attention_mode="a2a")
+        ),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
         sft_mode=True,
     )
 
@@ -141,7 +147,11 @@ def test_producer_to_shared_preparation_preserves_raw_and_physical_populations(
     assert not extra
     assert metadata.token_labels_mask is inputs["token_labels_mask"]
     assert metadata.token_mask is inputs.get("token_mask")
-    assert metadata.pre_shift_target_counts.tolist() == [5, 1, 3]
+    counts = inputs["pre_shift_target_counts"]
+    assert counts.tolist() == [5, 1, 3]
+    torch.testing.assert_close(
+        metadata.ce_weights, (targets != -100) / (3 * counts[:, None])
+    )
     torch.testing.assert_close(
         targets, _targets(_samples(), 0, labels.shape), rtol=0, atol=0
     )
@@ -155,13 +165,14 @@ def test_producer_to_shared_preparation_preserves_raw_and_physical_populations(
     assert metadata.token_mask[1].sum() == 3 and targets[1].eq(-100).all()
     assert len(metadata.mtp_heads) == (2 if training else 0)
     for child in metadata.mtp_heads:
-        assert child.pre_shift_target_counts is metadata.pre_shift_target_counts
+        assert child.token_mask is metadata.token_mask
+        assert child.token_labels_mask is metadata.token_labels_mask
     torch.testing.assert_close(labels, original_labels, rtol=0, atol=0)
     for name in inputs:
         torch.testing.assert_close(inputs[name], before[name], rtol=0, atol=0)
 
 
-def _row_loss(logits, labels, counts):
+def _row_loss(logits, labels, counts, *, z_loss_eps=0.031):
     ce = F.cross_entropy(
         logits.float().flatten(0, 1),
         labels.flatten(),
@@ -169,14 +180,12 @@ def _row_loss(logits, labels, counts):
         reduction="none",
     ).view_as(labels)
     z = logits.float().logsumexp(-1).square().masked_fill(labels == -100, 0)
-    return ((ce + 0.031 * z).sum(-1) / counts.clamp_min(1)).sum() / labels.shape[0]
+    return ((ce + z_loss_eps * z).sum(-1) / counts.clamp_min(1)).sum() / labels.shape[0]
 
 
 @pytest.mark.parametrize("kind", ["ce", "chunked", "mtp"])
 @pytest.mark.parametrize("training", [False, True])
-def test_plain_targets_metadata_matches_legacy_and_independent_loss_gradients(
-    kind, training
-):
+def test_prepared_loss_weights_match_independent_loss_gradients(kind, training):
     inputs, labels = _collate()
     _, targets, _, kwargs = _prepare(inputs, labels, training=training)
     metadata = kwargs["batch_metadata"]
@@ -184,58 +193,40 @@ def test_plain_targets_metadata_matches_legacy_and_independent_loss_gradients(
     generator = torch.Generator().manual_seed(481)
     initial = torch.randn((heads, 3, 8, 4), generator=generator)
     weight = torch.randn((11, 4), generator=generator)
-    results = []
-    for legacy in [False, True]:
-        hidden = initial.clone().requires_grad_()
-        head = torch.nn.Linear(4, 11, bias=False)
-        with torch.no_grad():
-            head.weight.copy_(weight)
-        config = {
-            "ce": CrossEntropyLoss.Config(z_loss_eps=0.031),
-            "chunked": ChunkedCELoss.Config(num_chunks=3, z_loss_eps=0.031),
-            "mtp": MTPLoss.Config(
-                num_chunks=3, z_loss_eps=0.031, loss_weights=[0.2, 0.7]
-            ),
-        }[kind]
-        loss = config.build()
-        if kind != "ce":
-            loss.set_lm_head(head)
-        pred = hidden if heads > 1 else hidden[0]
-        if kind == "ce":
-            pred = head(pred)
-        selected = (
-            loss.pack_targets(
-                targets,
-                metadata.positions,
-                pre_shift_target_counts=metadata.pre_shift_target_counts,
-            )
-            if legacy
-            else targets
-        )
-        value = loss(
-            pred,
-            selected,
-            batch_metadata=metadata if kind == "mtp" or not legacy else None,
-            **({"document_aware_loss": True} if kind == "mtp" else {}),
-        )
-        value.backward()
-        results.append((value.detach(), hidden.grad, head.weight.grad))
-    # Identical arithmetic and order must retain every bit through this refactor.
-    for actual, legacy in zip(results[0], results[1], strict=True):
-        torch.testing.assert_close(actual, legacy, rtol=0, atol=0)
+    hidden = initial.clone().requires_grad_()
+    head = torch.nn.Linear(4, 11, bias=False)
+    with torch.no_grad():
+        head.weight.copy_(weight)
+    config = {
+        "ce": CrossEntropyLoss.Config(z_loss_eps=0.031),
+        "chunked": ChunkedCELoss.Config(num_chunks=3, z_loss_eps=0.031),
+        "mtp": MTPLoss.Config(num_chunks=3, z_loss_eps=0.031, loss_weights=[0.2, 0.7]),
+    }[kind]
+    loss = config.build()
+    if kind != "ce":
+        loss.set_lm_head(head)
+    pred = hidden if heads > 1 else hidden[0]
+    if kind == "ce":
+        pred = head(pred)
+    value = loss(pred, targets, batch_metadata=metadata)
+    value.backward()
     ref_hidden = initial.clone().requires_grad_()
     ref_weight = weight.clone().requires_grad_()
     expected = _row_loss(
-        F.linear(ref_hidden[0], ref_weight), targets, metadata.pre_shift_target_counts
+        F.linear(ref_hidden[0], ref_weight), targets, inputs["pre_shift_target_counts"]
     )
-    for head, coefficient in enumerate([0.2, 0.7][: heads - 1], 1):
-        shifted = _targets(_samples(), head, targets.shape)
+    for head_index, coefficient in enumerate([0.2, 0.7][: heads - 1], 1):
+        shifted = _targets(_samples(), head_index, targets.shape)
         expected = expected + coefficient * _row_loss(
-            F.linear(ref_hidden[head], ref_weight), shifted, (shifted != -100).sum(-1)
+            F.linear(ref_hidden[head_index], ref_weight),
+            shifted,
+            (shifted != -100).sum(-1),
         )
     expected.backward()
     for actual, oracle in zip(
-        results[0], (expected, ref_hidden.grad, ref_weight.grad), strict=True
+        (value, hidden.grad, head.weight.grad),
+        (expected, ref_hidden.grad, ref_weight.grad),
+        strict=True,
     ):
         torch.testing.assert_close(actual, oracle, rtol=2e-6, atol=2e-7)
 
@@ -251,12 +242,18 @@ def test_callback_truncation_finalizes_new_counts_and_mtp_targets(training):
     shortened = [
         {name: value[:4] for name, value in sample.items()} for sample in samples
     ]
-    assert metadata.pre_shift_target_counts.tolist() == [3, 1, 3]
+    counts = truncated["pre_shift_target_counts"]
+    assert counts.tolist() == [3, 1, 3]
+    torch.testing.assert_close(
+        metadata.ce_weights, (targets != -100) / (3 * counts[:, None])
+    )
     torch.testing.assert_close(
         targets, _targets(shortened, 0, labels.shape), rtol=0, atol=0
     )
-    for child in metadata.mtp_heads:
-        assert child.pre_shift_target_counts is metadata.pre_shift_target_counts
+    if training:
+        for index in (1, 2):
+            expected = _targets(shortened, index, labels.shape)
+            torch.testing.assert_close(metadata.mtp_loss.targets[..., index], expected)
 
 
 def test_raw_rows_split_before_metadata_and_nondivisible_split_fails():
@@ -270,7 +267,11 @@ def test_raw_rows_split_before_metadata_and_nondivisible_split_fails():
         assert context.token_mask.shape == (1, 8)
         assert context.token_mask is data["token_mask"]
         assert context.token_labels_mask is data["token_labels_mask"]
-        assert context.pre_shift_target_counts.tolist() == [[5], [1]][index]
+        counts = data["pre_shift_target_counts"]
+        assert counts.tolist() == [[5], [1]][index]
+        torch.testing.assert_close(
+            context.ce_weights, (prepared != -100) / counts[:, None]
+        )
         torch.testing.assert_close(
             prepared, _targets(_samples()[:2], 0, labels.shape)[index : index + 1]
         )
@@ -292,8 +293,8 @@ def test_pretrain_labels_positions_and_full_row_counts_are_preserved():
         [_model(packed=False, heads=0)],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
-        sft_mode=False,
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
     )
     metadata = kwargs["batch_metadata"]
     assert metadata.token_mask is inputs.get("token_mask")
@@ -305,7 +306,7 @@ def test_pretrain_labels_positions_and_full_row_counts_are_preserved():
     )
 
 
-def test_packed_pretrain_mtp_keeps_legacy_loss_and_elementwise_gradients():
+def test_packed_pretrain_mtp_matches_shifted_target_loss_and_gradients():
     inputs, labels = TextPretrainCollator(seq_len=8, eos_token_id=2)(
         [{"tokens": torch.tensor([1, 4, 2, 1, 5, 6, 2, 1])}]
     )
@@ -315,38 +316,46 @@ def test_packed_pretrain_mtp_keeps_legacy_loss_and_elementwise_gradients():
         [_model(packed=True, heads=2)],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
-        sft_mode=False,
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
     )
     context = kwargs["batch_metadata"]
     torch.testing.assert_close(context.positions, inputs["positions"], rtol=0, atol=0)
     torch.manual_seed(77)
     values = torch.randn(3, 1, 8, 4)
     weight = torch.randn(11, 4)
-    outputs = []
-    for explicit in [False, True]:
-        hidden = values.clone().requires_grad_()
-        head = torch.nn.Linear(4, 11, bias=False)
-        with torch.no_grad():
-            head.weight.copy_(weight)
-        loss = MTPLoss.Config(num_chunks=2, loss_weights=[0.2, 0.7]).build()
-        loss.set_lm_head(head)
-        selected = (
-            targets
-            if explicit
-            else loss.pack_targets(
-                targets, pre_shift_target_counts=inputs["pre_shift_target_counts"]
-            )
+    hidden = values.clone().requires_grad_()
+    head = torch.nn.Linear(4, 11, bias=False)
+    with torch.no_grad():
+        head.weight.copy_(weight)
+    loss = MTPLoss.Config(num_chunks=2, loss_weights=[0.2, 0.7]).build()
+    loss.set_lm_head(head)
+    actual = loss(hidden, targets, batch_metadata=context)
+    actual.backward()
+
+    ref_hidden = values.clone().requires_grad_()
+    ref_weight = weight.clone().requires_grad_()
+    expected = _row_loss(
+        F.linear(ref_hidden[0], ref_weight),
+        labels,
+        inputs["pre_shift_target_counts"],
+        z_loss_eps=0,
+    )
+    for head_index, coefficient in enumerate((0.2, 0.7), start=1):
+        shifted = F.pad(labels[:, head_index:], (0, head_index), value=-100)
+        expected = expected + coefficient * _row_loss(
+            F.linear(ref_hidden[head_index], ref_weight),
+            shifted,
+            (shifted != -100).sum(-1),
+            z_loss_eps=0,
         )
-        value = loss(
-            hidden,
-            selected,
-            batch_metadata=context,
-        )
-        value.backward()
-        outputs.append((value.detach(), hidden.grad, head.weight.grad))
-    for actual, legacy in zip(outputs[1], outputs[0], strict=True):
-        torch.testing.assert_close(actual, legacy, rtol=0, atol=0)
+    expected.backward()
+    for result, oracle in (
+        (actual, expected),
+        (hidden.grad, ref_hidden.grad),
+        (head.weight.grad, ref_weight.grad),
+    ):
+        torch.testing.assert_close(result, oracle)
 
 
 def _assert_built_decoder_metadata(training, checkpointed, *, compiled=False):
@@ -391,8 +400,7 @@ def _assert_built_decoder_metadata(training, checkpointed, *, compiled=False):
         apply_ac(model, ActivationCheckpointConfig(mode="full"))
     if compiled:
         model.compile(backend="aot_eager", fullgraph=True)
-    # Recreate the inherited norm-pre-hook route as an exact compatibility
-    # reference. The candidate must use context even if a stale attr exists.
+    # Exercise the eager norm hook as a reference for the explicit capture.
     attach_final_hidden_z_loss(reference.norm, coef=0.027)
     inputs, labels = _collate()
     tokens, targets, _, kwargs = prepare_decoder_batch(
@@ -401,12 +409,11 @@ def _assert_built_decoder_metadata(training, checkpointed, *, compiled=False):
         [model],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=True,
         sft_mode=True,
     )
     context = kwargs["batch_metadata"]
-    model.norm.pre_shift_target_counts = torch.full((3,), 91, dtype=torch.int64)
-    reference.norm.pre_shift_target_counts = context.pre_shift_target_counts
     from torchtitan.config import CompileConfig
 
     candidate_loss = MTPLoss.Config(num_chunks=3, loss_weights=[0.2, 0.7]).build(
@@ -428,28 +435,8 @@ def _assert_built_decoder_metadata(training, checkpointed, *, compiled=False):
     actual_hidden = model(tokens, **kwargs)
     expected_hidden = reference(tokens, **kwargs)
     torch.testing.assert_close(actual_hidden, expected_hidden, rtol=0, atol=0)
-    actual = candidate_loss(
-        actual_hidden,
-        targets,
-        batch_metadata=context,
-        document_aware_loss=True,
-    )
-    expected = reference_loss(
-        expected_hidden,
-        reference_loss.pack_targets(
-            targets,
-            context.positions,
-            pre_shift_target_counts=context.pre_shift_target_counts,
-        ),
-        batch_metadata=make_loss_metadata(
-            reference_loss.pack_targets(
-                targets,
-                context.positions,
-                pre_shift_target_counts=context.pre_shift_target_counts,
-            )
-        ),
-        document_aware_loss=True,
-    )
+    actual = candidate_loss(actual_hidden, targets, batch_metadata=context)
+    expected = reference_loss(expected_hidden, targets, batch_metadata=context)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     actual.backward()
     expected.backward()
@@ -461,7 +448,6 @@ def _assert_built_decoder_metadata(training, checkpointed, *, compiled=False):
             assert parameter.grad is other.grad is None
         else:
             torch.testing.assert_close(parameter.grad, other.grad, rtol=0, atol=0)
-    assert model.norm.pre_shift_target_counts.tolist() == [91, 91, 91]
     if checkpointed and not compiled:
         assert len(observed) >= (2 if training else 1)
         assert all(item is context for item in observed)

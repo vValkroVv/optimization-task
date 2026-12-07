@@ -7,12 +7,10 @@ import torch
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.placement_types import Shard
 
-from torchtitan.callbacks.metrics.sample import (
-    Sample,
-)
+from torchtitan.callbacks.metrics.sample import Sample
+from torchtitan.callbacks.metrics.stats import MetricStats
 from torchtitan.config.schema.callbacks.metrics.sample import (
     AxisSpec,
-    DTensorMode,
     MetricConfig,
     MetricStepConfig,
     ReduceConfig,
@@ -104,12 +102,11 @@ def test_shard_first_metrics_share_one_full_tensor(routed_source):
                     name="row_norm", pipeline=[StatOpConfig(op="norm", dim=1)]
                 ),
                 MetricConfig(
-                    name="median", pipeline=[StatOpConfig(op="quantile", q=0.5)]
+                    name="median", pipeline=[StatOpConfig(op="quantile", q=0.5, dim=1)]
                 ),
                 MetricConfig(
-                    name="full_mean",
-                    pipeline=[StatOpConfig(op="mean")],
-                    dtensor_mode=DTensorMode.full_tensor,
+                    name="upper_quartile",
+                    pipeline=[StatOpConfig(op="quantile", q=0.75, dim=1)],
                 ),
             ],
         )
@@ -120,8 +117,12 @@ def test_shard_first_metrics_share_one_full_tensor(routed_source):
     torch.testing.assert_close(
         records["weights/row_norm"], torch.linalg.vector_norm(value, dim=1)
     )
-    torch.testing.assert_close(records["weights/median"], torch.quantile(value, 0.5))
-    torch.testing.assert_close(records["weights/full_mean"], value.mean())
+    torch.testing.assert_close(
+        records["weights/median"], torch.quantile(value, 0.5, dim=1)
+    )
+    torch.testing.assert_close(
+        records["weights/upper_quartile"], torch.quantile(value, 0.75, dim=1)
+    )
 
 
 def test_reduce_first_shares_reduced_full_tensor_for_one_prefix(routed_source):
@@ -200,6 +201,8 @@ def test_empty_captures_do_not_divide_by_zero(routed_source, values, weights, ex
         reduce=ReduceConfig(stages=[ReduceStageConfig(op=ReduceOp.mean)]),
     )
     for value, weight in zip(values, weights):
-        source._accumulate("activations/mean", metric, torch.tensor(value), weight, ())
+        source._accumulate(
+            "activations/mean", metric, MetricStats(torch.tensor(value)), weight
+        )
     source._flush_captures()
     torch.testing.assert_close(source.drain()[0].value, torch.tensor(expected))

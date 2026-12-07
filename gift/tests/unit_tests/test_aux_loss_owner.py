@@ -17,6 +17,7 @@ import torch
 
 import torchtitan.components.aux_loss as aux_loss_module
 
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.aux_loss import AuxLossTracker
 from torchtitan.components.loss import CrossEntropyLoss, MTPLoss
 from tests.utils import make_loss_metadata
@@ -68,7 +69,9 @@ def test_metrics_publish_the_loss_components():
     loss_fn = _ce_loss()
     tracker = _tracker(loss_fn)
     tracker.begin_step()
+    loss_fn._begin_call()
     loss_fn.add_component("loss_ce", torch.tensor(2.5))
+    loss_fn._finish_call(torch.tensor(2.5))
 
     assert tracker.metrics() == {"loss/train/loss_ce": 2.5}
 
@@ -77,7 +80,9 @@ def test_begin_step_opens_both_halves():
     loss_fn = _ce_loss()
     tracker = _tracker(loss_fn)
     tracker.begin_step()
+    loss_fn._begin_call()
     loss_fn.add_component("loss_ce", torch.tensor(2.5))
+    loss_fn._finish_call(torch.tensor(2.5))
 
     # Without this the step's terms carry into the next one.
     tracker.begin_step()
@@ -139,13 +144,15 @@ def test_mtp_metrics_batch_reduction_and_reset(monkeypatch):
         for _ in range(2):
             shape = (3, 2, 6, 4) if with_mtp else (2, 6, 4)
             labels = torch.randint(0, 8, (2, 6))
-            targets = loss_fn.pack_targets(
-                labels, pre_shift_target_counts=(labels != -100).sum(-1)
+            mtp_targets = (
+                (shift_mtp_labels(labels, 1), shift_mtp_labels(labels, 2))
+                if with_mtp
+                else ()
             )
             loss_fn(
                 torch.randn(shape),
-                targets,
-                batch_metadata=make_loss_metadata(targets),
+                labels,
+                batch_metadata=make_loss_metadata(labels, mtp_targets=mtp_targets),
             )
         names = (
             ("loss_ce", "loss_mtp", "loss_mtp1", "loss_mtp2")

@@ -4,7 +4,7 @@ import dataclasses
 import enum
 import functools
 
-from torchtitan.config.configurable import family_of, type_name_of
+from torchtitan.config.configurable import family_of, serialized_fields, type_name_of
 
 
 def structural_dump(obj, *, semantic_types: bool = False):
@@ -37,7 +37,7 @@ def structural_dump(obj, *, semantic_types: bool = False):
             type_key = "__class__"
         fields = {
             f.name: dump(getattr(obj, f.name))
-            for f in dataclasses.fields(obj)
+            for f in serialized_fields(obj)
             if f.compare
         }
         if semantic_types and identity in ("loss:chunked_cross_entropy", "loss:mtp"):

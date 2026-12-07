@@ -81,9 +81,7 @@ def _fake_cuda_ce_observed(
 
 
 def _fake_bf16_modelling_stats(tensor, raw_stats=False):
-    return tensor.new_empty(
-        (13,), dtype=torch.float64 if raw_stats else torch.float32
-    )
+    return tensor.new_empty((13,), dtype=torch.float64 if raw_stats else torch.float32)
 
 
 def _fake_cuda_ce_tp_payload(logits, *args, **kwargs):
@@ -280,7 +278,14 @@ def cuda_ce_observed(
     losses = ids = values = None
     if fused_topk:
         losses, ids, values = observe(
-            logits, labels, gradient_scales, cap, main_rows, stats, grad_stats, lut,
+            logits,
+            labels,
+            gradient_scales,
+            cap,
+            main_rows,
+            stats,
+            grad_stats,
+            lut,
             raw_stats,
         )
     if losses is None:
@@ -291,7 +296,14 @@ def cuda_ce_observed(
             del scores
         if capture_stats:
             losses, _, values = observe(
-                logits, labels, gradient_scales, cap, 0, stats, grad_stats, lut,
+                logits,
+                labels,
+                gradient_scales,
+                cap,
+                0,
+                stats,
+                grad_stats,
+                lut,
                 raw_stats,
             )
         else:

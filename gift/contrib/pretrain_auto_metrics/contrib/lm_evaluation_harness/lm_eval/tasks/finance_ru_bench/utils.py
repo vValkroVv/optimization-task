@@ -1,3 +1,4 @@
+import re
 from functools import partial
 
 
@@ -260,3 +261,26 @@ def vshe_fewshot():
 process_sfa = partial(_drop_fewshot, shots=SFA_FEWSHOT)
 process_vliga = partial(_drop_fewshot, shots=VLIGA_FEWSHOT)
 process_vshe = partial(_drop_fewshot, shots=VSHE_FEWSHOT)
+
+
+_OPTION = re.compile(r"(?m)^\s*([A-H])[.)]\s*(.+?)\s*$")
+
+
+def _split_question(question):
+    first = _OPTION.search(question)
+    stem = re.sub(
+        r"Варианты ответа:\s*$", "", question[: first.start()].strip()
+    ).strip()
+    return stem, [text for _, text in _OPTION.findall(question)]
+
+
+def nll_doc_to_text(doc):
+    return f"Вопрос:\n{_split_question(doc['question'])[0]}\nОтвет:"
+
+
+def nll_choices(doc):
+    return _split_question(doc["question"])[1]
+
+
+def nll_target(doc):
+    return "ABCDEFGH".index(doc["golden_answer"].strip())

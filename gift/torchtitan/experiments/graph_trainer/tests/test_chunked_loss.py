@@ -14,6 +14,7 @@ from torchtitan.components.loss import ChunkedCELoss
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedCELossWithParamGrads,
 )
+from tests.utils import make_loss_metadata
 
 
 class _FakeDecoder(nn.Module):
@@ -42,7 +43,9 @@ def _make_model_and_loss(dim, vocab_size, num_chunks=4, with_param_grads=False):
 
 def _chunked_loss_and_grads(model, chunked_loss, hidden_states, labels):
     h = hidden_states.detach().requires_grad_(True)
-    loss = chunked_loss(h, labels)
+    loss = chunked_loss(
+        h, labels, batch_metadata=make_loss_metadata(labels, loss_fn=chunked_loss)
+    )
     if isinstance(chunked_loss, ChunkedCELossWithParamGrads):
         h_grad, w_grad = torch.autograd.grad(loss, [h, model.output.weight])
     else:
@@ -80,7 +83,9 @@ class TestChunkedCELossWithParamGrads(TestCase):
         model, chunked_loss = _make_model_and_loss(D, V, with_param_grads=True)
         h = torch.randn(B, L, D, requires_grad=True)
         labels = torch.randint(0, V, (B, L))
-        loss = chunked_loss(h, labels)
+        loss = chunked_loss(
+            h, labels, batch_metadata=make_loss_metadata(labels, loss_fn=chunked_loss)
+        )
         torch.autograd.grad(loss, [h, model.output.weight])
         self.assertIsNone(h.grad)  # pyrefly: ignore[missing-attribute]
         self.assertIsNone(

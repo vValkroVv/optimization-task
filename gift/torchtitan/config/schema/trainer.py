@@ -56,6 +56,7 @@ from torchtitan.config.schema.models.common.cross_section import (
     model_fits_fp8,
     mtp_matches_loss,
     seq_len_fits_model,
+    seq_length_warmup_issues,
     vision_dataloader_agrees,
 )
 from torchtitan.config.schema.tools.profiler import ProfilerConfig
@@ -167,9 +168,14 @@ class TrainerConfig(Configurable.Config):
                 isinstance(producer, StreamingTextDataLoaderConfig)
                 and producer.sft_mode
             ):
-                for axis in ("tensor", "context"):
-                    if getattr(self.parallelism, f"{axis}_parallel_degree") != 1:
-                        raise ValueError(f"SFT data requires {axis}_parallel_degree=1")
+                if self.parallelism.tensor_parallel_degree != 1:
+                    raise ValueError("SFT data requires tensor_parallel_degree=1")
+                if self.parallelism.context_parallel.degree > 1:
+                    divisor = self.parallelism.context_parallel.degree
+                    if producer.padding_multiple % divisor:
+                        raise ValueError(
+                            f"SFT CP requires padding_multiple divisible by {divisor}"
+                        )
 
     def validate(self, ctx):
         ema_count = sum(isinstance(c, EMAConfig) for c in self.callbacks.values())
@@ -263,7 +269,26 @@ class TrainerConfig(Configurable.Config):
 
     def validate_model(self, model_config) -> list[Issue]:
         """Check the expanded model tree against the sibling sections."""
+        producers = [self.dataloader]
+        if self.validator.enable:
+            producers.append(self.validator.dataloader)
+        sft_cp = self.parallelism.context_parallel.degree > 1 and any(
+            isinstance(producer, StreamingTextDataLoaderConfig) and producer.sft_mode
+            for producer in producers
+        )
+        sft_issues: list[Issue] = []
+        if sft_cp:
+            from torchtitan.config.schema.models.common.decoder_blocks.decoder import (
+                DecoderConfig,
+            )
+
+            if not isinstance(model_config, DecoderConfig):
+                sft_issues.append(
+                    Issue(path="model", message="SFT CP requires a Decoder")
+                )
         return [
+            *sft_issues,
+            *seq_length_warmup_issues(model_config, self),
             *packed_sft_matches_model(model_config, self.dataloader, self.validator),
             *sft_embedding_padding_matches_model(
                 model_config, self.dataloader, self.validator
@@ -302,7 +327,7 @@ def _world_size_issues(
             dp_shard = resolve_data_parallel_shard_degree(
                 dp_replicate=parallelism.data_parallel_replicate_degree,
                 dp_shard=parallelism.data_parallel_shard_degree,
-                cp=parallelism.context_parallel_degree,
+                cp=parallelism.context_parallel.degree,
                 tp=parallelism.tensor_parallel_degree,
                 pp=parallelism.pipeline_parallel_degree,
                 ep=parallelism.expert_parallel_degree,

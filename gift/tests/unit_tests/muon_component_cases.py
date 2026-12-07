@@ -5,6 +5,7 @@ from typing import NoReturn
 import pytest
 import torch
 from torch import nn
+from torch.distributed import ProcessGroup
 
 
 def build_component_cases(monkeypatch: pytest.MonkeyPatch) -> dict[str, nn.Module]:
@@ -36,6 +37,7 @@ def build_component_cases(monkeypatch: pytest.MonkeyPatch) -> dict[str, nn.Modul
         FlashAttention4,
         FlashVarlenAttention4,
     )
+    from torchtitan.models.common.attention.softmax.sharding import MLALatentCP
     from torchtitan.models.common.nn_modules import (
         GELU,
         Conv1d,
@@ -130,6 +132,7 @@ def build_component_cases(monkeypatch: pytest.MonkeyPatch) -> dict[str, nn.Modul
             ).build(),
             "sdpa": ScaledDotProductAttention.Config().build(),
             "varlen": VarlenAttention.Config().build(),
+            "mla_latent_cp": MLALatentCP(ProcessGroup(0, 1)),
         }
         # The factory creates Config dynamically for each supported parent.
         for parent in (Linear, FP8Linear):

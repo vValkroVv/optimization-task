@@ -1618,6 +1618,7 @@ class ConfigurableTask(Task):
             pred = np.argmax(lls)
             pred_norm = np.argmax(lls / completion_len)
             pred_byte = np.argmax(lls / byte_length)
+            lls_per_byte = np.asarray(lls) / np.maximum(byte_length, 1.0)
 
             if self.multiple_input:
                 gold = self.doc_to_text(doc)
@@ -1699,6 +1700,17 @@ class ConfigurableTask(Task):
                         / max(float(byte_length[gold]), 1.0)
                     }
                     if "nll_bytes" in use_metric and nll_defined
+                    else {}
+                ),
+                **(
+                    {
+                        "nll_bytes_margin": float(
+                            np.mean(np.delete(lls_per_byte, gold)) - lls_per_byte[gold]
+                        )
+                    }
+                    if "nll_bytes_margin" in use_metric
+                    and nll_defined
+                    and len(choices) > 1
                     else {}
                 ),
                 **({"exact_match": exact_match} if "exact_match" in use_metric else {}),

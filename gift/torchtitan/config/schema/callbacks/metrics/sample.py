@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from torchtitan.config.schema.protocols.types import StrEnum
@@ -11,7 +12,7 @@ class ReduceGroupName(StrEnum):
     """Group names a ``ReduceStageConfig`` may use.
 
     ``MeshAxisName`` values (kept in sync by a test), the derived meshes and
-    the ``_GROUP_ALIASES``. Configs carry plain strings, checked against this
+    the ``REDUCE_GROUP_ALIASES``. Configs carry plain strings, checked against this
     set at construction so a typo fails before training.
     """
 
@@ -33,6 +34,17 @@ class ReduceGroupName(StrEnum):
     sequence = "sequence"
     data = "data"
     global_ = "global"
+
+
+REDUCE_GROUP_ALIASES = {
+    # TorchTitan implements sequence-parallel activation sharding on the TP mesh.
+    "sp": "tp",
+    "sequence": "tp",
+    # Data-loader batch mesh includes dp_replicate and fsdp/dp_shard.
+    "dp": "batch",
+    "data": "batch",
+    "global": "world",
+}
 
 
 def _validate_reduce_group(group: ReduceGroup | None) -> None:
@@ -59,12 +71,10 @@ class ReduceOp(StrEnum):
     sum = "sum"
     max = "max"
     min = "min"
-    none = "none"
 
 
 class DTensorMode(StrEnum):
     local = "local"
-    full_tensor = "full_tensor"
     partial_stats = "partial_stats"
 
 
@@ -124,14 +134,45 @@ class ReduceStageConfig:
     op: ReduceOp = ReduceOp.mean
 
     def __post_init__(self) -> None:
+        ReduceOp(self.op)
         _validate_reduce_group(self.group)
+
+
+_BATCH_AXES = frozenset({"dp_replicate", "dp_shard"})
+_REDUCE_GROUP_AXES = {
+    "batch": _BATCH_AXES,
+    "fsdp": frozenset({"dp_shard", "cp"}),
+    "loss": _BATCH_AXES | {"cp"},
+    "world": _BATCH_AXES | {"cp", "tp", "pp", "ep", "efsdp"},
+}
+
+
+def _validate_distinct_reduce_axes(stages: Iterable[ReduceStageConfig]) -> None:
+    """Reject repeated configured mesh axes before any meshes are built."""
+    seen: dict[str, ReduceGroup] = {}
+    for stage in stages:
+        group = stage.group
+        if group is None:
+            continue
+        names = (group,) if isinstance(group, str) else group
+        for name in names:
+            axis = REDUCE_GROUP_ALIASES.get(name, name)
+            axes = _REDUCE_GROUP_AXES.get(axis, frozenset({axis}))
+            overlap = seen.keys() & axes
+            if overlap:
+                repeated = min(overlap)
+                raise ValueError(
+                    f"Reduction group {group!r} repeats mesh axis {repeated!r} "
+                    f"already covered by {seen[repeated]!r}."
+                )
+            seen.update((axis, group) for axis in axes)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ReduceConfig(ExpansionCache):
     """Distributed reduction plan for a computed metric value.
 
-    ``stages`` are applied in order, so a config can express cases like
+    ``stages`` are applied in order with each mesh axis used once. For example,
     "mean within each FSDP group, then max across TP ranks". ``group``/``op``
     remain as shorthand for simple one-stage reductions and are ignored when
     ``stages`` is set. Reductions never span the PP axis: per-stage metrics
@@ -145,7 +186,10 @@ class ReduceConfig(ExpansionCache):
     op: ReduceOp = ReduceOp.mean
 
     def __post_init__(self) -> None:
+        ReduceOp(self.op)
         _validate_reduce_group(self.group)
+        if self.stages or isinstance(self.group, tuple):
+            _validate_distinct_reduce_axes(self._expand())
 
     def effective_stages(self) -> tuple[ReduceStageConfig, ...]:
         """The stages to run, expanding the ``group``/``op`` shorthand.
@@ -163,7 +207,7 @@ class ReduceConfig(ExpansionCache):
     def _expand(self) -> tuple[ReduceStageConfig, ...]:
         if self.stages:
             return tuple(self.stages)
-        if self.group is None or self.op == ReduceOp.none:
+        if self.group is None:
             return ()
         return (ReduceStageConfig(group=self.group, op=self.op),)
 
@@ -201,6 +245,11 @@ class StatOpName(StrEnum):
     BINCOUNT = "bincount"
 
 
+ORDER_STAT_OPS: frozenset[str] = frozenset(
+    {StatOpName.QUANTILE, StatOpName.MIN_MEDIAN_RATIO, StatOpName.GINI}
+)
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class StatOpConfig:
     """One statistic in a metric pipeline."""
@@ -212,9 +261,23 @@ class StatOpConfig:
     minlength: int | None = None
     threshold: float | None = None
     cmp: ThresholdCmp = ThresholdCmp.gt
+    use_allgather: bool | None = field(default=None, metadata={"omit_if_none": True})
 
     def __post_init__(self) -> None:
         StatOpName(self.op)
+        if self.use_allgather is None:
+            if self.op in ORDER_STAT_OPS:
+                object.__setattr__(self, "use_allgather", False)
+        elif self.op not in ORDER_STAT_OPS:
+            raise ValueError(
+                "use_allgather applies to quantile, min_median_ratio and gini"
+            )
+        elif type(self.use_allgather) is not bool:
+            raise ValueError("use_allgather must be a boolean")
+
+    @property
+    def uses_order_histogram(self) -> bool:
+        return self.use_allgather is False and self.dim in (None, "sequence")
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -226,10 +289,28 @@ class MetricStepConfig:
     reduce: ReduceStageConfig | None = None
 
     def __post_init__(self) -> None:
-        if self.kind == MetricStepKind.stat and self.stat is None:
+        kind = MetricStepKind(self.kind)
+        if kind == MetricStepKind.stat and self.stat is None:
             raise ValueError("MetricStepConfig(kind='stat') requires 'stat'")
-        if self.kind == MetricStepKind.reduce and self.reduce is None:
+        if kind == MetricStepKind.reduce and self.reduce is None:
             raise ValueError("MetricStepConfig(kind='reduce') requires 'reduce'")
+        if self.stat is not None and self.reduce is not None:
+            raise ValueError(
+                f"MetricStepConfig(kind={kind.value!r}) accepts only {kind.value!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class MetricPlan:
+    steps: tuple[MetricStepConfig, ...]
+    stat_prefix: tuple[MetricStepConfig, ...]
+    reductions: tuple[ReduceStageConfig, ...]
+    order_stat: StatOpConfig | None
+    order_uses_abs: bool
+    num_leading_reductions: int
+    interleaved: bool
+    first_stat: StatOpConfig | None
+    capture_op: ReduceOp | None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -248,14 +329,61 @@ class MetricConfig(ExpansionCache):
     reduce: ReduceConfig = field(default_factory=ReduceConfig)
     dtensor_mode: DTensorMode = DTensorMode.partial_stats
 
-    def effective_steps(self) -> tuple[MetricStepConfig, ...]:
-        """The steps to run, expanding the ``pipeline``/``reduce`` shorthand.
+    def __post_init__(self) -> None:
+        _validate_distinct_reduce_axes(
+            step.reduce for step in self.steps if step.reduce is not None
+        )
 
-        Cached on the same terms as :meth:`ReduceConfig.effective_stages`.
-        """
+    def effective_steps(self) -> tuple[MetricStepConfig, ...]:
+        """The steps to run, expanding the ``pipeline``/``reduce`` shorthand."""
+        return self.effective_plan().steps
+
+    def effective_plan(self) -> MetricPlan:
+        """Cache the shape-independent plan on the same terms as effective_stages."""
         cached = getattr(self, "_expanded", None)
         if cached is None:
-            cached = self._expand()
+            steps = self._expand()
+            reductions = tuple(step.reduce for step in steps if step.reduce is not None)
+            num_stats = next(
+                (i for i, step in enumerate(steps) if step.reduce is not None),
+                len(steps),
+            )
+            num_leading_reductions = next(
+                (i for i, step in enumerate(steps) if step.stat is not None), len(steps)
+            )
+            first_stat = next(
+                (
+                    step.stat
+                    for step in steps
+                    if step.stat is not None and step.stat.op != StatOpName.ABS
+                ),
+                None,
+            )
+            stat_prefix = steps[:num_stats]
+            # Only a leading order statistic, optionally after abs, can reuse
+            # an ordering of the captured tensor.
+            source = stat_prefix[0].stat if stat_prefix else None
+            absolute = (
+                source is not None
+                and source.op == StatOpName.ABS
+                and source.dim is None
+            )
+            if absolute:
+                source = stat_prefix[1].stat if len(stat_prefix) > 1 else None
+            order_stat = (
+                source if source is not None and source.uses_order_histogram else None
+            )
+            cached = MetricPlan(
+                steps=steps,
+                stat_prefix=stat_prefix,
+                order_stat=order_stat,
+                order_uses_abs=order_stat is not None and absolute,
+                reductions=reductions,
+                num_leading_reductions=num_leading_reductions,
+                interleaved=num_stats + len(reductions) < len(steps),
+                first_stat=first_stat,
+                capture_op=ReduceOp(reductions[0].op) if reductions else None,
+            )
             object.__setattr__(self, "_expanded", cached)
         return cached
 

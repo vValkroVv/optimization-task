@@ -9,6 +9,8 @@ the ops are also on the SAC MUST_SAVE list (see ``distributed/activation_checkpo
 
 A custom op is opaque to autograd, so each registers its own backward via
 :func:`vjp_via_recompute`. ``fla`` is imported lazily inside the op bodies.
+Optional host document offsets remain static inputs in forward and recompute;
+they do not receive gradients.
 """
 
 from collections.abc import Callable
@@ -21,12 +23,18 @@ __all__ = [
     "gdn_chunk_op",
     "kda_chunk_op",
     "qkv_conv1d_unpack_op",
+    "register_fla_recompute",
     "vjp_via_recompute",
 ]
 
 
 _RECOMPUTE: dict[str, "Callable"] = {}
 """kernel name -> ``(static_args) -> forward closure over the differentiable inputs``."""
+
+
+def register_fla_recompute(kernel: str, factory: Callable) -> None:
+    """Register a forward factory for the shared opaque FLA backward."""
+    _RECOMPUTE[kernel] = factory
 
 
 @torch.library.custom_op("torchtitan::fla_vjp", mutates_args=())
@@ -83,6 +91,7 @@ def qkv_conv1d_unpack_op(
     cu_seqlens: torch.Tensor | None,
     normalize_qk: bool,
     eps: float,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Opaque custom-op wrapper over fla's ``fused_qkv_conv1d_unpack`` (short conv)."""
     from fla.ops.common.fused_conv_qkv import fused_qkv_conv1d_unpack
@@ -97,6 +106,7 @@ def qkv_conv1d_unpack_op(
             head_v_dim=head_v_dim,
             cp_context=None,
             cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             normalize_qk=normalize_qk,
             eps=eps,
         )
@@ -114,6 +124,7 @@ def _(
     cu_seqlens,
     normalize_qk,
     eps,
+    cu_seqlens_cpu=None,
 ):
     bs, seqlen = qkv.shape[0], qkv.shape[1]
     return (
@@ -126,14 +137,14 @@ def _(
 def _qkv_conv_setup(ctx, inputs, output):
     qkv, weight = inputs[0], inputs[1]
     ctx.save_for_backward(qkv, weight)
-    # num_heads, num_v_heads, head_dim, head_v_dim, cu_seqlens, normalize_qk, eps
+    # Head geometry, GPU/CPU document offsets, normalization and epsilon.
     ctx.fwd_args = inputs[2:]
 
 
 def _qkv_conv_recompute(static, scalars, text):
     from fla.ops.common.fused_conv_qkv import fused_qkv_conv1d_unpack
 
-    (cu_seqlens,) = static
+    cu_seqlens, cu_seqlens_cpu = static
     num_heads, num_v_heads, head_dim, head_v_dim, normalize_qk, eps = scalars
 
     def run(qkv, weight):
@@ -146,6 +157,7 @@ def _qkv_conv_recompute(static, scalars, text):
             head_v_dim=head_v_dim,
             cp_context=None,
             cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             normalize_qk=normalize_qk,
             eps=eps,
         )
@@ -153,20 +165,20 @@ def _qkv_conv_recompute(static, scalars, text):
     return run
 
 
-_RECOMPUTE["qkv_conv1d"] = _qkv_conv_recompute
+register_fla_recompute("qkv_conv1d", _qkv_conv_recompute)
 
 
 def _qkv_conv_backward(ctx, grad_q, grad_k, grad_v):
-    nh, nvh, hd, hvd, cu_seqlens, normalize_qk, eps = ctx.fwd_args
+    nh, nvh, hd, hvd, cu_seqlens, normalize_qk, eps, cu_seqlens_cpu = ctx.fwd_args
     d_qkv, d_weight = fla_vjp(
         "qkv_conv1d",
         list(ctx.saved_tensors),
         [grad_q, grad_k, grad_v],
-        [cu_seqlens],
+        [cu_seqlens, cu_seqlens_cpu],
         [nh, nvh, hd, hvd, normalize_qk, eps],
         "",
     )
-    return d_qkv, d_weight, None, None, None, None, None, None, None
+    return d_qkv, d_weight, None, None, None, None, None, None, None, None
 
 
 qkv_conv1d_unpack_op.register_autograd(
@@ -184,6 +196,7 @@ def gdn_chunk_op(
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Opaque custom-op wrapper over fla's ``chunk_gated_delta_rule`` (output only).
 
@@ -206,25 +219,27 @@ def gdn_chunk_op(
             use_qk_l2norm_in_kernel=False,
             use_gate_in_kernel=True,
             cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
     return o.contiguous()
 
 
 @gdn_chunk_op.register_fake
-def _(q, k, v, g, beta, A_log, dt_bias, cu_seqlens):
+def _(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, cu_seqlens_cpu=None):
     return torch.empty_like(v)
 
 
 def _gdn_chunk_setup(ctx, inputs, output):
-    q, k, v, g, beta, A_log, dt_bias, cu_seqlens = inputs
+    q, k, v, g, beta, A_log, dt_bias, cu_seqlens, cu_seqlens_cpu = inputs
     ctx.save_for_backward(q, k, v, g, beta, A_log, dt_bias)
     ctx.cu_seqlens = cu_seqlens
+    ctx.cu_seqlens_cpu = cu_seqlens_cpu
 
 
 def _gdn_chunk_recompute(static, scalars, text):
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-    (cu_seqlens,) = static
+    cu_seqlens, cu_seqlens_cpu = static
 
     def run(q, k, v, g, beta, A_log, dt_bias):
         out = chunk_gated_delta_rule(
@@ -238,6 +253,7 @@ def _gdn_chunk_recompute(static, scalars, text):
             use_qk_l2norm_in_kernel=False,
             use_gate_in_kernel=True,
             cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             output_final_state=False,
         )
         return out[0]
@@ -245,14 +261,19 @@ def _gdn_chunk_recompute(static, scalars, text):
     return run
 
 
-_RECOMPUTE["gdn_chunk"] = _gdn_chunk_recompute
+register_fla_recompute("gdn_chunk", _gdn_chunk_recompute)
 
 
 def _gdn_chunk_backward(ctx, grad_o):
     grads = fla_vjp(
-        "gdn_chunk", list(ctx.saved_tensors), [grad_o], [ctx.cu_seqlens], [], ""
+        "gdn_chunk",
+        list(ctx.saved_tensors),
+        [grad_o],
+        [ctx.cu_seqlens, ctx.cu_seqlens_cpu],
+        [],
+        "",
     )
-    return (*grads, None)
+    return (*grads, None, None)
 
 
 gdn_chunk_op.register_autograd(_gdn_chunk_backward, setup_context=_gdn_chunk_setup)
@@ -326,7 +347,7 @@ def _kda_chunk_recompute(static, scalars, text):
     return run
 
 
-_RECOMPUTE["kda_chunk"] = _kda_chunk_recompute
+register_fla_recompute("kda_chunk", _kda_chunk_recompute)
 
 
 def _kda_chunk_backward(ctx, grad_o):
@@ -387,7 +408,7 @@ def _gated_rmsnorm_recompute(static, scalars, text):
     return run
 
 
-_RECOMPUTE["gated_rmsnorm"] = _gated_rmsnorm_recompute
+register_fla_recompute("gated_rmsnorm", _gated_rmsnorm_recompute)
 
 
 def _gated_rmsnorm_backward(ctx, grad_o):

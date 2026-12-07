@@ -33,7 +33,6 @@ from torchtitan.models.common.moe import (
 from torchtitan.models.common.nn_modules import Linear
 from torchtitan.protocols.batch import BatchMetadata
 from tests.unit_tests.sft_config_helpers import gift_3_5_debugmodel_sft_packed
-from tests.utils import make_loss_metadata
 
 
 _BOS, _EOS = 1, 2
@@ -49,6 +48,8 @@ class _BatchMetadataDecoder(Decoder):
             attention_mask_kind=AttentionMaskKind.VARLEN,
         )
         self._num_mtp_heads = 2
+        self._needs_token_labels_mask = True
+        self._needs_mtp_horizons = True
 
 
 def _samples():
@@ -149,13 +150,14 @@ def test_packed_sft_produces_positions_and_complete_target_horizons():
     # Callbacks consume the raw aligned labels. The decoder preparation owns
     # loss-only seam masking after those callbacks have recovered raw counts.
     model = _BatchMetadataDecoder()
-    _, targets, _, kwargs = prepare_decoder_batch(
+    _, _, _, kwargs = prepare_decoder_batch(
         inputs,
         labels,
         [model],
         parallel_dims=SimpleNamespace(cp_enabled=False),
         parallelism=ParallelismConfig(),
-        device=torch.device("cpu"),
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
         sft_mode=True,
     )
     torch.testing.assert_close(
@@ -163,13 +165,7 @@ def test_packed_sft_produces_positions_and_complete_target_horizons():
     )
     torch.testing.assert_close(labels, raw_shifted, rtol=0, atol=0)
     for head in range(3):
-        actual = (
-            targets
-            if head == 0
-            else MTPLoss._shift_labels(
-                targets, head, kwargs["batch_metadata"].positions
-            )
-        )
+        actual = kwargs["batch_metadata"].mtp_loss.targets[..., head]
         torch.testing.assert_close(
             actual,
             _expected_targets(samples, head, labels.shape),
@@ -238,7 +234,8 @@ def test_native_packed_sft_main_and_two_mtp_heads(native_device):
         [model],
         parallel_dims=dims,
         parallelism=ParallelismConfig(),
-        device=native_device,
+        needs_hidden_z_weights=False,
+        needs_final_hidden_z_weights=False,
         sft_mode=True,
     )
     torch.testing.assert_close(
@@ -303,17 +300,11 @@ def test_native_packed_sft_main_and_two_mtp_heads(native_device):
     loss_fn = MTPLoss.Config(num_chunks=3, loss_weights=[0.3, 0.2]).build()
     loss_fn.set_lm_head(model.lm_head)
     hidden = forward(tokens)
-    packed_targets = loss_fn.pack_targets(
-        targets,
-        kwargs["batch_metadata"].positions,
-        pre_shift_target_counts=inputs["pre_shift_target_counts"],
-    )
     with torch.autocast("cuda", dtype=torch.bfloat16):
         loss = loss_fn(
             hidden,
-            packed_targets,
-            batch_metadata=make_loss_metadata(packed_targets),
-            document_aware_loss=True,
+            targets,
+            batch_metadata=kwargs["batch_metadata"],
         )
     assert torch.isfinite(loss)
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):

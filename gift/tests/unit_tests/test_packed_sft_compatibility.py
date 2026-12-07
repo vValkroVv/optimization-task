@@ -8,6 +8,7 @@ import torch.nn as nn
 from torchtitan.callbacks.builtin.seq_length_warmup import SeqLengthWarmup
 from torchtitan.components.batch import prepare_decoder_batch
 from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.config import ParallelismConfig
 from torchtitan.datasets.streaming.text.collators import TextSFTCollator
 from torchtitan.models.common.decoder_blocks import Decoder, MTP
 from torchtitan.models.common.attention import AttentionMaskKind, MaskType
@@ -34,10 +35,9 @@ def _capture_mtp():
 def _decoder_batch_context():
     return {
         "parallel_dims": SimpleNamespace(cp_enabled=False),
-        "parallelism": SimpleNamespace(
-            full_dtensor=False, context_parallel_load_balancer="headtail"
-        ),
-        "device": torch.device("cpu"),
+        "parallelism": ParallelismConfig(),
+        "needs_hidden_z_weights": False,
+        "needs_final_hidden_z_weights": False,
         "sft_mode": True,
     }
 
@@ -80,6 +80,8 @@ def test_warmup_crop_preserves_raw_seam_count_and_collator_main_mask():
     class _BlockCausalDecoder(Decoder):
         def __init__(self):
             nn.Module.__init__(self)
+            self._num_mtp_heads = 0
+            self._needs_token_labels_mask = True
             self.attention_config = SimpleNamespace(
                 mask_type=MaskType.BLOCK_CAUSAL,
                 attention_mask_kind=AttentionMaskKind.VARLEN,
@@ -116,7 +118,18 @@ def test_physical_token_mask_keeps_prompt_embeddings_visible_to_mtp():
             "pre_shift_target_counts": torch.tensor([3], dtype=torch.int64),
         },
         labels,
-        [nn.Identity()],
+        [
+            SimpleNamespace(
+                training=True,
+                _num_mtp_heads=1,
+                _needs_token_labels_mask=True,
+                _needs_mtp_horizons=True,
+                attention_config=SimpleNamespace(
+                    mask_type=MaskType.CAUSAL,
+                    attention_mask_kind=AttentionMaskKind.NONE,
+                ),
+            )
+        ],
         **_decoder_batch_context(),
     )
     assert inputs is tokens

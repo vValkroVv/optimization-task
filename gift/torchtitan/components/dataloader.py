@@ -86,8 +86,9 @@ class ReplicatedBatchDataLoader(BaseDataLoader):
 
     For axes whose ranks need identical batches but are not contiguous in
     global rank order (``pp``). ``owner_only_keys`` are never broadcast;
-    ``None`` values survive; received tensors alias one shared buffer per
-    batch — do not mutate them in place
+    ``host_keys`` stay on CPU in returned batches, including on the owner.
+    ``None`` values survive; received device tensors alias one shared buffer
+    per batch — do not mutate them in place
     """
 
     _device: torch.device
@@ -99,6 +100,7 @@ class ReplicatedBatchDataLoader(BaseDataLoader):
         mesh: DeviceMesh,
         device: torch.device,
         owner_only_keys: Iterable[str] = (),
+        host_keys: Iterable[str] = (),
     ) -> None:
         if mesh.ndim != 1:
             raise ValueError(f"mesh must be one-dimensional, got {mesh.shape=}")
@@ -108,6 +110,7 @@ class ReplicatedBatchDataLoader(BaseDataLoader):
         self._source_rank = int(mesh.mesh.flatten()[0].item())
         self._device = device
         self._owner_only_keys = frozenset(owner_only_keys)
+        self._host_keys = frozenset(host_keys)
         self._dataloader = dataloader
         self._iterator: (
             Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]] | None
@@ -221,7 +224,13 @@ class ReplicatedBatchDataLoader(BaseDataLoader):
                     f"iteration: expected {self._keys}, got {list(input_dict)}"
                 )
             else:
-                tensors = [input_dict[key] for key in self._broadcast_keys] + [labels]
+                try:
+                    # Host fields retain their original CPU storage on the owner.
+                    tensors = [
+                        self._to_device(input_dict[key]) for key in self._broadcast_keys
+                    ] + [labels]
+                except Exception as caught:
+                    error = caught
 
         if error is not None:
             self._fill_header(_STATUS_ERROR, [])
@@ -292,7 +301,11 @@ class ReplicatedBatchDataLoader(BaseDataLoader):
                 )
             if value is not None and key not in self._owner_only_keys:
                 self._validate_wire_tensor(key, value)
-            prepared[key] = self._to_device(value)
+            prepared[key] = (
+                value.cpu().contiguous()
+                if value is not None and key in self._host_keys
+                else self._to_device(value)
+            )
         self._validate_wire_tensor("labels", labels)
         prepared_labels = self._to_device(labels)
         assert prepared_labels is not None
@@ -355,6 +368,10 @@ class ReplicatedBatchDataLoader(BaseDataLoader):
                 strict=True,
             )
         )
+        for key in self._host_keys:
+            value = inputs.get(key)
+            if value is not None:
+                inputs[key] = value.cpu()
         return inputs, labels
 
     def state_dict(self) -> dict[str, Any]:
@@ -472,6 +489,7 @@ def build_replicated_dataloader(
     parallel_dims: "ParallelDims",
     device: torch.device,
     owner_only_keys: Iterable[str] = (),
+    host_keys: Iterable[str] = (),
 ) -> BaseDataLoader:
     """Build the real dataloader on one owner per batch coordinate and wrap everyone else.
 
@@ -491,6 +509,7 @@ def build_replicated_dataloader(
         mesh=mesh,
         device=device,
         owner_only_keys=owner_only_keys,
+        host_keys=host_keys,
     )
 
 

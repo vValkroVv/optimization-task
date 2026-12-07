@@ -4,9 +4,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from torchtitan.components.batch import shift_mtp_labels
 from torchtitan.components.loss import CrossEntropyLoss, ChunkedCELoss, MTPLoss
-from torchtitan.models.common.final_hidden_z_loss import final_hidden_z_loss
-from torchtitan.models.common.aux_loss_math import router_z_loss
+from torchtitan.models.common.aux_loss_math import final_hidden_z_loss, router_z_loss
 from torchtitan.models.common.regularization import (
     AddAuxiliaryLoss,
     aux_loss_args,
@@ -44,8 +44,7 @@ def test_row_metadata_survives_microbatching_and_preserves_gradients(kind, mode)
     loss = config.build()
     if kind != "ce":
         loss.set_lm_head(head)
-    targets = loss.pack_targets(labels, pre_shift_target_counts=counts)
-    # Pipeline targets are sliced along the batch axis; the original counts stay attached.
+    # Prepare each slice with the original counts and plain aligned labels.
     actual = hidden.new_zeros(())
     loss.execution_scale = 1 / 6
     for rows in (slice(0, 1), slice(1, 2), slice(2, 3)):
@@ -54,8 +53,14 @@ def test_row_metadata_survives_microbatching_and_preserves_gradients(kind, mode)
             pred = head(pred)
         actual = actual + loss(
             pred,
-            targets[rows],
-            batch_metadata=make_loss_metadata(targets[rows]),
+            labels[rows],
+            batch_metadata=make_loss_metadata(
+                labels[rows],
+                counts=counts[rows],
+                mtp_targets=tuple(
+                    shift_mtp_labels(labels[rows], index) for index in range(1, heads)
+                ),
+            ),
         )
     actual.backward()
 
@@ -88,8 +93,14 @@ def test_row_metadata_survives_microbatching_and_preserves_gradients(kind, mode)
             pred = head(pred)
         evaluated = loss(
             pred,
-            targets,
-            batch_metadata=make_loss_metadata(targets),
+            labels,
+            batch_metadata=make_loss_metadata(
+                labels,
+                counts=counts,
+                mtp_targets=tuple(
+                    shift_mtp_labels(labels, index) for index in range(1, heads)
+                ),
+            ),
         )
     torch.testing.assert_close(evaluated, expected)
     assert not evaluated.requires_grad
@@ -108,9 +119,12 @@ def test_mtp_acceptance_ignores_prompt_and_missing_future_targets():
         torch.tensor([[2, 3, 4, 0, 0], [6, 0, 0, 0, 0]]),
         torch.tensor([[3, 4, 0, 0, 0], [0, 0, 0, 0, 0]]),
     ]
-    counters = loss._acceptance_counters(predictions, labels)
+    counters = loss._acceptance_counters(
+        predictions,
+        prepared_labels=[labels, *(shift_mtp_labels(labels, h) for h in (1, 2))],
+    )
     for key in ("per_head_correct_gt", "per_head_correct_base", "per_head_valid"):
-        torch.testing.assert_close(counters[key], torch.tensor([4.0, 2.0]))
+        torch.testing.assert_close(counters[key], torch.tensor([4, 2]))
 
 
 @pytest.mark.parametrize("kind", ["router_z_loss", "hidden_z_loss"])
@@ -170,21 +184,19 @@ def test_final_hidden_keeps_unmasked_positions_and_zero_count_behavior():
 )
 def test_mtp_keeps_known_tail_when_input_horizon_exists(head, expected):
     labels = torch.tensor([[1, 2, 3, 4, 5]])
-    assert MTPLoss._shift_labels(labels, head).tolist() == [expected]
+    assert shift_mtp_labels(labels, head).tolist() == [expected]
 
 
 def test_mtp_target_horizon_stays_in_document_and_handles_empty_heads():
     labels = torch.tensor([[1, 2, 3, 4, 5]])
     positions = torch.tensor([[0, 1, 2, 0, 1]])
 
-    assert MTPLoss._shift_labels(labels, 1, positions).tolist() == [
-        [2, -100, -100, 5, -100]
-    ]
-    assert MTPLoss._shift_labels(labels, 2, positions).tolist() == [
+    assert shift_mtp_labels(labels, 1, positions).tolist() == [[2, -100, -100, 5, -100]]
+    assert shift_mtp_labels(labels, 2, positions).tolist() == [
         [-100, -100, -100, -100, -100]
     ]
     for head in (5, 6):
-        shifted = MTPLoss._shift_labels(labels, head, positions)
+        shifted = shift_mtp_labels(labels, head, positions)
         assert shifted.shape == labels.shape
         assert shifted.tolist() == [[-100] * labels.shape[1]]
 
@@ -198,12 +210,11 @@ def test_mtp_acceptance_counts_known_tail_targets():
         torch.tensor([[3, 0, 0]]),
     ]
 
-    counters = loss._acceptance_counters(predictions, labels)
+    counters = loss._acceptance_counters(
+        predictions,
+        prepared_labels=[labels, *(shift_mtp_labels(labels, h) for h in (1, 2))],
+    )
 
-    torch.testing.assert_close(counters["per_head_valid"], torch.tensor([2.0, 1.0]))
-    torch.testing.assert_close(
-        counters["per_head_correct_gt"], torch.tensor([2.0, 1.0])
-    )
-    torch.testing.assert_close(
-        counters["per_head_correct_base"], torch.tensor([2.0, 1.0])
-    )
+    torch.testing.assert_close(counters["per_head_valid"], torch.tensor([2, 1]))
+    torch.testing.assert_close(counters["per_head_correct_gt"], torch.tensor([2, 1]))
+    torch.testing.assert_close(counters["per_head_correct_base"], torch.tensor([2, 1]))

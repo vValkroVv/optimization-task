@@ -4,7 +4,7 @@ Per-version concrete kernels live in ``flash_fa2/3/4.py``, expect
 ``(bs, seq, heads, dim)`` (the layout GQA/MLA already use, so no transpose) and
 fp16/bf16 inputs; GQA is inferred from head counts. The packages are optional
 and imported lazily, so a missing/ABI-broken build fails at ``.build()``, not at
-import. TODO: Context parallelism is not supported with a flash backend.
+import. Context parallelism supports FA3 VARLEN through the Ulysses adapter.
 """
 
 import importlib

@@ -16,8 +16,8 @@ Norms live in :mod:`torchtitan.models.common.norms` and embeddings in
 
 from typing import TYPE_CHECKING, TypeAlias
 
-from torch import Tensor
 import torch.nn as nn
+from torch import Tensor
 
 from torchtitan.config.schema.models.common.nn_modules import (
     Conv1dConfig,
@@ -128,6 +128,12 @@ class Linear(nn.Linear, Module, IOptimSpecProvider):
         if direct_head_dw is not None:
             return direct_head_dw.linear(input, self.weight)
         return super().forward(input)
+
+    def forward_output_slice(self, x: Tensor, *, start: int, length: int) -> Tensor:
+        """Project a contiguous range of output features."""
+        weight = self.weight.narrow(0, start, length)
+        bias = self.bias.narrow(0, start, length) if self.bias is not None else None
+        return nn.functional.linear(x, weight, bias)
 
 
 class SiLU(nn.SiLU, Module):

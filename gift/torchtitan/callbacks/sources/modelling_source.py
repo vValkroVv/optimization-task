@@ -1,13 +1,14 @@
 import math
-import operator
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field, replace
-from functools import reduce
-from typing import Any, NamedTuple, TypeAlias, TypeVar
+from dataclasses import dataclass, replace
+from functools import cache, partial
+from typing import Any, Literal, NamedTuple, TypeAlias, TypeVar
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
+from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from torchtitan.config.schema.callbacks.sources.modelling_source import (
     ModellingSourceConfig,
@@ -16,11 +17,25 @@ from torchtitan.config.schema.callbacks.sources.modelling_source import MoECaptu
 from torchtitan.config.schema.callbacks.sources.modelling_source import (
     CaptureOutput,
 )
+from torchtitan.protocols.batch import (
+    BatchMetadata,
+    current_batch_metadata,
+    current_microbatch_metadata,
+    current_sequence_chunk,
+    current_sequence_chunk_tokens,
+)
+from torchtitan.protocols.cp_layout import (
+    CPInputLookahead,
+    CPModuleLayout,
+    CPPlacement,
+    CPProjectionLayout,
+    CPTensorLayout,
+)
 from torchtitan.protocols.sharding_backend import ShardStats
 
 from torchtitan.callbacks.base import ObserverState
-from torchtitan.callbacks.metrics.sample import MetricRecord, Sample
-from torchtitan.config.schema.protocols.types import StrEnum
+from torchtitan.callbacks.metrics.reducers import LOSS_SUM, ParallelReducer, sum_cp_values
+from torchtitan.callbacks.metrics.sample import CPShard, MetricRecord, Sample
 from torchtitan.config.schema.callbacks.metrics.sample import (
     DTensorMode,
     MetricStepKind,
@@ -35,14 +50,20 @@ from torchtitan.config.schema.callbacks.metrics.sample import (
     StatOpName,
     ThresholdCmp,
 )
+from torchtitan.callbacks.metrics.stat_ops import (
+    _COUNT_MASKS,
+    _EPS,
+    _RATIO_MASKS,
+    _RATIO_STATS,
+)
 from torchtitan.callbacks.metrics.stats import (
     _local_tensor,
     _ACC_DTYPE,
-    _EPS,
-    _assert_order_stat_size,
     _warn_full_tensor_fallback,
     apply_stat_op,
     histogram,
+    is_loss_mean,
+    MetricStats,
 )
 from torchtitan.callbacks.metrics.timers import callback_timer
 from torchtitan.callbacks.sources.base import (
@@ -54,6 +75,11 @@ from torchtitan.callbacks.sources.moe_units import (
     iter_moe_monitor_units,
 )
 from torchtitan.distributed.pipeline_parallel import in_metadata_probe
+from torchtitan.models.common.attention.base import BaseAttention
+from torchtitan.models.common.decoder_blocks.mtp import MTP, MTPBlock
+from torchtitan.models.common.decoder_blocks.transformer_block import (
+    ResidualTransformerBlock,
+)
 from torchtitan.models.common.ffn import FeedForward
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.ops.cuda_ce import bf16_modelling_stats, bf16_modelling_stats_supported
@@ -87,14 +113,12 @@ class RouterOutput(NamedTuple):
     logits_BLE: torch.Tensor  # noqa: N815
 
 
-class _CaptureKind(StrEnum):
-    """Which tag family a hook payload belongs to. Private: only _capture cares."""
-
-    activation = "activation"
-    gradient = "gradient"
+_POOL_OVER_BATCH = ReduceStageConfig(group="batch", op=ReduceOp.sum)
+_POOL_OVER_LOSS = ReduceStageConfig(group="loss", op=ReduceOp.sum)
 
 
-# One slot per local statistic returned by the CUDA kernels.
+# CUDA returns the additive slots as FP64 numerators so loss-mesh means can
+# combine exact counts and sums across captures.
 _HEAD_STATS = (
     ("min", (StatOpConfig(op="min"),)),
     ("max", (StatOpConfig(op="max"),)),
@@ -112,19 +136,22 @@ _HEAD_STATS = (
 )
 
 
-# Batch statistics are pooled over the loss mesh (data + context ranks).
-_POOL_OVER_LOSS = ReduceStageConfig(group="loss", op=ReduceOp.mean)
+@dataclass(frozen=True, slots=True)
+class _HeadMetric:
+    index: int
+    metric: MetricConfig
+    denominator: Literal["elements", "rows"] | None
+    pending: tuple[ReduceStageConfig, ...]
+    pooled: bool
 
 
 @dataclass(slots=True)
 class _RouterAccum:
     """One MoE layer's router statistics over the forwards of one batch"""
 
-    tokens: list[torch.Tensor] = field(default_factory=list)
-    scores: list[torch.Tensor] = field(default_factory=list)
-    # Router ids that fell outside [0, E) — histogram's overflow bin, summed
-    # over the batch's forwards. None until the first forward.
-    out_of_range: torch.Tensor | None = None
+    counts: torch.Tensor
+    score_totals: torch.Tensor  # Sum of each expert's scores, followed by token count.
+    bias: torch.Tensor | None = None
 
 
 _MetricName = str | tuple[str, ...]
@@ -138,14 +165,8 @@ def materialize(
 ) -> None:
     """Normalize ``pending`` in place: full logical tensor, detached, fp32.
 
-    Exactly what ``plain_float_tensor`` did per entry, including the dtype --
-    a metric must not be computed in whatever precision its input happened to
-    be accumulated in, or the same tag lands in fp32 or fp64 depending on
-    whether the parallelism made it a DTensor. What is new is only that the
-    sharded entries of one placement travel in a SINGLE all-gather instead of
-    one each: the per-expert statistics all come out as (E,) vectors with the
-    same placement, so they stack into one tensor whose gather serves all of
-    them. ``None`` passes through, as it did.
+    Entries sharing a placement travel in one all-gather. Explicit
+    ``full_precision`` entries retain the accumulator dtype. ``None`` passes through.
     """
     groups: dict[tuple, list[int]] = {}
     for index, (name, tensor) in enumerate(pending):
@@ -356,26 +377,12 @@ def _segment_expert_stat(
         if segment_numel > 1:
             return partial, lambda sums: sums / math.log(segment_numel)
         return partial, None
-    if name in (
-        StatOpName.NONZERO_COUNT,
-        StatOpName.NAN_COUNT,
-        StatOpName.INF_COUNT,
-        StatOpName.ZERO_RATIO,
-        StatOpName.FINITE_RATIO,
-        StatOpName.POSITIVE_RATIO,
-    ):
-        masks = {
-            "nonzero_count": lambda rows: rows != 0,
-            "nan_count": torch.isnan,
-            "inf_count": torch.isinf,
-            "zero_ratio": lambda rows: rows == 0,
-            "finite_ratio": torch.isfinite,
-            "positive_ratio": lambda rows: rows > 0,
-        }
+    mask = _COUNT_MASKS.get(name) or _RATIO_MASKS.get(name)
+    if mask is not None:
         partial = support.sum_flat_segments(
-            vector, num_segments, transform=lambda rows, _: masks[name](rows)
+            vector, num_segments, transform=lambda rows, _: mask(rows)
         )
-        if name.endswith("_ratio"):
+        if name in _RATIO_MASKS:
             return partial, lambda sums: sums / segment_numel
         return partial, None
     if name in (StatOpName.STD, StatOpName.VAR, StatOpName.CV, StatOpName.KURTOSIS):
@@ -436,11 +443,104 @@ def _split_packed_metrics(
         yield from zip(names, value.reshape(-1, 2).unbind(1))
 
 
+_TOKEN_SHARDED_LAYOUT = CPModuleLayout()
+_STATIC_ACTIVATION_LAYOUTS: dict[type, CPModuleLayout] = {
+    BaseAttention: CPModuleLayout(inputs={1: Replicate()}),  # RoPE cache
+    ResidualTransformerBlock: CPModuleLayout(inputs={1: Replicate()}),
+    MTPBlock: CPModuleLayout(inputs={2: Replicate()}),
+    MTP: CPModuleLayout(
+        inputs={2: Replicate()},
+        input_lookahead=CPInputLookahead(window_slot=1, reference_slot=0, tail_slot=4),
+        output_leading_axes=("head",),
+    ),
+    GroupedExperts: CPModuleLayout(sum_inputs=(3,)),  # Per-expert token counts
+}
+
+
+@cache
+def _static_activation_layout(module_type: type[nn.Module]) -> CPModuleLayout:
+    for base in module_type.__mro__:
+        if (layout := _STATIC_ACTIVATION_LAYOUTS.get(base)) is not None:
+            return layout
+    return _TOKEN_SHARDED_LAYOUT
+
+
+def _activation_layout(module: nn.Module) -> CPModuleLayout:
+    # CP adapters can override placements when they transform a module's inputs.
+    return getattr(module, "_cp_activation_layout", None) or _static_activation_layout(
+        type(module)
+    )
+
+
+@torch.no_grad()
+def restore_cp_token_rows(
+    value: torch.Tensor, metadata: BatchMetadata | None
+) -> torch.Tensor:
+    """Restore the original batch rows after gathering the padded sequence."""
+    if metadata is not None and metadata.sequence_shape is not None:
+        rows, width = metadata.sequence_shape
+        value = value[:, : rows * width].reshape(rows, width, *value.shape[2:])
+    return value
+
+
+def _full_activation_mask(metadata: BatchMetadata | None) -> torch.Tensor | None:
+    if metadata is None or metadata.num_valid_tokens is None:
+        return None
+    mask = metadata.cp_full_token_mask
+    if mask is not None:
+        mask = restore_cp_token_rows(mask, metadata)
+        if mask.numel() != metadata.num_valid_tokens:
+            return mask
+    return None
+
+
+def mtp_embedding_input_grad(
+    value: torch.Tensor,
+    tail: torch.Tensor | None,
+    reducer: ParallelReducer,
+) -> torch.Tensor:
+    """Restore the gradient for the selected MTP embedding input."""
+    if tail is not None:
+        return fold_mtp_grad(value, tail, reducer)
+    metadata = current_microbatch_metadata()
+    if metadata is None or metadata.sequence_shard is None:
+        return value
+    length = metadata.sequence_shard.length
+    return fold_mtp_grad(value[:, :length], value[:, length:], reducer)
+
+
+def fold_mtp_grad(
+    local: torch.Tensor, tail: torch.Tensor, reducer: ParallelReducer
+) -> torch.Tensor:
+    """Add each lookahead gradient to the rank that owns that token."""
+    tail_length = tail.size(1)
+    if not tail_length:
+        return local
+    length = local.size(1)
+    mesh = reducer.parallel_dims.get_mesh("cp")
+    rank = mesh.get_local_rank()
+    gathered = tail.new_empty((mesh.size() * tail.size(0), *tail.shape[1:]))
+    dist.all_gather_into_tensor(gathered, tail.contiguous(), group=mesh.get_group())
+    if rank == 0:
+        return local
+    tails = gathered.view(mesh.size(), *tail.shape)
+    received_length = min(rank * length, tail_length)
+    # Each upstream shard contributes to the same prefix. Round overlapping
+    # BF16/FP16 contributions once, as in the P2P backward.
+    if received_length > length and local.dtype in (torch.float16, torch.bfloat16):
+        accumulator = local.float()
+    else:
+        accumulator = local.clone()
+    for offset in range(0, received_length, length):
+        upstream = tails[rank - 1 - offset // length, :, offset : offset + length]
+        accumulator[:, : upstream.size(1)].add_(upstream)
+    return accumulator.to(local.dtype)
+
+
 class ModellingSource(MonitorSource):
     """Statistics of the model's own tensors, read at module boundaries.
 
-    Three families, one acquisition mechanism — an ``nn.Module`` hook — and no
-    model-side cooperation: MoE layers are discovered by type
+    Three families, captured via ``nn.Module`` hooks. MoE layers are discovered by type
     (``iter_moe_monitor_units``):
 
     - activations and activation gradients, emitted as
@@ -470,12 +570,14 @@ class ModellingSource(MonitorSource):
         self._units: list[MoEMonitorUnit] = []
         # unit name -> its router statistics for the batch in progress
         self._router_accum: dict[str, _RouterAccum] = {}
+        self._cp_sum_samples: list[tuple[str, torch.Tensor]] = []
+        self._warned_dtensor_token_mask = False
         # SwiGLU modules whose clamp counts are captured, and per fqn this
         # batch's float64 [gate clamped, up clamped, elements scanned].
         self._clip_targets: list[tuple[str, nn.Module]] = []
         self._clip_accum: dict[str, torch.Tensor] = {}
         self._partial_units_warned: set[str] = set()
-        self._allow_head_observation = False
+        self._head_plan: tuple[_HeadMetric, ...] = ()
 
     def fit_start(self, state: ObserverState) -> None:
         units = iter_moe_monitor_units(state.model_parts)
@@ -486,15 +588,23 @@ class ModellingSource(MonitorSource):
         for model_part in state.model_parts:
             for module_name, module in model_part.named_modules():
                 fqn = canonical_fqn(module_name)
-                if not fqn or fqn in seen_fqns or id(module) in router_ids:
+                if (
+                    not fqn
+                    or fqn in seen_fqns
+                    or id(module) in router_ids
+                    or getattr(module, "_skip_activation_capture", False)
+                ):
                     continue
                 seen_fqns.add(fqn)
                 candidates.append((fqn, module))
         kept = self._filter_fqns([fqn for fqn, _ in candidates], "modules")
         self._targets = [(fqn, module) for fqn, module in candidates if fqn in kept]
-        self._allow_head_observation = type(self) is ModellingSource and all(
+        if type(self) is ModellingSource and all(
             getattr(state.parallel_dims, axis, None) == 1 for axis in ("pp", "cp", "tp")
-        )
+        ):
+            self._head_plan = self._head_stats_plan()
+        else:
+            self._head_plan = ()
         self._clip_targets = []
         if self.config.capture_swiglu_clips:
             self._clip_targets = self._resolve_clip_targets()
@@ -505,27 +615,45 @@ class ModellingSource(MonitorSource):
 
     def _attach_hooks(self) -> None:
         """Register the module hooks."""
-        capture_forward = self.config.capture_forward or self.config.capture_inputs
-        capture_backward = (
-            self.config.capture_backward or self.config.capture_grad_inputs
-        )
-        plan = (
-            self._head_stats_plan()
-            if self._allow_head_observation and (capture_forward or capture_backward)
-            else ()
-        )
         for fqn, module in self._targets:
-            head = (
-                HeadModellingHook(self, fqn, plan)
-                if plan and fqn.rsplit(".", 1)[-1] == "lm_head"
-                else None
+            layout = getattr(module, "_cp_projection_layout", None)
+            if isinstance(layout, CPProjectionLayout):
+                self._attach_projection_hooks(module, fqn, layout)
+                continue
+            layout = _activation_layout(module)
+            window = layout.window_reference_kwarg is not None
+            capture_backward = self.config.capture_grad_inputs or (
+                self.config.capture_backward and not window
             )
-            if capture_forward or (head is not None and capture_backward):
-                hook = self._forward_hook(fqn) if head is None else head
-                self._handles.append(module.register_forward_hook(hook))
+            if (
+                self._head_plan
+                and fqn.rsplit(".", 1)[-1] == "lm_head"
+                and layout is _TOKEN_SHARDED_LAYOUT
+                and (
+                    self.config.capture_forward
+                    or self.config.capture_inputs
+                    or capture_backward
+                )
+            ):
+                hook = HeadModellingHook(self, fqn, self._head_plan)
+                self._handles.append(module.register_forward_hook(hook, with_kwargs=True))
+                if capture_backward:
+                    self._handles.append(module.register_full_backward_hook(hook.backward))
+                continue
+            if (
+                self.config.capture_forward
+                or self.config.capture_inputs
+                or (self.config.capture_backward and window)
+            ):
+                self._handles.append(
+                    module.register_forward_hook(
+                        self._forward_hook(fqn), with_kwargs=True
+                    )
+                )
             if capture_backward:
-                hook = self._backward_hook(fqn) if head is None else head.backward
-                self._handles.append(module.register_full_backward_hook(hook))
+                self._handles.append(
+                    module.register_full_backward_hook(self._backward_hook(fqn))
+                )
         if self.config.moe.needs_router:
             for unit in self._units:
                 pre_hook, router_hook = self._router_hooks(unit)
@@ -539,9 +667,52 @@ class ModellingSource(MonitorSource):
             )
             self._handles.append(module.register_forward_hook(self._clip_hook(fqn)))
 
+    def _head_stats_plan(self) -> tuple[_HeadMetric, ...]:
+        if self._axes.names != ("batch", "sequence", "hidden"):
+            return ()
+        by_name = {
+            name: (index, stats) for index, (name, stats) in enumerate(_HEAD_STATS)
+        }
+        captures = []
+        for metric in self.config.metrics:
+            entry = by_name.get(metric.name)
+            if entry is None or metric.reduce.mode != ReduceMode.online:
+                return ()
+            index, stats = entry
+            plan = metric.effective_plan()
+            if (
+                plan.interleaved
+                or tuple(step.stat for step in plan.stat_prefix) != stats
+                or any(step.kind != MetricStepKind.stat for step in plan.stat_prefix)
+                or any(
+                    step.kind != MetricStepKind.reduce or step.stat is not None
+                    for step in plan.steps[len(stats) :]
+                )
+            ):
+                return ()
+            denominator = None
+            if stats[-1].op == StatOpName.MEAN or stats[-1].op in _RATIO_STATS:
+                denominator = "rows" if stats[0].op == StatOpName.NORM else "elements"
+            pooled = (
+                denominator is not None
+                and len(plan.reductions) == 1
+                and is_loss_mean(plan.reductions[0])
+            )
+            captures.append(
+                _HeadMetric(
+                    index,
+                    metric,
+                    denominator,
+                    (LOSS_SUM,) if pooled else plan.reductions,
+                    pooled,
+                )
+            )
+        return tuple(captures)
+
     def batch_start(self, state: ObserverState) -> None:
         super().batch_start(state)
         self._router_accum.clear()
+        self._cp_sum_samples.clear()
         self._clip_accum.clear()
         self._detach_hooks()
         if self.active:
@@ -561,8 +732,48 @@ class ModellingSource(MonitorSource):
         self._detach_hooks()
 
     def close(self) -> None:
+        self._cp_sum_samples.clear()
         self._release_clip_slots()
         super().close()
+
+    def _flush_captures(self) -> None:
+        if self._cp_sum_samples:
+            assert self.reducer is not None
+            samples, self._cp_sum_samples = self._cp_sum_samples, []
+            names, counts = zip(*samples, strict=True)
+            values = sum_cp_values(counts, self.reducer)
+            for name, value in zip(names, values, strict=True):
+                self._record(
+                    Sample(
+                        name=name,
+                        value=value,
+                        axes=self._axes,
+                        metrics=self.config.metrics,
+                        replica_group="cp",
+                    ),
+                    accumulate=True,
+                )
+        super()._flush_captures()
+
+    def _usable_activation_mask(
+        self,
+        value: torch.Tensor,
+        *,
+        batch_dim: int,
+        mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if mask is None or value.shape[batch_dim : batch_dim + 2] != mask.shape:
+            return None
+        if isinstance(value, DTensor):
+            if not self._warned_dtensor_token_mask:
+                logger.warning(
+                    "Activation monitoring cannot apply token_mask to DTensor "
+                    "captures without a token placement for the mask."
+                )
+                self._warned_dtensor_token_mask = True
+            return None
+
+        return mask
 
     def _resolve_clip_targets(self) -> list[tuple[str, nn.Module]]:
         """The kept modules whose SwiGLU clamps, hence has clamp counts."""
@@ -647,109 +858,377 @@ class ModellingSource(MonitorSource):
                         )
                     )
 
-    def _head_stats_plan(self) -> tuple:
-        if self._axes.names != ("batch", "sequence", "hidden"):
-            return ()
-        by_name = {
-            name: (index, stats) for index, (name, stats) in enumerate(_HEAD_STATS)
-        }
-        plan = []
-        for metric in self.config.metrics:
-            entry = by_name.get(metric.name)
-            if entry is None or metric.reduce.mode != ReduceMode.online:
-                return ()
-            index, stats = entry
-            steps = metric.effective_steps()
-            if tuple((step.kind, step.stat) for step in steps[: len(stats)]) != tuple(
-                (MetricStepKind.stat, stat) for stat in stats
-            ) or any(
-                step.kind != MetricStepKind.reduce for step in steps[len(stats) :]
-            ):
-                return ()
-            pending = tuple(
-                step.reduce for step in steps[len(stats) :] if step.reduce is not None
-            )
-            plan.append((index, metric, pending))
-        return tuple(plan)
-
     def _forward_hook(self, fqn: str):
-        def hook(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+        def hook(
+            module: nn.Module,
+            inputs: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            output: Any,
+        ) -> None:
             if in_metadata_probe():
                 return
-            del module
             if not self.active or self._is_recompute():
                 return
+            metadata = current_batch_metadata()
+            layout = _activation_layout(module)
+            if layout.window_reference_kwarg is not None:
+                reference = kwargs.get(layout.window_reference_kwarg)
+                assert isinstance(output, torch.Tensor)
+                length = output.size(1) if reference is None else reference.size(1)
+                if self.config.capture_backward and output.requires_grad:
+                    output.register_hook(
+                        self._embedding_grad_hook(
+                            module, fqn, length, metadata=metadata
+                        )
+                    )
+                if reference is not None:
+                    inputs = (reference, *inputs[1:])
+                    output = output[:, :length]
             if self.config.capture_inputs:
-                self._capture(fqn, inputs, role="input", kind=_CaptureKind.activation)
+                self._capture(module, fqn, inputs, role="input", metadata=metadata)
             if self.config.capture_forward:
-                self._capture(fqn, output, role="output", kind=_CaptureKind.activation)
+                self._capture(module, fqn, output, role="output", metadata=metadata)
 
         return hook
+
+    def _embedding_grad_hook(
+        self,
+        module: nn.Module,
+        fqn: str,
+        length: int,
+        *,
+        metadata: BatchMetadata | None,
+    ):
+        def hook(grad: torch.Tensor) -> None:
+            if (
+                self.active
+                and self.config.metrics
+                and not grad.is_complex()
+                and not in_metadata_probe()
+                and not torch.compiler.is_compiling()
+            ):
+                assert self.reducer is not None
+                grad = fold_mtp_grad(grad[:, :length], grad[:, length:], self.reducer)
+                self._capture(module, fqn, grad, role="grad_output", metadata=metadata)
+
+        return hook
+
+    def _attach_projection_hooks(
+        self,
+        module: nn.Module,
+        fqn: str,
+        layout: CPProjectionLayout,
+    ) -> None:
+        if (
+            self.config.capture_inputs
+            or self.config.capture_forward
+            or self.config.capture_backward
+        ):
+            self._handles.append(
+                module.register_forward_hook(self._projection_forward_hook(fqn, layout))
+            )
+        if self.config.capture_grad_inputs:
+            self._handles.append(
+                layout.grad_input_module.register_forward_pre_hook(
+                    self._projection_input_grad_hook(fqn, layout.grad_input)
+                )
+            )
+
+    def _projection_capture_active(self) -> bool:
+        return (
+            self.active
+            and bool(self.config.metrics)
+            and not in_metadata_probe()
+            and not torch.compiler.is_compiling()
+        )
+
+    def _bind_projection_layout(
+        self,
+        value: torch.Tensor,
+        placement: CPPlacement,
+        *,
+        metadata: BatchMetadata | None,
+    ) -> CPTensorLayout:
+        assert self.reducer is not None
+        return CPTensorLayout.from_projection(
+            placement,
+            tuple(value.shape),
+            metadata=metadata,
+            cp_degree=self.reducer.parallel_dims.get_mesh("cp").size(),
+        )
+
+    def _projection_forward_hook(self, fqn: str, layout: CPProjectionLayout):
+        def hook(
+            _module: nn.Module, inputs: tuple[Any, ...], output: torch.Tensor
+        ) -> None:
+            if not self._projection_capture_active():
+                return
+            metadata = current_batch_metadata()
+            if self.config.capture_backward and output.requires_grad:
+                output.register_hook(
+                    self._projection_grad_hook(
+                        fqn,
+                        "grad_output",
+                        self._bind_projection_layout(
+                            output, layout.grad_output, metadata=metadata
+                        ),
+                        metadata=metadata,
+                    )
+                )
+            if self._is_recompute():
+                return
+            if self.config.capture_inputs:
+                self._capture_projection(
+                    fqn,
+                    "input",
+                    inputs[0],
+                    self._bind_projection_layout(
+                        inputs[0], layout.input, metadata=metadata
+                    ),
+                    metadata=metadata,
+                )
+            if self.config.capture_forward:
+                self._capture_projection(
+                    fqn,
+                    "output",
+                    output,
+                    self._bind_projection_layout(
+                        output, layout.output, metadata=metadata
+                    ),
+                    metadata=metadata,
+                )
+
+        return hook
+
+    def _projection_input_grad_hook(self, fqn: str, placement: CPPlacement):
+        def hook(_module: nn.Module, inputs: tuple[Any, ...]):
+            value = inputs[0]
+            if not (
+                self._projection_capture_active()
+                and torch.is_grad_enabled()
+                and value.requires_grad
+            ):
+                return None
+            metadata = current_batch_metadata()
+            layout = self._bind_projection_layout(value, placement, metadata=metadata)
+            # Give this invocation its own edge when other modules share its input.
+            value = value.view_as(value)
+            value.register_hook(
+                self._projection_grad_hook(fqn, "grad_input", layout, metadata=metadata)
+            )
+            return (value, *inputs[1:])
+
+        return hook
+
+    def _projection_grad_hook(
+        self,
+        fqn: str,
+        role: str,
+        layout: CPTensorLayout,
+        *,
+        metadata: BatchMetadata | None,
+    ):
+        def hook(grad: torch.Tensor) -> None:
+            if self._projection_capture_active():
+                self._capture_projection(fqn, role, grad, layout, metadata=metadata)
+
+        return hook
+
+    @callback_timer(timer_level=2)
+    @torch.no_grad()
+    def _capture_projection(
+        self,
+        fqn: str,
+        role: str,
+        value: torch.Tensor,
+        layout: CPTensorLayout,
+        *,
+        metadata: BatchMetadata | None,
+    ) -> None:
+        placement = layout.placement
+        sequence_shard = None
+        cp_shard = None
+        if placement == Shard(1):
+            sequence_shard = layout.tokens
+            cp_shard = CPShard(1, batch_dim=0, logical_shape=layout.logical_shape)
+        else:
+            rows, width, _ = layout.logical_shape
+            value = value[:, : layout.tokens.valid_length].reshape(
+                rows, width, value.shape[-1]
+            )
+            if isinstance(placement, Shard):
+                cp_shard = CPShard(placement.dim, logical_shape=layout.logical_shape)
+        prefix = "activations_gradients" if role.startswith("grad_") else "activations"
+        mask = None
+        num_valid_tokens = None
+        if metadata is not None and metadata.num_valid_tokens is not None:
+            num_valid_tokens = metadata.num_valid_tokens
+            mask = (
+                metadata.token_mask
+                if sequence_shard is not None
+                else _full_activation_mask(metadata)
+            )
+            mask = self._usable_activation_mask(value, batch_dim=0, mask=mask)
+        self._record(
+            Sample(
+                name=f"{prefix}_{{metric}}/{fqn}_{role}.0",
+                value=value,
+                axes=self._axes,
+                metrics=self.config.metrics,
+                replica_group="cp" if cp_shard is None else None,
+                cp_shard=cp_shard,
+                cp_sequence_shard=sequence_shard,
+                token_batch_dim=0,
+                token_mask=mask,
+                num_valid_tokens=num_valid_tokens if mask is not None else None,
+            ),
+            accumulate=True,
+        )
 
     def _backward_hook(self, fqn: str):
         def hook(
             module: nn.Module,
-            grad_input: tuple[Any, ...],
-            grad_output: tuple[Any, ...],
+            grad_input: torch.Tensor | tuple[torch.Tensor | None, ...],
+            grad_output: torch.Tensor | tuple[torch.Tensor | None, ...],
         ) -> None:
             if in_metadata_probe():
                 return
-            del module
             if not self.active or torch.compiler.is_compiling():
                 return
+            metadata = current_microbatch_metadata()
             if self.config.capture_grad_inputs:
                 self._capture(
-                    fqn, grad_input, role="grad_input", kind=_CaptureKind.gradient
+                    module, fqn, grad_input, role="grad_input", metadata=metadata
                 )
-            if self.config.capture_backward:
+            layout = _activation_layout(module)
+            if self.config.capture_backward and layout.window_reference_kwarg is None:
                 self._capture(
-                    fqn, grad_output, role="grad_output", kind=_CaptureKind.gradient
+                    module, fqn, grad_output, role="grad_output", metadata=metadata
                 )
 
         return hook
 
     @callback_timer(timer_level=2)
     def _capture(
-        self, fqn: str, tensors: Any, *, role: str, kind: _CaptureKind
+        self,
+        module: nn.Module,
+        fqn: str,
+        tensors: Any,
+        *,
+        role: Literal["input", "output", "grad_input", "grad_output"],
+        metadata: BatchMetadata | None,
     ) -> None:
         """Record one hook payload's tensors.
 
         Captures accumulate (a module may run several times per batch) and are
         combined into one record per tag when the batch ends.
         """
-        tag_prefix = self._capture_prefix(kind)
-        for suffix, tensor in self._iter_capture_tensors(tensors, role):
+        if not self.active or not self.config.metrics or torch.compiler.is_compiling():
+            return
+        assert self.reducer is not None, "MonitorSource records before fit_start"
+        tag_prefix = (
+            "activations_gradients" if role.startswith("grad_") else "activations"
+        )
+        captures_input = role in ("input", "grad_input")
+        layout = _activation_layout(module)
+        lookahead = layout.input_lookahead if captures_input else None
+        leading_axes = () if captures_input else layout.output_leading_axes
+        batch_dim = len(leading_axes)
+        axes = self._axes
+        if (
+            leading_axes
+            and len(axes.names) == 3
+            and axes.names[:2] == ("batch", "sequence")
+        ):
+            axes = AxisSpec(names=(*leading_axes, *axes.names))
+        placements = layout.inputs if captures_input else layout.outputs
+        cp = self.reducer.parallel_dims.get_optional_mesh("cp")
+        local_mask = None
+        local_valid_tokens = num_valid_tokens = None
+        if metadata is not None and metadata.num_valid_tokens is not None:
+            local_mask = metadata.token_mask
+            local_valid_tokens = num_valid_tokens = metadata.num_valid_tokens
+        if current_sequence_chunk() is not None:
+            tokens = current_sequence_chunk_tokens()
+            local_mask, local_valid_tokens = (
+                tokens if tokens is not None else (None, None)
+            )
+
+        slots = tensors
+        if lookahead is not None and lookahead.tail_slot < len(tensors):
+            slot = lookahead.tail_slot
+            slots = (*tensors[:slot], None, *tensors[slot + 1 :])
+        for index, tensor in self._iter_capture_tensors(slots):
+            placement = placements.get(index)
+            replicated = isinstance(placement, Replicate)
+            if lookahead is not None and index == lookahead.window_slot:
+                if role == "input":
+                    tensor = tensor[:, : tensors[lookahead.reference_slot].size(1)]
+                else:
+                    slot = lookahead.tail_slot
+                    tail = tensors[slot] if slot < len(tensors) else None
+                    tensor = mtp_embedding_input_grad(tensor, tail, self.reducer)
+            if isinstance(placement, Shard):
+                tensor = restore_cp_token_rows(tensor, metadata)
+            cp_shard = None
+            sum_across_cp = (
+                cp is not None and captures_input and index in layout.sum_inputs
+            )
+            if cp is not None and not replicated:
+                if isinstance(placement, Shard):
+                    shard_dim = placement.dim
+                    shape = list(tensor.shape)
+                    shape[shard_dim] *= cp.size()
+                    cp_shard = CPShard(shard_dim, logical_shape=tuple(shape))
+                elif not sum_across_cp:
+                    cp_shard = (
+                        CPShard(batch_dim + 1, batch_dim=batch_dim)
+                        if tensor.ndim > 1
+                        else CPShard(0)
+                    )
+            name = f"{tag_prefix}_{{metric}}/{fqn}_{role}.{index}"
+            if sum_across_cp and not isinstance(
+                tensor, self.reducer.sharded_tensor_types
+            ):
+                self._cp_sum_samples.append((name, tensor.detach().clone()))
+                continue
+            mask = None
+            valid_tokens = None
+            if not replicated:
+                full_tokens = cp is not None and isinstance(placement, Shard)
+                mask = self._usable_activation_mask(
+                    tensor,
+                    batch_dim=batch_dim,
+                    mask=_full_activation_mask(metadata) if full_tokens else local_mask,
+                )
+                if mask is not None:
+                    valid_tokens = (
+                        num_valid_tokens if full_tokens else local_valid_tokens
+                    )
             self._record(
                 Sample(
-                    name=f"{tag_prefix}_{{metric}}/{fqn}{suffix}",
+                    name=name,
                     value=tensor,
-                    axes=self._axes,
+                    axes=axes,
                     metrics=self.config.metrics,
+                    replica_group="cp" if cp is not None and replicated else None,
+                    cp_shard=cp_shard,
+                    token_batch_dim=None if replicated else batch_dim,
+                    token_mask=mask,
+                    num_valid_tokens=valid_tokens,
                 ),
                 accumulate=True,
             )
-            if self.config.output == CaptureOutput.first_tensor:
-                return
 
-    @staticmethod
-    def _capture_prefix(kind: _CaptureKind) -> str:
-        return (
-            "activations"
-            if kind == _CaptureKind.activation
-            else "activations_gradients"
-        )
-
-    @staticmethod
-    def _iter_capture_tensors(
-        output: Any, role: str
-    ) -> Iterable[tuple[str, torch.Tensor]]:
-        if isinstance(output, torch.Tensor):
-            if not output.is_complex():
-                yield f"_{role}.0", output
-        elif isinstance(output, tuple):
-            for idx, value in enumerate(output):
-                if isinstance(value, torch.Tensor) and not value.is_complex():
-                    yield f"_{role}.{idx}", value
+    def _iter_capture_tensors(self, tensors: Any) -> Iterable[tuple[int, torch.Tensor]]:
+        if isinstance(tensors, torch.Tensor):
+            tensors = (tensors,)
+        if isinstance(tensors, tuple):
+            for index, tensor in enumerate(tensors):
+                if isinstance(tensor, torch.Tensor) and not tensor.is_complex():
+                    yield index, tensor
+                    if self.config.output == CaptureOutput.first_tensor:
+                        return
 
     def _router_hooks(self, unit: MoEMonitorUnit):
         num_experts = int(unit.router.num_experts)
@@ -798,55 +1277,57 @@ class ModellingSource(MonitorSource):
                 "router contract changed; update RouterOutput with it."
             )
         out = RouterOutput(*output)
-        topk_expert_ids = out.topk_expert_ids_BLK
-        router_scores = out.scores_BLE
         with torch.no_grad():
-            hist = histogram(
-                topk_expert_ids
-                if token_mask is None
-                else topk_expert_ids.masked_fill(~token_mask.unsqueeze(-1), -1),
-                num_experts,
-                ignore_index=-1,
-            )
-
-            # Preserve the original mean reduction and microbatch weighting.
-            scores = router_scores.detach()
-            if token_mask is not None:
-                scores = torch.where(token_mask.unsqueeze(-1), scores, 0)
-            scores = scores.mean(dim=(0, 1), dtype=_ACC_DTYPE)
-            if token_mask is not None:
-                scores = scores * (
-                    token_mask.numel() / token_mask.sum(dtype=_ACC_DTYPE).clamp_min(1)
+            ids = out.topk_expert_ids_BLK
+            scores = out.scores_BLE
+            if token_mask is None:
+                count = scores.new_full(
+                    (1,), math.prod(scores.shape[:2]), dtype=_ACC_DTYPE
                 )
-            if unit.module.expert_bias_E is not None:
-                scores = scores + unit.module.expert_bias_E
+            else:
+                padding = ~token_mask.unsqueeze(-1)
+                ids = ids.masked_fill(padding, -1)
+                scores = scores.masked_fill(padding, 0)
+                count = token_mask.sum(dtype=_ACC_DTYPE).reshape(1)
+            counts = histogram(ids, num_experts, ignore_index=-1)
+            score_totals = torch.cat((scores.sum(dim=(0, 1), dtype=_ACC_DTYPE), count))
+            accum = self._router_accum.get(unit.name)
+            if accum is None:
+                bias = unit.module.expert_bias_E
+                self._router_accum[unit.name] = _RouterAccum(
+                    counts=counts,
+                    score_totals=score_totals,
+                    bias=bias.detach().clone() if bias is not None else None,
+                )
+            else:
+                accum.counts.add_(counts)
+                accum.score_totals.add_(score_totals)
 
-            accum = self._router_accum.setdefault(unit.name, _RouterAccum())
-            # The (E,) slice keeps the per-expert contract; the overflow bin
-            # is a routing-bug detector and travels as its own scalar.
-            accum.tokens.append(hist[:num_experts])
-            accum.scores.append(scores)
-            oob = hist[num_experts]
-            accum.out_of_range = (
-                oob if accum.out_of_range is None else accum.out_of_range + oob
-            )
+    def _router_buffers(self, have_data: list[bool]) -> dict[str, torch.Tensor]:
+        assert self.reducer is not None
+        buffers = {}
+        for unit, present in zip(self._units, have_data, strict=True):
+            if present:
+                capture = self._router_accum[unit.name]
+                buffers[unit.name] = torch.stack((capture.counts, capture.score_totals))
+        pooled = sum_cp_values(tuple(buffers.values()), self.reducer)
+        return dict(zip(buffers, pooled, strict=True))
 
     def _record_moe(self, state: ObserverState) -> None:
         """Publish the batch's router statistics, and the expert weights."""
 
         assert self.reducer is not None, "MonitorSource records before fit_start"
         config = self.config.moe
-        have_data = [
-            unit.name in self._router_accum
-            and bool(self._router_accum[unit.name].tokens)
-            for unit in self._units
-        ]
+        have_data = [unit.name in self._router_accum for unit in self._units]
         if self._units and config.needs_router:
             have_data = self._units_with_data_everywhere(state, have_data)
-        del state
+        router_buffers = self._router_buffers(have_data)
         pending: list[tuple[_MetricName, torch.Tensor]] = []
         spreads: list[tuple[_MetricName, int]] = []
         post_ops: list[tuple[int, Callable[[torch.Tensor], torch.Tensor]]] = []
+        router_inputs: dict[
+            torch.device, list[tuple[str, torch.Tensor, torch.Tensor]]
+        ] = {}
         for unit, unit_has_data in zip(self._units, have_data):
             if not unit_has_data:
                 # No router data (none asked for, or none on some rank — the
@@ -867,29 +1348,21 @@ class ModellingSource(MonitorSource):
                 continue
             accum = self._router_accum[unit.name]
             prefix = f"{config.namespace}/{unit.name}"
-            tokens = reduce(operator.add, accum.tokens)
-            scores = reduce(operator.add, accum.scores) / len(accum.scores)
-            # Materialised together with every other unit's, below: three
-            # (E,) vectors of the same placement per unit, so one gather
-            # serves all the layers instead of three each.
+            buffer = router_buffers[unit.name]
+            tokens, score_totals = buffer[0, :-1], buffer[1]
+            if accum.bias is not None:
+                score_totals[:-1].add_(accum.bias * score_totals[-1])
             vectors = [
                 ("tokens", tokens),
-                ("scores", scores),
+                ("score_totals", score_totals),
                 ("bias", unit.module.expert_bias_E),
             ]
-            materialize(vectors)
-            raw_tokens, raw_scores, bias = (value for _, value in vectors)
-            if accum.out_of_range is not None:
-                pending.append(
-                    (
-                        f"{prefix}/tokens_out_of_range",
-                        accum.out_of_range,
-                    )
-                )
+            materialize(vectors, full_precision=frozenset({1}))
+            raw_tokens, raw_score_totals, bias = (value for _, value in vectors)
+            pending.append((f"{prefix}/tokens_out_of_range", buffer[0, -1]))
 
             for leaf, vector, vector_metrics in (
                 ("tokens_per_expert", raw_tokens, config.token_metrics),
-                ("scores_per_expert", raw_scores, config.score_metrics),
                 ("expert_bias", bias, config.bias_metrics),
             ):
                 if vector is None or vector.numel() == 0 or not vector_metrics:
@@ -900,16 +1373,41 @@ class ModellingSource(MonitorSource):
                         value=vector,
                         axes=AxisSpec(names=("expert",)),
                         metrics=vector_metrics,
+                        replica_group="cp" if leaf == "tokens_per_expert" else None,
                     )
                 )
 
-            pooled = self.reducer.reduce_stage(
-                torch.cat((raw_tokens, raw_scores)), _POOL_OVER_LOSS
-            )
-            pooled_tokens, pooled_scores = pooled.split(
-                [raw_tokens.numel(), raw_scores.numel()]
-            )
-            if pooled_tokens.numel() > 0:
+            if raw_tokens.numel() > 0:
+                router_inputs.setdefault(raw_tokens.device, []).append(
+                    (prefix, raw_tokens, raw_score_totals)
+                )
+            if config.expert_weights:
+                self._record_expert_weights(unit, pending, spreads, post_ops)
+
+        # The router buffers already contain the complete CP input.
+        pool_stage = (
+            _POOL_OVER_BATCH
+            if self.reducer.parallel_dims.get_optional_mesh("cp") is not None
+            else _POOL_OVER_LOSS
+        )
+        for inputs in router_inputs.values():
+            vectors = [
+                value for _, tokens, totals in inputs for value in (tokens, totals)
+            ]
+            pooled = self.reducer.reduce_stage(torch.cat(vectors), pool_stage)
+            parts = iter(pooled.split([value.numel() for value in vectors]))
+            for prefix, _, _ in inputs:
+                pooled_tokens, totals = next(parts), next(parts)
+                pooled_scores = (totals[:-1] / totals[-1].clamp_min(1)).float()
+                self._record(
+                    Sample(
+                        name=f"{prefix}/scores_per_expert",
+                        value=pooled_scores,
+                        axes=AxisSpec(names=("expert",)),
+                        metrics=config.score_metrics,
+                        replica_group="loss",
+                    )
+                )
                 fraction = pooled_tokens / pooled_tokens.sum().clamp_min(1.0)
                 if config.per_expert_tokens:
                     pending.append(
@@ -933,9 +1431,6 @@ class ModellingSource(MonitorSource):
                                 ),
                             )
                         )
-
-            if config.expert_weights:
-                self._record_expert_weights(unit, pending, spreads, post_ops)
 
         materialize(pending, full_precision=frozenset(index for index, _ in post_ops))
         for index, finish in post_ops:
@@ -1121,7 +1616,6 @@ class ModellingSource(MonitorSource):
                     StatOpName.MIN_MEDIAN_RATIO,
                     StatOpName.GINI,
                 ):
-                    _assert_order_stat_size(last.stat.op, param.numel(), metric.name)
                     if packed and metric.dtensor_mode == DTensorMode.partial_stats:
                         _warn_full_tensor_fallback(metric, last.stat, param)
                     full_stats.append((metric.name, names, tuple(leading), last.stat))
@@ -1224,9 +1718,11 @@ class ModellingSource(MonitorSource):
 
 
 class HeadModellingHook:
-    """Stock modelling callable on the head, also used with native module hooks."""
+    """Capture a stock head's public tensors or their equivalent CUDA parts."""
 
-    def __init__(self, source: ModellingSource, fqn: str, plan: tuple) -> None:
+    def __init__(
+        self, source: ModellingSource, fqn: str, plan: tuple[_HeadMetric, ...]
+    ) -> None:
         self.source = source
         self.fqn = fqn
         self.plan = plan
@@ -1234,7 +1730,7 @@ class HeadModellingHook:
         self._backward_hook = source._backward_hook(fqn)
         self.deferred = False
         self.projection: torch.Tensor | None = None
-        self.grad_output: tuple[torch.Tensor, int | None] | None = None
+        self.grad_output: tuple[torch.Tensor, torch.Size | None] | None = None
 
     @property
     def output_stats(self) -> bool:
@@ -1253,34 +1749,34 @@ class HeadModellingHook:
             and not self.source._is_recompute()
         )
 
-    def __call__(self, module: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+    def __call__(
+        self, module: nn.Module, inputs: tuple[Any, ...], kwargs: dict[str, Any], output: Any
+    ) -> None:
         if not self.deferred:
-            self._forward_hook(module, inputs, output)
+            self._forward_hook(module, inputs, kwargs, output)
             return
         self.projection = output
         hidden = inputs[0]
         if self.source.config.capture_inputs:
-            self._capture_hidden("input", _CaptureKind.activation, hidden)
-        # The module hook sees the input after the native sharding and hidden
-        # loss pre-hooks, which may have changed the tensor and its gradient.
-        if (
-            self.source.config.capture_grad_inputs
-            or self.source.config.capture_backward
-        ):
-            hidden.register_hook(self._capture_gradients)
+            self._capture_hidden(module, "input", hidden, current_batch_metadata())
+        # This is the input after the head's pre-hooks and their autograd edges.
+        if self.source.config.capture_grad_inputs or self.grad_stats:
+            hidden.register_hook(partial(self._capture_gradients, module))
 
-    def _capture_gradients(self, grad: torch.Tensor) -> None:
-        kind = _CaptureKind.gradient
+    def _capture_gradients(self, module: nn.Module, grad: torch.Tensor) -> None:
+        metadata = current_microbatch_metadata()
         if self.source.config.capture_grad_inputs:
-            self._capture_hidden("grad_input", kind, grad)
-        # Distributed metric reduction uses the native hook's record order.
+            self._capture_hidden(module, "grad_input", grad, metadata)
+        # Preserve the order of the native full-backward hook's records.
         if self.grad_output is not None:
-            value, numel = self.grad_output
+            value, shape = self.grad_output
             self.grad_output = None
-            if numel is None:
-                self.source._capture(self.fqn, value, role="grad_output", kind=kind)
+            if shape is None:
+                self.source._capture(
+                    module, self.fqn, value, role="grad_output", metadata=metadata
+                )
             else:
-                self._capture_ready("grad_output", kind, value, numel)
+                self._capture_ready("grad_output", value, shape)
 
     def backward(
         self, module: nn.Module, grad_input: tuple, grad_output: tuple
@@ -1289,26 +1785,47 @@ class HeadModellingHook:
             self._backward_hook(module, grad_input, grad_output)
 
     def _capture_ready(
-        self, role: str, kind: _CaptureKind, values: torch.Tensor, numel: int
+        self, role: str, values: torch.Tensor, shape: torch.Size
     ) -> None:
-        prefix = self.source._capture_prefix(kind)
-        for index, metric, pending in self.plan:
+        prefix = "activations_gradients" if role.startswith("grad_") else "activations"
+        elements = math.prod(shape)
+        counts = {"elements": elements, "rows": elements // shape[-1]}
+        parts: dict[str, torch.Tensor] = {}
+        for entry in self.plan:
+            value = values[entry.index]
+            denominator = entry.denominator
+            if entry.pooled:
+                assert denominator is not None
+                if denominator not in parts:
+                    count = values.new_full((), counts[denominator])
+                    parts[denominator] = torch.stack(
+                        (values, count.expand_as(values)), dim=-1
+                    )
+                value = parts[denominator][entry.index]
+            else:
+                if denominator is not None:
+                    value = value / counts[denominator]
+                value = value.float()
             self.source._accumulate(
-                f"{prefix}_{metric.name}/{self.fqn}_{role}.0",
-                metric,
-                values[index],
-                float(numel),
-                pending,
+                f"{prefix}_{entry.metric.name}/{self.fqn}_{role}.0",
+                entry.metric,
+                MetricStats(value, entry.pending, sum_count=entry.pooled),
+                float(elements),
+                token_capture=True,
             )
 
     def _capture_hidden(
-        self, role: str, kind: _CaptureKind, tensor: torch.Tensor
+        self,
+        module: nn.Module,
+        role: Literal["input", "grad_input"],
+        tensor: torch.Tensor,
+        metadata: BatchMetadata | None,
     ) -> None:
         if bf16_modelling_stats_supported(tensor):
-            values = bf16_modelling_stats(tensor.detach())
-            self._capture_ready(role, kind, values, tensor.numel())
+            values = bf16_modelling_stats(tensor.detach(), raw_stats=True)
+            self._capture_ready(role, values, tensor.shape)
         else:
-            self.source._capture(self.fqn, tensor, role=role, kind=kind)
+            self.source._capture(module, self.fqn, tensor, role=role, metadata=metadata)
 
     def emit(
         self,
@@ -1316,21 +1833,19 @@ class HeadModellingHook:
         output: torch.Tensor | None,
         grad_output: torch.Tensor | None,
     ) -> None:
-        if self.source.config.capture_forward:
+        if self.output_stats:
             assert output is not None
-            self._capture_ready(
-                "output", _CaptureKind.activation, output, logits.numel()
-            )
-        if self.source.config.capture_backward:
+            self._capture_ready("output", output, logits.shape)
+        if self.grad_stats:
             assert grad_output is not None
-            self.grad_output = grad_output, logits.numel()
+            self.grad_output = grad_output, logits.shape
 
-    def capture_output(self, logits: torch.Tensor) -> None:
-        if self.source.config.capture_forward:
+    def capture_output(self, module: nn.Module, logits: torch.Tensor) -> None:
+        if self.output_stats:
             self.source._capture(
-                self.fqn, logits, role="output", kind=_CaptureKind.activation
+                module, self.fqn, logits, role="output", metadata=current_batch_metadata()
             )
-        if self.source.config.capture_backward and logits.requires_grad:
+        if self.grad_stats and logits.requires_grad:
             logits.register_hook(self._capture_output_gradient)
 
     def _capture_output_gradient(self, grad: torch.Tensor) -> None:

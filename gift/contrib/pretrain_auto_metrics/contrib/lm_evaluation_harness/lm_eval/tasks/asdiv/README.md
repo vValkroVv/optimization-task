@@ -45,7 +45,14 @@ Homepage: https://github.com/chaochun/nlu-asdiv-dataset
     - Note that the CoT prompt from (https://arxiv.org/pdf/2201.11903) is used exactly as in GSM8k-CoT
     - This file is setup to run identically to the task `gsm8k_cot_llama` but for asdiv.
     - Use this task with --fewshot_as_multiturn and --apply_chat_template to run correctly with Llama Instruct models.
+    - Since version 2.0 the few-shot examples are no longer the GSM8k-CoT ones (see Changelog).
 
+
+### Changelog
+
+* `asdiv_cot_llama` 2026-11-27 -- (version 1.1 --> version 2.0)
+  * Replaced the GSM8k-CoT few-shot examples with single-step ones in the ASDiv style. The multi-step GSM8k examples made base models append an extra operation after the correct one.
+  * Answers are compared numerically (`$73.00` == `73`, `5/2` == `2.5`), and non-numeric answers (names, yes/no, times) are taken from the text after the last "The final answer is". `flexible-extract` falls back to the last number only when that phrase is missing.
 
 ### Checklist
 

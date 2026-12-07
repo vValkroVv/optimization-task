@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import torch
 
+from torchtitan.models.common.attention import AttentionMaskKind, MaskType
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.validate import Validator
 from torchtitan.config import ParallelismConfig
@@ -57,6 +58,11 @@ class _Model(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.anchor = torch.nn.Parameter(torch.zeros(()))
+        self._num_mtp_heads = 0
+        self._needs_token_labels_mask = False
+        self.attention_config = SimpleNamespace(
+            mask_type=MaskType.CAUSAL, attention_mask_kind=AttentionMaskKind.NONE
+        )
 
     def forward(self, inputs, **kwargs):
         return inputs + self.anchor * 0

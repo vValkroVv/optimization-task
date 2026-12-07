@@ -26,7 +26,13 @@ from torch.distributed.pipelining.schedules import (
     ScheduleZBVZeroBubble,
 )
 
-from torchtitan.components.loss import BaseLoss, ChunkedCELoss, LossFunction, MTPLoss
+from torchtitan.components.loss import (
+    BaseLoss,
+    ChunkedCELoss,
+    CrossEntropyLoss,
+    LossFunction,
+    MTPLoss,
+)
 from torchtitan.config import (
     ActivationCheckpointConfig,
     CompileConfig,
@@ -34,7 +40,9 @@ from torchtitan.config import (
     TrainingConfig,
 )
 from torchtitan.distributed import ParallelDims
+from torchtitan.distributed.aux_loss import prepare_expert_hidden_z_mesh
 from torchtitan.distributed.compile import EagerWindow
+from torchtitan.distributed.moe_capacity import prepare_capacity_mesh
 from torchtitan.distributed.pipeline_balance import (
     flops_balanced_module_fqns,
     model_pipeline_units,
@@ -44,7 +52,12 @@ from torchtitan.distributed.pipeline_parallel_recv_pool import (
     pool_pipeline_recv_buffers,
     RecvPoolStage,
 )
-from torchtitan.protocols.batch import BatchMetadata
+from torchtitan.protocols.batch import (
+    BatchMetadata,
+    batch_metadata_scope,
+    MTPLossInputs,
+    microbatch_metadata_scope,
+)
 from torchtitan.distributed.pipeline_grad_reduce import (
     install_per_microbatch_grad_reduce,
 )
@@ -97,8 +110,6 @@ def pipeline_llm(
     parallelize_fn: ParallelizeFunction,
     loss_fn: LossFunction,
 ) -> tuple[_PipelineSchedule, list[nn.Module], bool, bool]:
-    pp_mesh = parallel_dims.get_mesh("pp")
-
     stem_fqns, body_items, output_fqns, output_blocks = _partition_segments(model)
 
     (
@@ -193,14 +204,15 @@ def pipeline_llm(
         ),
     )
 
-    get_mesh_cb = _build_get_mesh_callback(parallel_dims)
+    # Group creation is collective, including on stages without experts.
+    prepare_expert_hidden_z_mesh(model, parallel_dims=parallel_dims)
+    prepare_capacity_mesh(model_config, parallel_dims=parallel_dims)
     stages, model_parts = _pipeline_module_split(
         model,
-        pp_mesh,
+        parallel_dims,
         parallelism.pipeline_parallel_schedule,
         device,
         module_names_per_stage,
-        get_mesh=get_mesh_cb,
     )
 
     # For PP with looped schedules, each item in model_parts is one stage-model-chunk.
@@ -402,42 +414,49 @@ def _schedule_with_batch_metadata(
     *,
     sync_all_reduce: bool = False,
 ) -> type[_PipelineSchedule]:
-    """Bind explicit microbatch context only while real PP losses execute."""
+    """Bind loss kwargs and optional CP hook metadata for each microbatch."""
 
     class BatchMetadataSchedule(schedule_class):
-        _loss_kwarg_mbs: list[dict] | None = None
+        # The native schedule can own separate per-microbatch loss kwargs.
+        _model_kwargs_for_loss: list[dict] | None = None
 
         def step(self, *args, kwarg_mbs=None, **kwargs):
-            self._loss_kwarg_mbs = kwarg_mbs
+            self._model_kwargs_for_loss = kwarg_mbs
             try:
                 return super().step(*args, kwarg_mbs=kwarg_mbs, **kwargs)
             finally:
-                self._loss_kwarg_mbs = None
+                self._model_kwargs_for_loss = None
 
         def eval(self, *args, kwarg_mbs=None, **kwargs):
-            self._loss_kwarg_mbs = kwarg_mbs
+            self._model_kwargs_for_loss = kwarg_mbs
             try:
                 return super().eval(*args, kwarg_mbs=kwarg_mbs, **kwargs)
             finally:
-                self._loss_kwarg_mbs = None
+                self._model_kwargs_for_loss = None
 
         def _maybe_compute_loss(
             self, stage, output, target_mbs, mb_index, loss_kwargs=None
         ):
+            metadata = None
             if stage.is_last:
                 loss_kwargs = dict(loss_kwargs or {})
-                if self._loss_kwarg_mbs is not None:
-                    loss_kwargs["batch_metadata"] = self._loss_kwarg_mbs[mb_index][
-                        "batch_metadata"
-                    ]
+                if self._model_kwargs_for_loss is not None:
+                    metadata = self._model_kwargs_for_loss[mb_index]["batch_metadata"]
+                    loss_kwargs["batch_metadata"] = metadata
                 if sync_all_reduce:
                     loss_kwargs["sync_all_reduce"] = (
                         loss_fn.is_last_accumulation_step
                         and len(self._internal_losses) == self._n_microbatches - 1
                     )
-            return super()._maybe_compute_loss(
-                stage, output, target_mbs, mb_index, loss_kwargs
+            scope = (
+                microbatch_metadata_scope(metadata)
+                if isinstance(stage, _CPMetadataStage)
+                else nullcontext()
             )
+            with scope:
+                return super()._maybe_compute_loss(
+                    stage, output, target_mbs, mb_index, loss_kwargs
+                )
 
     return BatchMetadataSchedule
 
@@ -800,17 +819,71 @@ class MetadataSilentStage(RecvPoolStage):
     def _backward_metadata_inference(
         self, loss_fn: BaseLoss | None = None, target=None, *args, **kwargs
     ):
-        if isinstance(loss_fn, MTPLoss):
+        if self.is_last and isinstance(loss_fn, CrossEntropyLoss):
             # The probe infers shapes without reading real row counts or masks.
+            assert target is not None
+            ce_weights = torch.ones_like(target, dtype=torch.float32)
+            mtp_loss = None
+            if isinstance(loss_fn, MTPLoss):
+                num_heads = len(loss_fn.loss_weights) + 1
+                targets = target.unsqueeze(-1).expand(-1, -1, num_heads)
+                mtp_loss = MTPLossInputs(
+                    targets=targets,
+                    ce_weights=ce_weights.unsqueeze(-1).expand_as(targets),
+                )
             kwargs["loss_kwargs"] = {
                 **(kwargs.get("loss_kwargs") or {}),
-                "batch_metadata": BatchMetadata(),
+                "batch_metadata": BatchMetadata(
+                    ce_weights=ce_weights, mtp_loss=mtp_loss
+                ),
             }
         probe_scope = loss_fn.metadata_probe() if loss_fn is not None else nullcontext()
         with metadata_probe(self.submod), suppress_aux_recording(), probe_scope:
             return super()._backward_metadata_inference(
                 loss_fn, target, *args, **kwargs
             )
+
+
+class _CPMetadataStage(MetadataSilentStage):
+    """Keep each microbatch's CP geometry available to its model hooks."""
+
+    def __init__(self, *args, **kwargs):
+        self._microbatch_metadata: dict[int, BatchMetadata] = {}
+        super().__init__(*args, **kwargs)
+
+    def clear_runtime_states(self) -> None:
+        self._microbatch_metadata.clear()
+        super().clear_runtime_states()
+
+    def forward_one_chunk(
+        self, fwd_chunk_id, args, kwargs=None, save_forward_output=True
+    ):
+        metadata = kwargs.get("batch_metadata") if kwargs is not None else None
+        with microbatch_metadata_scope(metadata), batch_metadata_scope(metadata):
+            output = super().forward_one_chunk(
+                fwd_chunk_id, args, kwargs, save_forward_output
+            )
+        if metadata is not None and self.has_backward:
+            self._microbatch_metadata[fwd_chunk_id] = metadata
+        return output
+
+    def backward_one_chunk(
+        self, bwd_chunk_id, loss=None, full_backward=True, last_backward=False
+    ):
+        if full_backward:
+            metadata = self._microbatch_metadata.pop(bwd_chunk_id, None)
+        else:
+            metadata = self._microbatch_metadata.get(bwd_chunk_id)
+        with microbatch_metadata_scope(metadata):
+            return super().backward_one_chunk(
+                bwd_chunk_id, loss, full_backward, last_backward
+            )
+
+    def backward_weight_one_chunk(self, bwd_chunk_id, last_backward=False):
+        # Split schedules can defer the first stage's full backward to this phase.
+        metadata = self._microbatch_metadata.pop(bwd_chunk_id, None)
+        with microbatch_metadata_scope(metadata):
+            return super().backward_weight_one_chunk(bwd_chunk_id, last_backward)
 
 
 def _get_pp_rank_to_stage_indices_mapping(
@@ -855,11 +928,10 @@ def _get_pp_rank_to_stage_indices_mapping(
 
 def _pipeline_module_split(
     whole_model: nn.Module,
-    pp_mesh: DeviceMesh,
+    parallel_dims: ParallelDims,
     pp_schedule: str,
     device: torch.device,
     module_names_per_stage: list[list[str]],
-    get_mesh: Callable | None = None,
 ) -> tuple[list[PipelineStage], list[nn.Module]]:
     """Create pipeline stages based on specified module names for each stage.
 
@@ -872,7 +944,7 @@ def _pipeline_module_split(
 
     Args:
         whole_model: The complete model to be split
-        pp_mesh: Pipeline parallel device mesh
+        parallel_dims: Active device meshes for pipeline stages and their inputs
         pp_schedule: Name of pipeline parallelism schedule
         device: Device
         module_names_per_stage: List of lists, where each inner list contains the module names
@@ -894,6 +966,7 @@ def _pipeline_module_split(
             ["norm", "lm_head"]                  # Stage 2: final norm + output
         ]
     """
+    pp_mesh = parallel_dims.get_mesh("pp")
     pp_rank = pp_mesh.get_local_rank()
     pp_degree = pp_mesh.size()
     num_stages = len(module_names_per_stage)
@@ -902,10 +975,16 @@ def _pipeline_module_split(
     pp_rank_to_stage_indices = _get_pp_rank_to_stage_indices_mapping(
         pp_rank, pp_degree, pp_schedule, num_stages
     )
+    stage_type = (
+        _CPMetadataStage
+        if parallel_dims.get_optional_mesh("cp") is not None
+        else MetadataSilentStage
+    )
+    get_mesh = _build_get_mesh_callback(parallel_dims)
     for stage_idx in pp_rank_to_stage_indices:
         module_names = module_names_per_stage[stage_idx]
         model_chunk = _split_module(whole_model, module_names)
-        stage = MetadataSilentStage(
+        stage = stage_type(
             model_chunk,
             stage_idx,
             num_stages,

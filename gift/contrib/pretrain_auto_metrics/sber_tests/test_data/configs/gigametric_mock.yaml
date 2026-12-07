@@ -72,24 +72,23 @@ autometrics:
 
             validation_config:
                 validation_name: pam_smoke
-                strategy: breadth_first  # альтернатива: depth_first
 
                 scheduler:
                     max_parallel_runs: auto  # либо int N
-                    model_capacity_mode: tokens  # alternative: requests
+                    model_capacity_mode: max_concurrency  # alternative: runs
                     # prewarm_environments=false — быстрый старт smoke'а.
                     # В основном сценарии стоит ставить true
                     # для предсказуемости first item.
                     prewarm_environments: false
                     # Два уровня fail-fast:
-                    # * fail_fast (scheduler) — уровень валидации:
+                    # * stop_after_first_failed_task (scheduler) — уровень валидации:
                     #   одна сломанная
                     #   задача (один бенч × модель) валит ВСЮ валидацию (все
                     #   остальные прогоны бенч × модель отменяются).
-                    # * fail_fast_consecutive_item_errors (benchmark_config) —
+                    # * max_consecutive_item_errors (benchmark_config) —
                     #   повопросный уровень: N подряд is_error в одном бенче
                     #   роняют ТОЛЬКО этот прогон, остальные продолжают.
-                    fail_fast: false
+                    stop_after_first_failed_task: false
 
                 defaults:
                     llm_config:
@@ -109,26 +108,19 @@ autometrics:
                         name: math500-adapter
                         # Item-level fail-fast: 5 подряд is_error → задача
                         # отменяется с FailFastTriggered. Остальные бенчи
-                        # продолжают (scheduler.fail_fast=false).
-                        fail_fast_consecutive_item_errors: 5
+                        # продолжают (scheduler.stop_after_first_failed_task=false).
+                        max_consecutive_item_errors: 5
                         parameters:
                             num_items: 5  # cap dataset для smoke
                         primary_metric: mean_exact_match
 
-                    ifeval:
-                        name: ifeval-adapter
-                        parameters:
-                            num_items: 5
-                        primary_metric: avg_inst_strict_avg
-
                 models:
                     - id: mock_a
-                      capacity: 2  # token-rate weight для scheduler
+                      capacity: 2
                       llm_config:
                           name: MockA
                       benchmarks:
                           - math500
-                          - ifeval
                     - id: mock_b
                       capacity: 2
                       llm_config:

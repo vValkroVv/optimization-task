@@ -28,7 +28,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import benchmark as bench
 from torchtitan.components import loss as loss_module
-from torchtitan.components.batch import prepare_batch_metadata
 from torchtitan.components.loss import IGNORE_INDEX, MTPLoss
 from torchtitan.config import CompileConfig, ParallelismConfig
 from torchtitan.config.schema.protocols.sharding import Replicate as ReplicateSpec, Shard as ShardSpec
@@ -125,11 +124,7 @@ def workload(args, dims, device):
     counts = labels.ne(IGNORE_INDEX).sum(-1) + 1
     if args.mode == "time":
         counts = record["pre_shift_target_counts"]
-    batch = prepare_batch_metadata(
-        {"positions": positions, "pre_shift_target_counts": counts}, labels,
-        [SimpleNamespace(training=True, _num_mtp_heads=args.mtp_depth)],
-        positions=positions, token_mask=None,
-    )
+    batch = bench.replay_metadata(labels, counts, positions, args.mtp_depth)
     receipt.update(hidden_shape=list(hidden.shape), weight_shape=list(weight.shape),
                    main_target_count=int(labels.ne(IGNORE_INDEX).sum()),
                    target_digest=bench.sampled_digest(labels), mtp_weights=aux_weights)
@@ -243,7 +238,7 @@ def make_arm(args, parallelism, dims, device, data, optimized):
         with loss_parallel():
             if schedule is None:
                 for _ in range(MICROBATCHES):
-                    loss = criterion(tail(inputs), labels, batch_metadata=batch, document_aware_loss=True)
+                    loss = criterion(tail(inputs), labels, batch_metadata=batch)
                     loss.backward()
                     losses.append(loss.detach())
             else:
@@ -251,7 +246,7 @@ def make_arm(args, parallelism, dims, device, data, optimized):
                     arg_mbs=[(inputs,) if 0 in indices else ()] * MICROBATCHES,
                     kwarg_mbs=[{"batch_metadata": batch}] * MICROBATCHES,
                     target_mbs=[labels] * MICROBATCHES if tail is not None else None,
-                    losses=losses, loss_kwargs={"document_aware_loss": True}, return_outputs=False,
+                    losses=losses, return_outputs=False,
                 )
         return losses
 
@@ -362,7 +357,7 @@ def observe_activation(arm, args, stack):
         return wrapped
 
     stack.enter_context(patch.object(loss_module, "cuda_ce_tp", count(loss_module.cuda_ce_tp, "cuda_ce_tp")))
-    if args.mode == "verify" and args.backend == "tp" and args.pp == 1:
+    if getattr(args, "mode", None) == "verify" and args.backend == "tp" and args.pp == 1:
         from torch.multiprocessing.reductions import StorageWeakRef
 
         storage_ref = None
@@ -429,7 +424,7 @@ def observe_activation(arm, args, stack):
 
 
 def check_activation(arm, args, counts, optimized):
-    expected = MICROBATCHES * args.chunks * (args.mtp_depth + 1) if arm.head is not None and optimized else 0
+    expected = MICROBATCHES * args.chunks if arm.head is not None and optimized else 0
     assert counts["cuda_ce_tp"] == expected, counts
     if arm.head is not None and args.backend == "gfsdp2":
         assert (counts["gfsdp_direct_writes"] > 0) == optimized, counts
@@ -516,7 +511,8 @@ def compare_steps(baseline, candidate, baseline_tensors, candidate_tensors, args
 def measure(arm, args, device, optimized):
     def step():
         arm.train()
-        arm.optimizer.step()
+        if not args.head_only:
+            arm.optimizer.step()
 
     def reset():
         arm.optimizer.zero_grad(set_to_none=True)
@@ -544,6 +540,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--head-only", action="store_true", help="Time forward and backward without AdamW")
     args = parser.parse_args()
     if (args.route is not None) != (args.mode == "time"):
         parser.error("--route is required in time mode, which runs one variant per launch")

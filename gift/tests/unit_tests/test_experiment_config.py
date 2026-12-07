@@ -274,7 +274,7 @@ def test_null_clears_a_key_in_a_section_no_import_defined(tmp_path):
         lr_scheduler: {decay_ratio: null}          # base has the section: popped
         validator: {freq: null, steps: 3}          # base lacks it: must be dropped too
         parallelism:
-          context_parallel_load_balancer: null
+          context_parallel: {load_balancer: null}
         checkpoint: {keep: [1, null]}              # null inside a list is data
     """,
     )
@@ -294,18 +294,20 @@ def test_null_clears_a_key_in_a_section_no_import_defined(tmp_path):
 
 
 def test_null_for_an_optional_field_decodes_to_its_default():
-    """A `null` keeps the non-None default of an `X | None` field."""
+    """A cleared field decodes to its configured default."""
     from torchtitan.config.configs import ParallelismConfig, TrainingConfig
     from torchtitan.config.decode import decode
 
     cleared: list[ResetPath] = []
-    doc = deep_merge({}, {"context_parallel_load_balancer": None}, _missing=cleared)
-    assert doc == {} and cleared == [("context_parallel_load_balancer",)]
+    doc = deep_merge(
+        {}, {"context_parallel": {"load_balancer": None}}, _missing=cleared
+    )
+    assert doc == {} and cleared == [("context_parallel", "load_balancer")]
     assert (
         decode(
             ParallelismConfig, doc, path="parallelism"
-        ).context_parallel_load_balancer
-        == "headtail"
+        ).context_parallel.load_balancer
+        is None
     )
     doc = deep_merge({}, {"steps": None})
     assert decode(TrainingConfig, doc, path="training").steps == TrainingConfig().steps

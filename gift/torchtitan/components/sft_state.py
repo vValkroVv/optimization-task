@@ -50,11 +50,9 @@ def preserve_sft_validation_state(
         save_tensor(getattr(module, "swiglu_clip_counts", None))
         kinds = getattr(module, "_aux_loss_kinds", ())
         names = [
-            "pre_shift_target_counts",
             "final_hidden_z_loss_value",
             "router_z_loss_mask",
             "router_z_loss_group",
-            "_hidden_token_mask",
         ]
         if kinds:
             names += ["aux_loss_totals"]
