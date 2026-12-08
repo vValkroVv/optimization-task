@@ -1,5 +1,30 @@
 # CUDA CE and native GIFT LM-head comparison
 
+## GIFT main rebase on 8 December 2026
+
+GIFT MR !254 was rebased onto `4705dc420`. The new base prepares the token weights before CP partitioning and passes MTP logits as `[batch, sequence, heads, vocabulary]`. CUDA CE consumes those weights and logits in place. The TP loss retains the baseline MAX/SUM/SUM sequence per head. The TP backward releases each chunk’s consumed logits before the next projection. The GFSDP2 writer adds gradients into the backend’s FP32 slot until its scheduled reduction.
+
+The comparison uses the same rebased GIFT source with `loss.use_cuda_ce=false` and `true`. Direct weight-gradient writes use the default setting. All GPU checks ran on a single SR008 node with eight 80 GiB H100 GPUs, PyTorch `2.15.0.dev20260822+cu130` at `8b353065`, CUDA 13.0 and NCCL 2.30.7. Raw per-rank logs, scripts, rank JSON, native TensorBoard files and resolved configs are under `/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/`.
+
+The isolated-head results below use ten warmup calls and ten measured calls per arm. Each time is the median of the slowest rank at each call. Memory is the maximum GIFT peak over ranks and measured calls. The inputs use real token targets and seeded activations and weights with a 128,256-token vocabulary and sequence length 4,096. The pure TP comparisons omit DP and the optimizer step. For TP1, native FSDP2 runs one projection on eight shard ranks. GFSDP2 runs four microbatches on a PP2/DP4 schedule. The repeated 100B TP2 pair reversed the order and measured 351.1 ms and 225.0 ms.
+
+| Isolated head | Native CE, ms | CUDA CE, ms | Time saved | Native peak, GiB | CUDA peak, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100B, TP2, MTP1 | 351.5 | 225.2 | 35.9% | 10.70 | 9.47 |
+| 100B, TP4, MTP1 | 186.7 | 122.3 | 34.5% | 6.87 | 6.26 |
+| 100B, TP8, MTP1 | 108.0 | 89.8 | 16.9% | 5.18 | 5.09 |
+| 700B, TP2, MTP1 | 721.1 | 544.7 | 24.5% | 17.10 | 15.27 |
+| 700B, TP8, MTP10 | 984.4 | 746.7 | 24.1% | 17.88 | 13.94 |
+| 700B, TP1, FSDP2, MTP1 | 268.9 | 251.3 | 6.6% | 20.09 | 16.28 |
+| 700B, TP1, PP2/GFSDP2, MTP1 | 1317.7 | 908.1 | 31.1% | 21.36 | 15.38 |
+| 700B, TP1, FSDP2, MTP10 | 1264.1 | 1165.7 | 7.8% | 34.88 | 22.91 |
+
+Full Trainer checks used the cropped 100B preset with monitoring on every update and a smaller pipeline model. All eight monitored ranks emitted the expected top-20 IDs and modelling payload. Top-1/5/20, loss and all 52 main-head metric tags were checked against stock CE. The cold all-rank peaks were 52.04 → 50.89 GiB for FSDP2 and 63.57 → 63.57 GiB for GFSDP2. Full Trainer timings from the one-update runs include compilation. The paired warmed Trainer campaign was stopped at the owner’s time limit. The FSDP2 PP8 and GFSDP2 PP4/DP2 full Trainer pairs each completed an optimizer step. Stock GFSDP2 PP8/DP1 failed during DTensor RNG setup before reaching the loss.
+
+Pure TP2/4/8 and PP2/TP2 on both backends preserved the ordered c10d and NCCL traces. The packed-SFT CP2 test runs the real decoder batch preparation and compares loss, hidden gradients and weight gradients to a dense CP1 reference. A separate four-rank pretraining head comparison passed with sequence CP2, TP2 and MTP2. The CUDA operator also passed the 1,000,000-class comparison for one and three heads at softcap 0 and 30. The GFSDP2 direct writer accumulates into FP32. The native backward rounds each BF16 contribution before accumulating. At AdamW epsilon `1e-20`, one head coordinate round-tripped to zero on the ordinary path and retained a gradient of about `-7.73e-6` on the direct path. Independently reconstructed FP64 operands matched the direct slot to within `3.11e-8`. Fused AdamW reproduced each route’s own updated weights and moments exactly. Full-run convergence was outside this validation.
+
+[Head timing samples, revisions and validation commands](evidence/rebase-4705-head.json) · [Full Trainer measurements](evidence/rebase-4705-trainer.json) · [AdamW controls and reconstruction](evidence/rebase-4705-adamw.json)
+
 The three routes are GIFT CE compiled with Inductor, GIFT's consuming CUDA CE with native direct FP32 weight-gradient writes, and Kindulov's pinned Triton CE at `b983803337dfcc34fdd571b38aaf5e01df583bbe`. The two reference routes use the ordinary native GFSDP head. The Kindulov adapter calls the sum-reduced donor CE once per original row of each head, which lets it apply GIFT's distinct per-row normalization counts. The compiled baseline keeps the GIFT BF16 rounding boundary between softcap and CE.
 
 The primary matrix uses vocabulary 128,256 and sequence length 4,096. The 100B shape has local batch 2, width 4,096, and two or eight sequence chunks. The 700B shape has local batch 3, width 7,168, and eight chunks. Both include main and MTP1 losses. The 100B replay also includes its hidden z-loss. Caps 0 and 30 run in both scopes. Deterministic synthetic BF16 tensors and packed targets are the default. Supply `--fixtures DIR` to use recorded `100b.pt` and `700b.pt` inputs when available.

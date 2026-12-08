@@ -1,0 +1,262 @@
+{
+  "source_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+  "torch_version": "2.15.0.dev20260822+cu130",
+  "torch_revision": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+  "topology": {
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "world_size": 8,
+    "pp": 2,
+    "tp": 2,
+    "gfsdp2": 2
+  },
+  "workload": {
+    "batches": 4,
+    "microbatch_size": 1,
+    "chunks": 2,
+    "sequence_length": 24,
+    "vocab": 64,
+    "hidden": 64,
+    "mtp_depth": 10,
+    "softcap": 30.0,
+    "seed_by_dp_rank": [
+      4100,
+      4101
+    ],
+    "weight_seed": 472,
+    "execution_scale": 0.125,
+    "gradient_division": 1.0,
+    "dtypes": {
+      "operands": "bf16",
+      "gradient_reduction": "fp32"
+    },
+    "optimizer": {
+      "type": "fused AdamW",
+      "lr": 0.00022,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "eps": 1e-20,
+      "weight_decay": 2.2e-05
+    }
+  },
+  "reviewed_steps": [
+    2,
+    3
+  ],
+  "step_1_is_pipeline_shape_probe_warmup": true,
+  "route_comparisons": {
+    "default_repeat_vs_default": {
+      "max_abs": {
+        "loss": 0.0,
+        "dH": 0.0,
+        "gradients": 0.0,
+        "updates": 0.0,
+        "exp_avg": 0.0,
+        "exp_avg_sq": 0.0,
+        "weights": 0.0,
+        "optimizer_step": 0.0
+      }
+    },
+    "optimized_indirect_vs_default": {
+      "max_abs": {
+        "loss": 1.1920928955078125e-07,
+        "dH": 0.0,
+        "gradients": 0.0,
+        "updates": 0.0,
+        "exp_avg": 0.0,
+        "exp_avg_sq": 0.0,
+        "weights": 0.0,
+        "optimizer_step": 0.0
+      }
+    },
+    "optimized_direct_vs_default": {
+      "max_abs": {
+        "loss": 1.1920928955078125e-07,
+        "dH": 0.0,
+        "gradients": 0.0003606528043746948,
+        "updates": 0.0002199709415435791,
+        "exp_avg": 9.353086352348328e-05,
+        "exp_avg_sq": 1.4802906662225723e-05,
+        "weights": 0.0005190372467041016,
+        "optimizer_step": 0.0
+      }
+    }
+  },
+  "fp32_direct_check": {
+    "reference": "FP64 dot products of captured BF16 operands, with an FP32 rounding-error bound",
+    "max_local_slot_abs_error_against_fp64_all_steps": 3.101922629866749e-08,
+    "observed_sharded_dW_matches_reconstructed_fp32_DP_sums_exactly": true,
+    "reduce_scatter_segments_per_step": [
+      2
+    ],
+    "native_initial_dW_max_abs_error_against_bf16_chunk_oracle": 5.960464477539063e-08
+  },
+  "rank_4_index_286": [
+    {
+      "step": 1,
+      "index": 286,
+      "gap": 0.0002200007438659668,
+      "by_route": {
+        "default": {
+          "gradients": 0.0,
+          "updates": 0.0,
+          "exp_avg": 0.0,
+          "exp_avg_sq": 0.0
+        },
+        "optimized_direct": {
+          "gradients": -7.733353413641453e-06,
+          "updates": 0.0002200007438659668,
+          "exp_avg": -7.733355005257181e-07,
+          "exp_avg_sq": 2.99023869901327e-12
+        }
+      }
+    },
+    {
+      "step": 2,
+      "index": 286,
+      "gap": 0.0002199709415435791,
+      "by_route": {
+        "default": {
+          "gradients": 0.0,
+          "updates": 0.0,
+          "exp_avg": 0.0,
+          "exp_avg_sq": 0.0
+        },
+        "optimized_direct": {
+          "gradients": -7.659546099603176e-06,
+          "updates": 0.0002199709415435791,
+          "exp_avg": -1.4619566854889854e-06,
+          "exp_avg_sq": 5.774159796134715e-12
+        }
+      }
+    }
+  ],
+  "adam_fp64_recurrence_errors": {
+    "weight": 1.6516240652908465e-08,
+    "exp_avg": 2.5859916430448493e-09,
+    "exp_avg_sq": 2.795695350568672e-10
+  },
+  "receipts": {
+    "original_failure": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp/run.log",
+    "four_arm_controls": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp-adam-controls",
+    "updated_verifier": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp-adam-published",
+    "first_verifier_iteration": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp-adam-fixed",
+    "historical_same_state_reference": "runs/lm-head-ce-speedup/evidence/tp-adam-oracle-rank-4.json"
+  },
+  "reproduction": {
+    "working_directory": "/workspace-SR008.nfs2/vkropotin/optimization-task/gift",
+    "environment": {
+      "PYTHONPATH": "/workspace-SR008.nfs2/vkropotin/optimization-task/gift:/workspace-SR008.nfs2/vkropotin/optimization-task/gift/contrib/streaming:/workspace-SR008.nfs2/vkropotin/optimization-task/runs/lm-head-ce-speedup",
+      "TORCH_FR_BUFFER_SIZE": 10000,
+      "TORCH_EXTENSIONS_DIR": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/ext",
+      "TORCHINDUCTOR_CACHE_DIR": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/inductor",
+      "TRITON_CACHE_DIR": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/triton",
+      "CUDA_CACHE_PATH": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/nv",
+      "TMPDIR": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/tmp",
+      "OMP_NUM_THREADS": 1,
+      "PYTORCH_ALLOC_CONF": "expandable_segments:True"
+    },
+    "four_arm_controls": "flock -x /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/gpu.lock /opt/torchtitan-venv/bin/python -B -m torch.distributed.run --standalone --nproc-per-node=8 /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/adam_diagnostic.py --mode verify --backend gfsdp2 --tp 2 --pp 2 --mtp-depth 10 --out /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp-adam-controls",
+    "four_arm_summary": "/opt/torchtitan-venv/bin/python -B /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/analyze_adam_controls.py /workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp-adam-controls",
+    "updated_verifier": "flock -x .tmp/lm-ce-rebase-4705/gpu.lock bash .tmp/lm-ce-rebase-4705/run.sh pp2-gfsdp-adam-published verify gfsdp2 2 2 10",
+    "script_sha256": {
+      "adam_diagnostic.py": "37525f8111240e9667a2426d099d9899a31226d0f9345ac3c2445851828ff77e",
+      "analyze_adam_controls.py": "d83f551d1da4c41e61dad1a18961393b0fc6c6eaa6434f7c68c14964e67f0756",
+      "runs/lm-head-ce-speedup/tp_vocab.py": "23b583208dd5605d85ad29858ff99151b8eaf04743181ded2470496095f8007f"
+    }
+  },
+  "first_verifier_iteration": {
+    "exact_local_fused_AdamW_replay_passed_on_all_head_ranks": true,
+    "head_update_tolerance_fixed": true,
+    "head_moment_cross_route_tolerance_failures": [
+      {
+        "rank": 5,
+        "step": 3,
+        "index": 115,
+        "quantity": "exp_avg",
+        "baseline": 0.0006743165431544185,
+        "direct": 0.0006328920135274529,
+        "baseline_dW": 0.00250244140625,
+        "direct_dW": 0.0023177331313490868
+      },
+      {
+        "rank": 5,
+        "step": 3,
+        "index": 837,
+        "quantity": "exp_avg_sq",
+        "baseline": 1.9970886569353752e-05,
+        "direct": 1.924264506669715e-05,
+        "baseline_dW": 0.011835098266601562,
+        "direct_dW": 0.011578798294067383
+      },
+      {
+        "rank": 5,
+        "step": 3,
+        "index": 918,
+        "quantity": "exp_avg_sq",
+        "baseline": 1.5740639355499297e-05,
+        "direct": 1.5166884622885846e-05,
+        "baseline_dW": 0.010498046875,
+        "direct_dW": 0.010281966999173164
+      },
+      {
+        "rank": 7,
+        "step": 3,
+        "index": 977,
+        "quantity": "exp_avg_sq",
+        "baseline": 5.547125965676969e-06,
+        "direct": 5.823894298373489e-06,
+        "baseline_dW": -0.006256103515625,
+        "direct_dW": -0.006420241668820381
+      }
+    ]
+  },
+  "all_retained_cross_route_tolerances_pass_on_captured_tensors": true,
+  "published_verifier": {
+    "status": "pass",
+    "source_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+    "verified_ranks": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "head_ranks_exact_local_fused_AdamW_replay": [
+      4,
+      5,
+      6,
+      7
+    ],
+    "exact_replays": 16,
+    "ordered_c10d_and_NCCL_communications_equal": true,
+    "direct_writes_per_head_rank_per_verified_step": 8,
+    "max_abs_by_step": [
+      {
+        "loss": 1.1920928955078125e-07,
+        "dH": 0.0,
+        "gradients": 0.00034752488136291504,
+        "weights": 0.0004399716854095459,
+        "updates": 0.0002199709415435791,
+        "exp_avg": 6.385147571563721e-05,
+        "exp_avg_sq": 9.798910468816757e-06,
+        "optimizer_step": 0.0
+      },
+      {
+        "loss": 0.0,
+        "dH": 0.0,
+        "gradients": 0.0003606528043746948,
+        "weights": 0.0005190372467041016,
+        "updates": 0.00010714400559663773,
+        "exp_avg": 9.353086352348328e-05,
+        "exp_avg_sq": 1.4802906662225723e-05,
+        "optimizer_step": 0.0
+      }
+    ],
+    "receipt_directory": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/pp2-gfsdp-adam-published"
+  }
+}

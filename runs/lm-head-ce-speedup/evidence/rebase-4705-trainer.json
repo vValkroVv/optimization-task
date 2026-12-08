@@ -1,0 +1,3642 @@
+{
+  "schema_version": 1,
+  "created_utc_date": "2026-12-08",
+  "purpose": "GIFT Trainer evidence for CUDA CE off/on validation and a user-cancelled partial FSDP2-on pilot. Off/on means loss.use_cuda_ce=false/true, not monitoring disabled/enabled.",
+  "source": {
+    "gift_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+    "torch_version": "2.15.0.dev20260822+cu130",
+    "torch_commit": "8b353065ce260336c5fdfa74d754e8bd9b91b062"
+  },
+  "local_summaries": [
+    ".tmp/lm-ce-rebase-4705/trainer-pipeline-summary.json",
+    ".tmp/lm-ce-rebase-4705/trainer-monitored-summary.json",
+    ".tmp/lm-ce-rebase-4705/trainer-perf-cancelled-pilot.json"
+  ],
+  "input": {
+    "stream": "data-002",
+    "split": "train",
+    "path": "/workspace-SR008.nfs2/vkropotin/optimization-task/runs/production-data-abcd/artifacts/raw/data-002",
+    "tokenizer": "/home/jovyan/shares/SR008.nfs1/models_templates/dclm-7b-128k_digit_tokenizer_FIM",
+    "production_tokenizer": true,
+    "fim_rates": {
+      "vanilla_fim": 0,
+      "inline_fim": 0,
+      "multiline_fim": 0,
+      "syntax_aware_fim": 0
+    }
+  },
+  "measurement_scope": {
+    "world_size": 8,
+    "single_step": "first update, no warmup; diagnostic only and includes monitoring on crop cases",
+    "trainer_call": "monitored_probe.py perf_counter around Trainer.train_step; includes data fetch, forward/backward and optimizer, excludes model initialization",
+    "gift_time": "GIFT time/train_step interval metric; max across ranks; log_freq=1; not device-only",
+    "peak": "max across ranks of GIFT memory/train/total_peak_mem in GiB",
+    "loss": "PP non-loss stages may log negative placeholders; report only loss-owning ranks"
+  },
+  "tag_layout": {
+    "tags_per_rank": 52,
+    "groups": [
+      {
+        "prefix": "activations_",
+        "location": "lm_head_input.0",
+        "metrics": [
+          "amax",
+          "amean",
+          "l2norm",
+          "mean",
+          "std",
+          "rms",
+          "max",
+          "min",
+          "zero_ratio",
+          "finite_ratio",
+          "kurtosis",
+          "actabs_gt_1000",
+          "actrel_gt_100"
+        ]
+      },
+      {
+        "prefix": "activations_",
+        "location": "lm_head_output.0",
+        "metrics": [
+          "amax",
+          "amean",
+          "l2norm",
+          "mean",
+          "std",
+          "rms",
+          "max",
+          "min",
+          "zero_ratio",
+          "finite_ratio",
+          "kurtosis",
+          "actabs_gt_1000",
+          "actrel_gt_100"
+        ]
+      },
+      {
+        "prefix": "activations_gradients_",
+        "location": "lm_head_grad_input.0",
+        "metrics": [
+          "amax",
+          "amean",
+          "l2norm",
+          "mean",
+          "std",
+          "rms",
+          "max",
+          "min",
+          "zero_ratio",
+          "finite_ratio",
+          "kurtosis",
+          "actabs_gt_1000",
+          "actrel_gt_100"
+        ]
+      },
+      {
+        "prefix": "activations_gradients_",
+        "location": "lm_head_grad_output.0",
+        "metrics": [
+          "amax",
+          "amean",
+          "l2norm",
+          "mean",
+          "std",
+          "rms",
+          "max",
+          "min",
+          "zero_ratio",
+          "finite_ratio",
+          "kurtosis",
+          "actabs_gt_1000",
+          "actrel_gt_100"
+        ]
+      }
+    ],
+    "range_tuple_order": [
+      "value_min_across_ranks",
+      "value_max_across_ranks",
+      "rank_of_min",
+      "rank_of_max"
+    ],
+    "per_rank_bounds_order": "for each group: [observed min, observed max] for ranks 0\u20137"
+  },
+  "trainer_topologies": [
+    {
+      "topology": "debug PP4 \u00d7 DP-shard2 \u00d7 GFSDP2 (8 ranks)",
+      "resolved_settings": {
+        "model": {
+          "type": "gift_3_5",
+          "dim": 256,
+          "vocab_size": 128256,
+          "layer_recipe": [
+            {
+              "block": "gdn_dense",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 4
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 4
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 3
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            }
+          ],
+          "configured_transformer_layer_count": 15,
+          "model_parts": 8,
+          "mtp_layers": 1,
+          "softcap": 30.0
+        },
+        "training": {
+          "local_batch_size": 8,
+          "global_batch_size": -1,
+          "sequence_length": 4096,
+          "steps": 1,
+          "gradient_accumulation_steps": 1,
+          "parameter_dtype": "bfloat16",
+          "reduce_dtype": "float32",
+          "compile": false,
+          "activation_checkpoint": "selective"
+        },
+        "parallelism": {
+          "world_size": 8,
+          "pp": 4,
+          "dp_replicate": 1,
+          "dp_shard": 2,
+          "tp": 1,
+          "cp": 1,
+          "ep": 1,
+          "backend": "gfsdp2",
+          "schedule": "Interleaved1F1B",
+          "stages_per_rank": 2,
+          "microbatch": 1
+        },
+        "loss": {
+          "type": "mtp",
+          "num_chunks": 8,
+          "use_cuda_ce": false,
+          "cuda_ce_direct_dw": true,
+          "weights": [
+            0.3
+          ]
+        },
+        "stage_ownership_by_rank": [
+          {
+            "rank": 0,
+            "pp_rank": 0,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 0,
+                "fqns": [
+                  "tok_embeddings",
+                  "layers.0",
+                  "layers.1"
+                ]
+              },
+              {
+                "part": 1,
+                "fqns": [
+                  "layers.2",
+                  "layers.3"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 1,
+            "pp_rank": 0,
+            "data_parallel_rank": 1,
+            "parts": [
+              {
+                "part": 0,
+                "fqns": [
+                  "tok_embeddings",
+                  "layers.0",
+                  "layers.1"
+                ]
+              },
+              {
+                "part": 1,
+                "fqns": [
+                  "layers.2",
+                  "layers.3"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 2,
+            "pp_rank": 1,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 2,
+                "fqns": [
+                  "layers.4",
+                  "layers.5"
+                ]
+              },
+              {
+                "part": 3,
+                "fqns": [
+                  "layers.6",
+                  "layers.7"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 3,
+            "pp_rank": 1,
+            "data_parallel_rank": 1,
+            "parts": [
+              {
+                "part": 2,
+                "fqns": [
+                  "layers.4",
+                  "layers.5"
+                ]
+              },
+              {
+                "part": 3,
+                "fqns": [
+                  "layers.6",
+                  "layers.7"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 4,
+            "pp_rank": 2,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 4,
+                "fqns": [
+                  "layers.8",
+                  "layers.9"
+                ]
+              },
+              {
+                "part": 5,
+                "fqns": [
+                  "layers.10",
+                  "layers.11"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 5,
+            "pp_rank": 2,
+            "data_parallel_rank": 1,
+            "parts": [
+              {
+                "part": 4,
+                "fqns": [
+                  "layers.8",
+                  "layers.9"
+                ]
+              },
+              {
+                "part": 5,
+                "fqns": [
+                  "layers.10",
+                  "layers.11"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 6,
+            "pp_rank": 3,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 6,
+                "fqns": [
+                  "layers.12",
+                  "layers.13"
+                ]
+              },
+              {
+                "part": 7,
+                "fqns": [
+                  "layers.14",
+                  "norm",
+                  "lm_head",
+                  "mtp.layers.0"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 7,
+            "pp_rank": 3,
+            "data_parallel_rank": 1,
+            "parts": [
+              {
+                "part": 6,
+                "fqns": [
+                  "layers.12",
+                  "layers.13"
+                ]
+              },
+              {
+                "part": 7,
+                "fqns": [
+                  "layers.14",
+                  "norm",
+                  "lm_head",
+                  "mtp.layers.0"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "arms": {
+        "cuda_ce_off": {
+          "case_id": "trainer-v2-pp4-training-gfsdp2-off",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": false,
+          "lr": 0.0007999999797903001,
+          "valid_tokens": 65520.0,
+          "loss": {
+            "value": 15.293719291687012,
+            "loss_ranks": [
+              6,
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 2.229508876800537,
+            "min_rank": 0,
+            "max": 2.229508876800537,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 15027.555283624679,
+            "trainer_call_max_rank": 6,
+            "gift_time_train_step_max_s": 17.444787979125977,
+            "gift_time_max_rank": 5
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 8.8172607421875,
+            "max_rank": 6
+          },
+          "accuracy": null,
+          "activation_tag_count_by_rank": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0,
+            "6": 0,
+            "7": 0
+          },
+          "activation_tags_status": "not emitted by debug PP config (monitor sources empty)",
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 0.0003688335418701172
+            },
+            "max_abs_delta_over_52_activation_tags": null
+          }
+        },
+        "cuda_ce_on": {
+          "case_id": "trainer-v2-pp4-training-gfsdp2-on",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": true,
+          "lr": 0.0007999999797903001,
+          "valid_tokens": 65520.0,
+          "loss": {
+            "value": 15.293719291687012,
+            "loss_ranks": [
+              6,
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 2.2298777103424072,
+            "min_rank": 0,
+            "max": 2.2298777103424072,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 16952.94863404706,
+            "trainer_call_max_rank": 6,
+            "gift_time_train_step_max_s": 21.40817642211914,
+            "gift_time_max_rank": 0
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 8.5438232421875,
+            "max_rank": 6
+          },
+          "accuracy": null,
+          "path_calls_per_rank": {
+            "gfsdp2_dw": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              64,
+              64
+            ],
+            "plain_ce": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              64,
+              64
+            ]
+          },
+          "activation_tag_count_by_rank": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0,
+            "6": 0,
+            "7": 0
+          },
+          "activation_tags_status": "not emitted by debug PP config (monitor sources empty)",
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 0.0003688335418701172
+            },
+            "max_abs_delta_over_52_activation_tags": null
+          }
+        }
+      }
+    },
+    {
+      "topology": "debug PP8 \u00d7 FSDP2 (8 ranks)",
+      "resolved_settings": {
+        "model": {
+          "type": "gift_3_5",
+          "dim": 256,
+          "vocab_size": 128256,
+          "layer_recipe": [
+            {
+              "block": "gdn_dense",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 4
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 4
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 3
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            }
+          ],
+          "configured_transformer_layer_count": 15,
+          "model_parts": 16,
+          "mtp_layers": 1,
+          "softcap": 30.0
+        },
+        "training": {
+          "local_batch_size": 16,
+          "global_batch_size": -1,
+          "sequence_length": 4096,
+          "steps": 1,
+          "gradient_accumulation_steps": 1,
+          "parameter_dtype": "bfloat16",
+          "reduce_dtype": "float32",
+          "compile": false,
+          "activation_checkpoint": "selective"
+        },
+        "parallelism": {
+          "world_size": 8,
+          "pp": 8,
+          "dp_replicate": 1,
+          "dp_shard": 1,
+          "tp": 1,
+          "cp": 1,
+          "ep": 1,
+          "backend": "fsdp2",
+          "schedule": "Interleaved1F1B",
+          "stages_per_rank": 2,
+          "microbatch": 1
+        },
+        "loss": {
+          "type": "mtp",
+          "num_chunks": 8,
+          "use_cuda_ce": false,
+          "cuda_ce_direct_dw": true,
+          "weights": [
+            0.3
+          ]
+        },
+        "stage_ownership_by_rank": [
+          {
+            "rank": 0,
+            "pp_rank": 0,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 0,
+                "fqns": [
+                  "tok_embeddings",
+                  "layers.0"
+                ]
+              },
+              {
+                "part": 1,
+                "fqns": [
+                  "layers.1"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 1,
+            "pp_rank": 1,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 2,
+                "fqns": [
+                  "layers.2"
+                ]
+              },
+              {
+                "part": 3,
+                "fqns": [
+                  "layers.3"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 2,
+            "pp_rank": 2,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 4,
+                "fqns": [
+                  "layers.4"
+                ]
+              },
+              {
+                "part": 5,
+                "fqns": [
+                  "layers.5"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 3,
+            "pp_rank": 3,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 6,
+                "fqns": [
+                  "layers.6"
+                ]
+              },
+              {
+                "part": 7,
+                "fqns": [
+                  "layers.7"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 4,
+            "pp_rank": 4,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 8,
+                "fqns": [
+                  "layers.8"
+                ]
+              },
+              {
+                "part": 9,
+                "fqns": [
+                  "layers.9"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 5,
+            "pp_rank": 5,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 10,
+                "fqns": [
+                  "layers.10"
+                ]
+              },
+              {
+                "part": 11,
+                "fqns": [
+                  "layers.11"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 6,
+            "pp_rank": 6,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 12,
+                "fqns": [
+                  "layers.12"
+                ]
+              },
+              {
+                "part": 13,
+                "fqns": [
+                  "layers.13"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 7,
+            "pp_rank": 7,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 14,
+                "fqns": [
+                  "layers.14"
+                ]
+              },
+              {
+                "part": 15,
+                "fqns": [
+                  "norm",
+                  "lm_head",
+                  "mtp.layers.0"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "arms": {
+        "cuda_ce_off": {
+          "case_id": "trainer-v2-pp8-training-fsdp2-off",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": false,
+          "lr": 0.0007999999797903001,
+          "valid_tokens": 65520.0,
+          "loss": {
+            "value": 15.294220924377441,
+            "loss_ranks": [
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 1.7734965085983276,
+            "min_rank": 0,
+            "max": 1.7734965085983276,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 76709.74413212389,
+            "trainer_call_max_rank": 5,
+            "gift_time_train_step_max_s": 77.37300109863281,
+            "gift_time_max_rank": 7
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 7.2996826171875,
+            "max_rank": 7
+          },
+          "accuracy": null,
+          "activation_tag_count_by_rank": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0,
+            "6": 0,
+            "7": 0
+          },
+          "activation_tags_status": "not emitted by debug PP config (monitor sources empty)",
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 0.00041735172271728516
+            },
+            "max_abs_delta_over_52_activation_tags": null
+          }
+        },
+        "cuda_ce_on": {
+          "case_id": "trainer-v2-pp8-training-fsdp2-on",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": true,
+          "lr": 0.0007999999797903001,
+          "valid_tokens": 65520.0,
+          "loss": {
+            "value": 15.294220924377441,
+            "loss_ranks": [
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 1.7730791568756104,
+            "min_rank": 0,
+            "max": 1.7730791568756104,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 20139.15348611772,
+            "trainer_call_max_rank": 6,
+            "gift_time_train_step_max_s": 20.814891815185547,
+            "gift_time_max_rank": 4
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 6.6336669921875,
+            "max_rank": 7
+          },
+          "accuracy": null,
+          "path_calls_per_rank": {
+            "plain_ce": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              128
+            ]
+          },
+          "activation_tag_count_by_rank": {
+            "0": 0,
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0,
+            "6": 0,
+            "7": 0
+          },
+          "activation_tags_status": "not emitted by debug PP config (monitor sources empty)",
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 0.00041735172271728516
+            },
+            "max_abs_delta_over_52_activation_tags": null
+          }
+        }
+      }
+    },
+    {
+      "topology": "debug PP8 \u00d7 GFSDP2 baseline (8 ranks)",
+      "resolved_settings": {
+        "model": {
+          "type": "gift_3_5",
+          "dim": 256,
+          "vocab_size": 128256,
+          "layer_recipe": [
+            {
+              "block": "gdn_dense",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 4
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 4
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 3
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            }
+          ],
+          "configured_transformer_layer_count": 15,
+          "model_parts": 16,
+          "mtp_layers": 1,
+          "softcap": 30.0
+        },
+        "training": {
+          "local_batch_size": 16,
+          "global_batch_size": -1,
+          "sequence_length": 4096,
+          "steps": 1,
+          "gradient_accumulation_steps": null,
+          "parameter_dtype": "bfloat16",
+          "reduce_dtype": "float32",
+          "compile": false,
+          "activation_checkpoint": "selective"
+        },
+        "parallelism": {
+          "world_size": 8,
+          "pp": 8,
+          "dp_replicate": 1,
+          "dp_shard": 1,
+          "tp": 1,
+          "cp": 1,
+          "ep": 1,
+          "backend": "gfsdp2",
+          "schedule": "Interleaved1F1B",
+          "stages_per_rank": 2,
+          "microbatch": 1
+        },
+        "loss": {
+          "type": "mtp",
+          "num_chunks": 8,
+          "use_cuda_ce": false,
+          "cuda_ce_direct_dw": true,
+          "weights": [
+            0.3
+          ]
+        },
+        "stage_ownership_by_rank": [
+          {
+            "rank": 0,
+            "pp_rank": 0,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 0,
+                "fqns": [
+                  "tok_embeddings",
+                  "layers.0"
+                ]
+              },
+              {
+                "part": 1,
+                "fqns": [
+                  "layers.1"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 1,
+            "pp_rank": 1,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 2,
+                "fqns": [
+                  "layers.2"
+                ]
+              },
+              {
+                "part": 3,
+                "fqns": [
+                  "layers.3"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 2,
+            "pp_rank": 2,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 4,
+                "fqns": [
+                  "layers.4"
+                ]
+              },
+              {
+                "part": 5,
+                "fqns": [
+                  "layers.5"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 3,
+            "pp_rank": 3,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 6,
+                "fqns": [
+                  "layers.6"
+                ]
+              },
+              {
+                "part": 7,
+                "fqns": [
+                  "layers.7"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 4,
+            "pp_rank": 4,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 8,
+                "fqns": [
+                  "layers.8"
+                ]
+              },
+              {
+                "part": 9,
+                "fqns": [
+                  "layers.9"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 5,
+            "pp_rank": 5,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 10,
+                "fqns": [
+                  "layers.10"
+                ]
+              },
+              {
+                "part": 11,
+                "fqns": [
+                  "layers.11"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 6,
+            "pp_rank": 6,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 12,
+                "fqns": [
+                  "layers.12"
+                ]
+              },
+              {
+                "part": 13,
+                "fqns": [
+                  "layers.13"
+                ]
+              }
+            ]
+          },
+          {
+            "rank": 7,
+            "pp_rank": 7,
+            "data_parallel_rank": 0,
+            "parts": [
+              {
+                "part": 14,
+                "fqns": [
+                  "layers.14"
+                ]
+              },
+              {
+                "part": 15,
+                "fqns": [
+                  "norm",
+                  "lm_head",
+                  "mtp.layers.0"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "baseline": {
+        "case_id": "trainer-v2-pp8-training-gfsdp2-off",
+        "status": 1,
+        "completed_steps": [],
+        "failure_stage": "DTensor/model initialization before the first Trainer update (run owner identifies failure; local summary establishes status 1 and no emitted steps)",
+        "raw_receipt": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/trainer-v2-pp8-training-gfsdp2-off/run.log"
+      },
+      "distinction": "Full Trainer initialization failed. Separate PP8 schedule replay success below does not establish Trainer initialization."
+    },
+    {
+      "topology": "100B crop 8 layers; PP1, DP-shard8, EP8, FSDP2",
+      "resolved_settings": {
+        "model": {
+          "type": "gift_3_5",
+          "dim": 4096,
+          "vocab_size": 128256,
+          "layer_recipe": [
+            {
+              "block": "gdn_dense",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 2
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 3
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            }
+          ],
+          "configured_transformer_layer_count": 8,
+          "model_parts": 1,
+          "mtp_layers": 1,
+          "softcap": 30.0
+        },
+        "training": {
+          "local_batch_size": 2,
+          "global_batch_size": 512,
+          "sequence_length": 4096,
+          "steps": 1,
+          "gradient_accumulation_steps": 32,
+          "parameter_dtype": "bfloat16",
+          "reduce_dtype": "float32",
+          "compile": true,
+          "activation_checkpoint": "full"
+        },
+        "parallelism": {
+          "world_size": 8,
+          "pp": 1,
+          "dp_replicate": 1,
+          "dp_shard": 8,
+          "tp": 1,
+          "cp": 1,
+          "ep": 8,
+          "backend": "fsdp2",
+          "schedule": "1F1B",
+          "stages_per_rank": null,
+          "microbatch": 1
+        },
+        "loss": {
+          "type": "mtp",
+          "num_chunks": 8,
+          "use_cuda_ce": false,
+          "cuda_ce_direct_dw": true,
+          "weights": [
+            0.3
+          ]
+        },
+        "stage_ownership_by_rank": [
+          {
+            "rank": 0,
+            "pp_rank": 0,
+            "data_parallel_rank": 0,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 1,
+            "pp_rank": 0,
+            "data_parallel_rank": 1,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 2,
+            "pp_rank": 0,
+            "data_parallel_rank": 2,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 3,
+            "pp_rank": 0,
+            "data_parallel_rank": 3,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 4,
+            "pp_rank": 0,
+            "data_parallel_rank": 4,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 5,
+            "pp_rank": 0,
+            "data_parallel_rank": 5,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 6,
+            "pp_rank": 0,
+            "data_parallel_rank": 6,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 7,
+            "pp_rank": 0,
+            "data_parallel_rank": 7,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          }
+        ]
+      },
+      "arms": {
+        "cuda_ce_off": {
+          "case_id": "trainer-v2-monitored-fsdp2-off",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": false,
+          "lr": 5.100000066704524e-07,
+          "valid_tokens": 2096640.0,
+          "loss": {
+            "value": 15.388720512390137,
+            "loss_ranks": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 2.5680394172668457,
+            "min_rank": 0,
+            "max": 2.5680394172668457,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 273118.6631945893,
+            "trainer_call_max_rank": 2,
+            "gift_time_train_step_max_s": 274.6434326171875,
+            "gift_time_max_rank": 6
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 52.0418701171875,
+            "max_rank": 7
+          },
+          "accuracy": {
+            "token_accuracy/top1": 8.585165232943837e-06,
+            "token_accuracy/top5": 4.435668597579934e-05,
+            "token_accuracy/top20": 0.00015882555453572422
+          },
+          "activation_tag_count_by_rank": {
+            "0": 52,
+            "1": 52,
+            "2": 52,
+            "3": 52,
+            "4": 52,
+            "5": 52,
+            "6": 52,
+            "7": 52
+          },
+          "activation_tag_ranges": [
+            [
+              [
+                6.625,
+                6.625,
+                0,
+                0
+              ],
+              [
+                0.7979130148887634,
+                0.7979130148887634,
+                0,
+                0
+              ],
+              [
+                64.00078582763672,
+                64.00078582763672,
+                0,
+                0
+              ],
+              [
+                0.0012713633477687836,
+                0.0012713633477687836,
+                0,
+                0
+              ],
+              [
+                1.0000005960464478,
+                1.0000005960464478,
+                0,
+                0
+              ],
+              [
+                1.0000122785568237,
+                1.0000122785568237,
+                0,
+                0
+              ],
+              [
+                6.5,
+                6.5,
+                0,
+                0
+              ],
+              [
+                -6.625,
+                -6.625,
+                0,
+                0
+              ],
+              [
+                0.0006617346662096679,
+                0.0006617346662096679,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.999466896057129,
+                2.999466896057129,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                2.6875,
+                2.6875,
+                0,
+                0
+              ],
+              [
+                0.3064233064651489,
+                0.3064233064651489,
+                0,
+                0
+              ],
+              [
+                137.53778076171875,
+                137.53778076171875,
+                0,
+                0
+              ],
+              [
+                -4.2444047721801326e-05,
+                -4.2444047721801326e-05,
+                0,
+                0
+              ],
+              [
+                0.3840464651584625,
+                0.3840464651584625,
+                0,
+                0
+              ],
+              [
+                0.38404661417007446,
+                0.38404661417007446,
+                0,
+                0
+              ],
+              [
+                2.671875,
+                2.671875,
+                0,
+                0
+              ],
+              [
+                -2.6875,
+                -2.6875,
+                0,
+                0
+              ],
+              [
+                2.0057826510821997e-09,
+                2.0057826510821997e-09,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                3.000185966491699,
+                3.000185966491699,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                1.48327783389135e-09,
+                1.48327783389135e-09,
+                0,
+                0
+              ],
+              [
+                1.1898934104692671e-07,
+                1.1898934104692671e-07,
+                0,
+                0
+              ],
+              [
+                2.9655524997479477e-12,
+                2.9655524997479477e-12,
+                0,
+                0
+              ],
+              [
+                2.1112720460791934e-09,
+                2.1112720460791934e-09,
+                0,
+                0
+              ],
+              [
+                2.111275598792872e-09,
+                2.111275598792872e-09,
+                0,
+                0
+              ],
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                -1.7229467630386353e-08,
+                -1.7229467630386353e-08,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                1.0116701920637183e-10,
+                1.0116701920637183e-10,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                4.76837158203125e-07,
+                4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                4.83345481694375e-12,
+                4.83345481694375e-12,
+                0,
+                0
+              ],
+              [
+                3.100385868037847e-07,
+                3.100385868037847e-07,
+                0,
+                0
+              ],
+              [
+                -1.2068472492920068e-15,
+                -1.2068472492920068e-15,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                4.774847184307873e-11,
+                4.774847184307873e-11,
+                0,
+                0
+              ],
+              [
+                -4.76837158203125e-07,
+                -4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.031448786965484e-07,
+                2.031448786965484e-07,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                7.794051271048374e-06,
+                7.794051271048374e-06,
+                0,
+                0
+              ]
+            ]
+          ],
+          "activation_minmax_by_rank": [
+            [
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ]
+            ],
+            [
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ]
+            ],
+            [
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ]
+            ],
+            [
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ]
+            ]
+          ],
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 3.9577484130859375e-05,
+              "token_accuracy/top1": 0.0,
+              "token_accuracy/top5": 0.0,
+              "token_accuracy/top20": 0.0
+            },
+            "max_abs_delta_over_52_activation_tags": 4.692562527788824e-19
+          }
+        },
+        "cuda_ce_on": {
+          "case_id": "trainer-v2-monitored-fsdp2-on",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": true,
+          "lr": 5.100000066704524e-07,
+          "valid_tokens": 2096640.0,
+          "loss": {
+            "value": 15.388720512390137,
+            "loss_ranks": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 2.5680789947509766,
+            "min_rank": 0,
+            "max": 2.5680789947509766,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 175451.21788838878,
+            "trainer_call_max_rank": 0,
+            "gift_time_train_step_max_s": 177.02755737304688,
+            "gift_time_max_rank": 1
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 50.8934326171875,
+            "max_rank": 0
+          },
+          "accuracy": {
+            "token_accuracy/top1": 8.585165232943837e-06,
+            "token_accuracy/top5": 4.435668597579934e-05,
+            "token_accuracy/top20": 0.00015882555453572422
+          },
+          "path_calls_per_rank": {
+            "fsdp2_input_reuse": [
+              32,
+              32,
+              32,
+              32,
+              32,
+              32,
+              32,
+              32
+            ],
+            "modelling": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ],
+            "observed_ce": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ],
+            "top20": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ]
+          },
+          "activation_tag_count_by_rank": {
+            "0": 52,
+            "1": 52,
+            "2": 52,
+            "3": 52,
+            "4": 52,
+            "5": 52,
+            "6": 52,
+            "7": 52
+          },
+          "activation_tag_ranges": [
+            [
+              [
+                6.625,
+                6.625,
+                0,
+                0
+              ],
+              [
+                0.7979130148887634,
+                0.7979130148887634,
+                0,
+                0
+              ],
+              [
+                64.00078582763672,
+                64.00078582763672,
+                0,
+                0
+              ],
+              [
+                0.0012713633477687836,
+                0.0012713633477687836,
+                0,
+                0
+              ],
+              [
+                1.0000005960464478,
+                1.0000005960464478,
+                0,
+                0
+              ],
+              [
+                1.0000122785568237,
+                1.0000122785568237,
+                0,
+                0
+              ],
+              [
+                6.5,
+                6.5,
+                0,
+                0
+              ],
+              [
+                -6.625,
+                -6.625,
+                0,
+                0
+              ],
+              [
+                0.0006617346662096679,
+                0.0006617346662096679,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.999466896057129,
+                2.999466896057129,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                2.6875,
+                2.6875,
+                0,
+                0
+              ],
+              [
+                0.3064233064651489,
+                0.3064233064651489,
+                0,
+                0
+              ],
+              [
+                137.53778076171875,
+                137.53778076171875,
+                0,
+                0
+              ],
+              [
+                -4.2444047721801326e-05,
+                -4.2444047721801326e-05,
+                0,
+                0
+              ],
+              [
+                0.3840464651584625,
+                0.3840464651584625,
+                0,
+                0
+              ],
+              [
+                0.38404661417007446,
+                0.38404661417007446,
+                0,
+                0
+              ],
+              [
+                2.671875,
+                2.671875,
+                0,
+                0
+              ],
+              [
+                -2.6875,
+                -2.6875,
+                0,
+                0
+              ],
+              [
+                2.0057826510821997e-09,
+                2.0057826510821997e-09,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                3.000185966491699,
+                3.000185966491699,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                1.48327783389135e-09,
+                1.48327783389135e-09,
+                0,
+                0
+              ],
+              [
+                1.1898934104692671e-07,
+                1.1898934104692671e-07,
+                0,
+                0
+              ],
+              [
+                2.9655520660670787e-12,
+                2.9655520660670787e-12,
+                0,
+                0
+              ],
+              [
+                2.1112720460791934e-09,
+                2.1112720460791934e-09,
+                0,
+                0
+              ],
+              [
+                2.111275598792872e-09,
+                2.111275598792872e-09,
+                0,
+                0
+              ],
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                -1.7229467630386353e-08,
+                -1.7229467630386353e-08,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                1.0116701920637183e-10,
+                1.0116701920637183e-10,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                4.76837158203125e-07,
+                4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                4.833455250624619e-12,
+                4.833455250624619e-12,
+                0,
+                0
+              ],
+              [
+                3.100385868037847e-07,
+                3.100385868037847e-07,
+                0,
+                0
+              ],
+              [
+                -1.2063779930392279e-15,
+                -1.2063779930392279e-15,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                4.774847184307873e-11,
+                4.774847184307873e-11,
+                0,
+                0
+              ],
+              [
+                -4.76837158203125e-07,
+                -4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.031448786965484e-07,
+                2.031448786965484e-07,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                7.794051271048374e-06,
+                7.794051271048374e-06,
+                0,
+                0
+              ]
+            ]
+          ],
+          "activation_minmax_by_rank": [
+            [
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ],
+              [
+                -6.625,
+                6.5
+              ]
+            ],
+            [
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ],
+              [
+                -2.6875,
+                2.671875
+              ]
+            ],
+            [
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ]
+            ],
+            [
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                4.774847184307873e-11
+              ]
+            ]
+          ],
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 3.9577484130859375e-05,
+              "token_accuracy/top1": 0.0,
+              "token_accuracy/top5": 0.0,
+              "token_accuracy/top20": 0.0
+            },
+            "max_abs_delta_over_52_activation_tags": 4.692562527788824e-19
+          }
+        }
+      }
+    },
+    {
+      "topology": "100B crop 8 layers; PP1, DP-shard8, EP8, GFSDP2",
+      "resolved_settings": {
+        "model": {
+          "type": "gift_3_5",
+          "dim": 4096,
+          "vocab_size": 128256,
+          "layer_recipe": [
+            {
+              "block": "gdn_dense",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 2
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            },
+            {
+              "block": "gdn_moe",
+              "repeat": 3
+            },
+            {
+              "block": "mla_moe",
+              "repeat": 1
+            }
+          ],
+          "configured_transformer_layer_count": 8,
+          "model_parts": 1,
+          "mtp_layers": 1,
+          "softcap": 30.0
+        },
+        "training": {
+          "local_batch_size": 2,
+          "global_batch_size": 512,
+          "sequence_length": 4096,
+          "steps": 1,
+          "gradient_accumulation_steps": 32,
+          "parameter_dtype": "bfloat16",
+          "reduce_dtype": "float32",
+          "compile": true,
+          "activation_checkpoint": "full"
+        },
+        "parallelism": {
+          "world_size": 8,
+          "pp": 1,
+          "dp_replicate": 1,
+          "dp_shard": 8,
+          "tp": 1,
+          "cp": 1,
+          "ep": 8,
+          "backend": "gfsdp2",
+          "schedule": "1F1B",
+          "stages_per_rank": null,
+          "microbatch": 1
+        },
+        "loss": {
+          "type": "mtp",
+          "num_chunks": 8,
+          "use_cuda_ce": false,
+          "cuda_ce_direct_dw": true,
+          "weights": [
+            0.3
+          ]
+        },
+        "stage_ownership_by_rank": [
+          {
+            "rank": 0,
+            "pp_rank": 0,
+            "data_parallel_rank": 0,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 1,
+            "pp_rank": 0,
+            "data_parallel_rank": 1,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 2,
+            "pp_rank": 0,
+            "data_parallel_rank": 2,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 3,
+            "pp_rank": 0,
+            "data_parallel_rank": 3,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 4,
+            "pp_rank": 0,
+            "data_parallel_rank": 4,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 5,
+            "pp_rank": 0,
+            "data_parallel_rank": 5,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 6,
+            "pp_rank": 0,
+            "data_parallel_rank": 6,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          },
+          {
+            "rank": 7,
+            "pp_rank": 0,
+            "data_parallel_rank": 7,
+            "owns": "complete model graph (8 layers, norm, LM head, MTP); FSDP/EP parameters are sharded"
+          }
+        ]
+      },
+      "arms": {
+        "cuda_ce_off": {
+          "case_id": "trainer-v2-monitored-gfsdp2-off",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": false,
+          "lr": 5.100000066704524e-07,
+          "valid_tokens": 2096640.0,
+          "loss": {
+            "value": 15.375388145446777,
+            "loss_ranks": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 2.5002317428588867,
+            "min_rank": 0,
+            "max": 2.5002317428588867,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 191188.70694097131,
+            "trainer_call_max_rank": 0,
+            "gift_time_train_step_max_s": 197.24464416503906,
+            "gift_time_max_rank": 0
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 63.5711669921875,
+            "max_rank": 0
+          },
+          "accuracy": {
+            "token_accuracy/top1": 5.246489763521822e-06,
+            "token_accuracy/top5": 4.197191810817458e-05,
+            "token_accuracy/top20": 0.00017647283675614744
+          },
+          "activation_tag_count_by_rank": {
+            "0": 52,
+            "1": 52,
+            "2": 52,
+            "3": 52,
+            "4": 52,
+            "5": 52,
+            "6": 52,
+            "7": 52
+          },
+          "activation_tag_ranges": [
+            [
+              [
+                6.4375,
+                6.4375,
+                0,
+                0
+              ],
+              [
+                0.7979263067245483,
+                0.7979263067245483,
+                0,
+                0
+              ],
+              [
+                63.99980163574219,
+                63.99980163574219,
+                0,
+                0
+              ],
+              [
+                -0.0005385756958276033,
+                -0.0005385756958276033,
+                0,
+                0
+              ],
+              [
+                0.999985933303833,
+                0.999985933303833,
+                0,
+                0
+              ],
+              [
+                0.9999969005584717,
+                0.9999969005584717,
+                0,
+                0
+              ],
+              [
+                6.34375,
+                6.34375,
+                0,
+                0
+              ],
+              [
+                -6.4375,
+                -6.4375,
+                0,
+                0
+              ],
+              [
+                0.0006622601067647338,
+                0.0006622601067647338,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.9984333515167236,
+                2.9984333515167236,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                2.796875,
+                2.796875,
+                0,
+                0
+              ],
+              [
+                0.3063878118991852,
+                0.3063878118991852,
+                0,
+                0
+              ],
+              [
+                137.52220153808594,
+                137.52220153808594,
+                0,
+                0
+              ],
+              [
+                -3.5488587855070364e-06,
+                -3.5488587855070364e-06,
+                0,
+                0
+              ],
+              [
+                0.3840029835700989,
+                0.3840029835700989,
+                0,
+                0
+              ],
+              [
+                0.3840031325817108,
+                0.3840031325817108,
+                0,
+                0
+              ],
+              [
+                2.796875,
+                2.796875,
+                0,
+                0
+              ],
+              [
+                -2.65625,
+                -2.65625,
+                0,
+                0
+              ],
+              [
+                2.028089696182178e-09,
+                2.028089696182178e-09,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                3.0001800060272217,
+                3.0001800060272217,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                1.4832735040215539e-09,
+                1.4832735040215539e-09,
+                0,
+                0
+              ],
+              [
+                1.1898902840812298e-07,
+                1.1898902840812298e-07,
+                0,
+                0
+              ],
+              [
+                2.9555984396023582e-12,
+                2.9555984396023582e-12,
+                0,
+                0
+              ],
+              [
+                2.111266717008675e-09,
+                2.111266717008675e-09,
+                0,
+                0
+              ],
+              [
+                2.111270269722354e-09,
+                2.111270269722354e-09,
+                0,
+                0
+              ],
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                -1.7229467630386353e-08,
+                -1.7229467630386353e-08,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                1.0116647797264733e-10,
+                1.0116647797264733e-10,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                4.76837158203125e-07,
+                4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                4.833454383262881e-12,
+                4.833454383262881e-12,
+                0,
+                0
+              ],
+              [
+                3.100385868037847e-07,
+                3.100385868037847e-07,
+                0,
+                0
+              ],
+              [
+                -1.2074348783991645e-15,
+                -1.2074348783991645e-15,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                5.661604518536478e-11,
+                5.661604518536478e-11,
+                0,
+                0
+              ],
+              [
+                -4.76837158203125e-07,
+                -4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.031448786965484e-07,
+                2.031448786965484e-07,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                7.794051271048374e-06,
+                7.794051271048374e-06,
+                0,
+                0
+              ]
+            ]
+          ],
+          "activation_minmax_by_rank": [
+            [
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ]
+            ],
+            [
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ]
+            ],
+            [
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ]
+            ],
+            [
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ]
+            ]
+          ],
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 0.00014519691467285156,
+              "token_accuracy/top1": 0.0,
+              "token_accuracy/top5": 0.0,
+              "token_accuracy/top20": 0.0
+            },
+            "max_abs_delta_over_52_activation_tags": 4.693621318972892e-19
+          }
+        },
+        "cuda_ce_on": {
+          "case_id": "trainer-v2-monitored-gfsdp2-on",
+          "status": 0,
+          "completed_steps": [
+            1
+          ],
+          "cuda_ce_enabled": true,
+          "lr": 5.100000066704524e-07,
+          "valid_tokens": 2096640.0,
+          "loss": {
+            "value": 15.375388145446777,
+            "loss_ranks": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ]
+          },
+          "global_grad_norm_l2": {
+            "min": 2.5003769397735596,
+            "min_rank": 0,
+            "max": 2.5003769397735596,
+            "max_rank": 0
+          },
+          "timing": {
+            "trainer_call_max_ms": 170707.64898089692,
+            "trainer_call_max_rank": 2,
+            "gift_time_train_step_max_s": 176.91151428222656,
+            "gift_time_max_rank": 5
+          },
+          "peak_memory": {
+            "metric": "memory/train/total_peak_mem",
+            "max_gib": 63.5711669921875,
+            "max_rank": 0
+          },
+          "accuracy": {
+            "token_accuracy/top1": 5.246489763521822e-06,
+            "token_accuracy/top5": 4.197191810817458e-05,
+            "token_accuracy/top20": 0.00017647283675614744
+          },
+          "path_calls_per_rank": {
+            "gfsdp2_dw": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ],
+            "modelling": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ],
+            "observed_ce": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ],
+            "top20": [
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256,
+              256
+            ]
+          },
+          "activation_tag_count_by_rank": {
+            "0": 52,
+            "1": 52,
+            "2": 52,
+            "3": 52,
+            "4": 52,
+            "5": 52,
+            "6": 52,
+            "7": 52
+          },
+          "activation_tag_ranges": [
+            [
+              [
+                6.4375,
+                6.4375,
+                0,
+                0
+              ],
+              [
+                0.7979263067245483,
+                0.7979263067245483,
+                0,
+                0
+              ],
+              [
+                63.99980163574219,
+                63.99980163574219,
+                0,
+                0
+              ],
+              [
+                -0.0005385756958276033,
+                -0.0005385756958276033,
+                0,
+                0
+              ],
+              [
+                0.999985933303833,
+                0.999985933303833,
+                0,
+                0
+              ],
+              [
+                0.9999969005584717,
+                0.9999969005584717,
+                0,
+                0
+              ],
+              [
+                6.34375,
+                6.34375,
+                0,
+                0
+              ],
+              [
+                -6.4375,
+                -6.4375,
+                0,
+                0
+              ],
+              [
+                0.0006622601067647338,
+                0.0006622601067647338,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.9984333515167236,
+                2.9984333515167236,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                2.796875,
+                2.796875,
+                0,
+                0
+              ],
+              [
+                0.3063878118991852,
+                0.3063878118991852,
+                0,
+                0
+              ],
+              [
+                137.52220153808594,
+                137.52220153808594,
+                0,
+                0
+              ],
+              [
+                -3.5488587855070364e-06,
+                -3.5488587855070364e-06,
+                0,
+                0
+              ],
+              [
+                0.3840029835700989,
+                0.3840029835700989,
+                0,
+                0
+              ],
+              [
+                0.3840031325817108,
+                0.3840031325817108,
+                0,
+                0
+              ],
+              [
+                2.796875,
+                2.796875,
+                0,
+                0
+              ],
+              [
+                -2.65625,
+                -2.65625,
+                0,
+                0
+              ],
+              [
+                2.028089696182178e-09,
+                2.028089696182178e-09,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                3.0001800060272217,
+                3.0001800060272217,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                1.4832735040215539e-09,
+                1.4832735040215539e-09,
+                0,
+                0
+              ],
+              [
+                1.1898902840812298e-07,
+                1.1898902840812298e-07,
+                0,
+                0
+              ],
+              [
+                2.9555984396023582e-12,
+                2.9555984396023582e-12,
+                0,
+                0
+              ],
+              [
+                2.111266717008675e-09,
+                2.111266717008675e-09,
+                0,
+                0
+              ],
+              [
+                2.111270269722354e-09,
+                2.111270269722354e-09,
+                0,
+                0
+              ],
+              [
+                1.7462298274040222e-08,
+                1.7462298274040222e-08,
+                0,
+                0
+              ],
+              [
+                -1.7229467630386353e-08,
+                -1.7229467630386353e-08,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                1.0116647797264733e-10,
+                1.0116647797264733e-10,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ]
+            ],
+            [
+              [
+                4.76837158203125e-07,
+                4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                4.83345481694375e-12,
+                4.83345481694375e-12,
+                0,
+                0
+              ],
+              [
+                3.100385868037847e-07,
+                3.100385868037847e-07,
+                0,
+                0
+              ],
+              [
+                -1.2069655162672672e-15,
+                -1.2069655162672672e-15,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                9.83031656076605e-10,
+                9.83031656076605e-10,
+                0,
+                0
+              ],
+              [
+                5.661604518536478e-11,
+                5.661604518536478e-11,
+                0,
+                0
+              ],
+              [
+                -4.76837158203125e-07,
+                -4.76837158203125e-07,
+                0,
+                0
+              ],
+              [
+                0.0003662109375,
+                0.0003662109375,
+                0,
+                0
+              ],
+              [
+                1.0,
+                1.0,
+                0,
+                0
+              ],
+              [
+                2.031448786965484e-07,
+                2.031448786965484e-07,
+                0,
+                0
+              ],
+              [
+                0.0,
+                0.0,
+                0,
+                0
+              ],
+              [
+                7.794051271048374e-06,
+                7.794051271048374e-06,
+                0,
+                0
+              ]
+            ]
+          ],
+          "activation_minmax_by_rank": [
+            [
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ],
+              [
+                -6.4375,
+                6.34375
+              ]
+            ],
+            [
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ],
+              [
+                -2.65625,
+                2.796875
+              ]
+            ],
+            [
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ],
+              [
+                -1.7229467630386353e-08,
+                1.7462298274040222e-08
+              ]
+            ],
+            [
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ],
+              [
+                -4.76837158203125e-07,
+                5.661604518536478e-11
+              ]
+            ]
+          ],
+          "off_on_comparison": {
+            "resolved_configs_match_except_cuda_ce": true,
+            "max_abs_delta": {
+              "loss/train/total": 0.0,
+              "l2_norm/grad/global": 0.00014519691467285156,
+              "token_accuracy/top1": 0.0,
+              "token_accuracy/top5": 0.0,
+              "token_accuracy/top20": 0.0
+            },
+            "max_abs_delta_over_52_activation_tags": 4.693621318972892e-19
+          }
+        }
+      }
+    }
+  ],
+  "pp8_schedule_replay": {
+    "case": "pp-retry/pp8-gfsdp2",
+    "status": 0,
+    "rank_count": 8,
+    "rank_passes": 8,
+    "max_abs_errors": {
+      "loss": 0.0,
+      "hidden_gradients": 2.9802322387695312e-08,
+      "parameter_gradients": 3.667687997221947e-05
+    },
+    "head_rank7_candidate_path": {
+      "cuda_ce_tp": 0,
+      "gfsdp_direct_writes": 32,
+      "native_head_rs": 0,
+      "native_head_packs": 0,
+      "native_head_reused": 0,
+      "cuda_ce": 32,
+      "cuda_ce_caps": [
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.0
+      ]
+    },
+    "scope": "isolated PP8 schedule/head replay; validates replay loss, gradients and route, not full Trainer or DTensor initialization",
+    "tracked_summary": "runs/lm-head-ce-speedup/evidence/pp-replay-summary.jsonl",
+    "raw_receipt": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-head-pp8-validation/pp-retry/pp8-gfsdp2"
+  },
+  "cancelled_warmed_pilot": {
+    "case_id": "trainer-perf-monitored-fsdp2-on",
+    "status": 1,
+    "termination": "user-requested TERM",
+    "completed_steps_all_ranks": [],
+    "planned_warmup_steps": [
+      1,
+      2,
+      3
+    ],
+    "planned_measured_steps": [
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "measured_window_reached": false,
+    "step_series": [],
+    "interpretation": "Steps 1\u20132 are startup and unpaired, not warmed measurements. No warmed comparison or speed conclusion; other arms cancelled before launch.",
+    "raw_receipt": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts/trainer-perf-monitored-fsdp2-on"
+  },
+  "reproduction": {
+    "nfs_root": "/workspace-SR008.nfs2/vkropotin/optimization-task",
+    "tracked_probe": "runs/lm-head-ce-speedup/monitored_probe.py",
+    "tracked_configs": [
+      "runs/lm-head-ce-speedup/evidence/pp4_training.yaml",
+      "runs/lm-head-ce-speedup/evidence/pp8_training.yaml",
+      "runs/lm-head-ce-speedup/evidence/monitored.yaml"
+    ],
+    "sha256": {
+      "monitored_probe.py": "8ff098bb909ef5f7c9098a9262651ebb8f2b8127edb1fa05536638224cc2f86f",
+      "evidence/pp4_training.yaml": "7aa4e8e58a3b3097976a8fa7c4ed5ce5fd4d34c3e500583c1d8917c1597befd9",
+      "evidence/pp8_training.yaml": "93b7eca08a9220f629568a1547ed8289f6f80bd05f841f9c8b8523df99cf6b4c",
+      "evidence/monitored.yaml": "3d632bd00f0ce3a6ddf7bbda18d7905ccbce8438b7912db439e5433ac5324930",
+      "pp_replay.py": "e24e4101586a16a8666d235c1fd586b0506fe31581d460d08f9a73fbc5687946"
+    },
+    "temp_config_copies_match_tracked": true,
+    "runner": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/run-trainer.sh",
+    "raw_receipts_root": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts",
+    "one_step_command": "flock -x .tmp/lm-ce-rebase-4705/gpu.lock bash .tmp/lm-ce-rebase-4705/run-trainer.sh <case-id> <pp4_training|pp8_training|monitored> <fsdp2|gfsdp2> <false|true> --training.steps=1",
+    "pilot_command": "TRAINER_TIMEOUT=45m flock -x gpu.lock bash trainer-performance.sh pilot",
+    "replay_command": "bash runs/lm-head-ce-speedup/run_pp.sh retry pp8-gfsdp2"
+  },
+  "notes": [
+    "Resolved debug PP configs contain 15 Transformer layers; PP8 maps them into 16 model parts including embeddings and final norm/head/MTP. Crop Trainer resolves to 8 layers.",
+    "Debug PP configs do not emit token accuracy or 52 activation tags; monitored crop cases do.",
+    "User-cancelled pilot did not reach measured steps 4\u20138."
+  ]
+}

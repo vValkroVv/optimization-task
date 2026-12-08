@@ -1,9 +1,8 @@
 # LM-head CUDA CE integration review
 
-Last updated on 7 December 2026. This log covers GIFT [!254 at `eef663e43`](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/eef663e43) and [!217 at `6d310ff2d`](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/6d310ff2d). Both descend from `a1cf6bf8d`. The three-way comparison found 11 conflict regions in `torchtitan/components/loss.py`. The H100 image uses PyTorch `2.15.0.dev20260822+cu130` at `8b353065`. Local CPU/Gloo checks used PyTorch 2.14.1 at `5c488690`. [Image pin](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/blob/eef663e43/gift_docker/pyproject.toml#L70) · [Earlier isolated controls](lm-head-mtp.md#full-isolated-head-on-eight-h100s) · [Hook design options](#hook-design-options)
+On 8 December 2026 the LM-head branch was rebased onto GIFT `4705dc420`, which includes context parallelism. The rebased loss consumes the target branch’s prepared per-token weights and explicit MTP head axis. The GPU measurements and remaining limitations are in the [rebase validation record](../../runs/lm-head-ce-speedup/README.md#gift-main-rebase-on-8-december-2026).
 
-The current GIFT MR head is `fd0bc3163`. The task snapshot at `068fd1455`
-matches its tracked source files. [Current GIFT source](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/fd0bc3163) · [Current validation results](../../runs/lm-head-ce-speedup/README.md#vocabulary-sharded-cuda-ce)
+The 7 December analysis covered GIFT [!254 at `eef663e43`](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/eef663e43) and [!217 at `6d310ff2d`](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/tree/6d310ff2d). Both descended from `a1cf6bf8d`. The three-way comparison found 11 conflict regions in `torchtitan/components/loss.py`. The H100 image uses PyTorch `2.15.0.dev20260822+cu130` at `8b353065`. Local CPU/Gloo checks used PyTorch 2.14.1 at `5c488690`. [Image pin](https://gitlab.ai.cloud.ru/gigallms/torchtitan/-/blob/eef663e43/gift_docker/pyproject.toml#L70) · [Earlier isolated controls](lm-head-mtp.md#full-isolated-head-on-eight-h100s) · [Hook design options](#hook-design-options)
 
 ## LM-head monitoring experiment
 

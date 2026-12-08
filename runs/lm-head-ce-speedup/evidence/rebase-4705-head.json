@@ -1,0 +1,760 @@
+{
+  "hardware": "SR008, 8 \u00d7 NVIDIA H100 80 GB",
+  "checks": {
+    "cp2-tp2": {
+      "exit_code": 1,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "scope": "Supported-config rejection before model execution: GIFT main requires TP1 for all-to-all CP and for SFT data. The separate packed CP2 MTP2 case passed with TP1."
+    },
+    "integrations": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "pytest": {
+        "failed": 0,
+        "passed": 7,
+        "skipped": 0
+      }
+    },
+    "native-kernel": {
+      "exit_code": 0,
+      "task_revision": "929c6ef8aef7e365bbccaf16fc46b9a3575f7f38",
+      "pytest": {
+        "failed": 0,
+        "passed": 20,
+        "skipped": 0
+      }
+    },
+    "pp2-fsdp": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 8,
+      "passed_ranks": 8,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 1.1920928955078125e-07,
+        "dH": 0.0,
+        "gradients": 0.0,
+        "weights": 0.0,
+        "updates": 0.0,
+        "exp_avg": 0.0,
+        "exp_avg_sq": 0.0,
+        "optimizer_step": 0.0
+      }
+    },
+    "pp2-gfsdp": {
+      "exit_code": 1,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 8,
+      "passed_ranks": 5,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 0.0,
+        "dH": 0.0,
+        "gradients": 0.0003313422203063965,
+        "weights": 2.826005220413208e-05,
+        "updates": 2.0695384591817856e-05,
+        "exp_avg": 8.487328886985779e-05,
+        "exp_avg_sq": 1.4802906662225723e-05,
+        "optimizer_step": 0.0
+      },
+      "scope": "Initial AdamW cross-route threshold failed for near-zero gradient coordinates. See rebase-4705-adamw.json and pp2-gfsdp-adam-published."
+    },
+    "pp2-gfsdp-adam-controls": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 8,
+      "scope": "Four independent arms and FP64 operand oracle, see rebase-4705-adamw.json."
+    },
+    "pp2-gfsdp-adam-fixed": {
+      "exit_code": 1,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 8,
+      "passed_ranks": 6,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 1.1920928955078125e-07,
+        "dH": 0.0,
+        "gradients": 0.0003313422203063965,
+        "weights": 0.0005190372467041016,
+        "updates": 0.0002199709415435791,
+        "exp_avg": 8.487328886985779e-05,
+        "exp_avg_sq": 1.4802906662225723e-05,
+        "optimizer_step": 0.0
+      },
+      "scope": "Intermediate verifier still compared moments from different input gradients across routes. Superseded by pp2-gfsdp-adam-published."
+    },
+    "pp2-gfsdp-adam-published": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "passed_ranks": 8,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 1.1920928955078125e-07,
+        "dH": 0.0,
+        "gradients": 0.0003606528043746948,
+        "weights": 0.0005190372467041016,
+        "updates": 0.0002199709415435791,
+        "exp_avg": 9.353086352348328e-05,
+        "exp_avg_sq": 1.4802906662225723e-05,
+        "optimizer_step": 0.0
+      }
+    },
+    "pp8-fsdp": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 8,
+      "passed_ranks": 8
+    },
+    "pp8-gfsdp": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 8,
+      "passed_ranks": 8,
+      "scope": "Schedule replay with degree-one GFSDP wrapping tested under the documented RNG-metadata fixture. Stock Trainer results are separate."
+    },
+    "prepared-cp2-tp2": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "scope": "Pretraining sequence CP2 x TP2, MTP2, four ranks, 3 x 16 tokens, uneven target counts and a softcap of 30. The consuming path ran on all ranks and matched the stock CP2 x TP2 loss and gradients. Against dense CP1 TP1 the maximum absolute error was 0.0001220703125 in dH and 0.001220703125 in dW. Exact runner in cp_tp_prepared.py in the raw receipt directory's parent workspace."
+    },
+    "pretrain-cp2-tp2": {
+      "exit_code": 1,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "scope": "Initial standalone fixture omitted required pre_shift_target_counts. The corrected prepared-cp2-tp2 receipt exercises the same production code."
+    },
+    "tp2": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 2,
+      "passed_ranks": 2,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 0.0,
+        "dH": 0.0,
+        "gradients": 3.0517578125e-05,
+        "weights": 7.450580596923828e-09,
+        "updates": 7.450580596923828e-09,
+        "exp_avg": 3.0528753995895386e-06,
+        "exp_avg_sq": 2.0704464986920357e-07,
+        "optimizer_step": 0.0
+      }
+    },
+    "tp4": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 4,
+      "passed_ranks": 4,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 4.76837158203125e-07,
+        "dH": 7.62939453125e-06,
+        "gradients": 0.0001220703125,
+        "weights": 5.401670932769775e-07,
+        "updates": 5.401670932769775e-07,
+        "exp_avg": 1.2207310646772385e-05,
+        "exp_avg_sq": 3.1218223739415407e-07,
+        "optimizer_step": 0.0
+      }
+    },
+    "tp8": {
+      "exit_code": 0,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "ranks": 8,
+      "passed_ranks": 8,
+      "matching_c10d_and_nccl_all_ranks_after_warmup": true,
+      "max_abs_over_reported_ranks_and_steps": {
+        "loss": 0.0,
+        "dH": 1.9073486328125e-06,
+        "gradients": 3.0517578125e-05,
+        "weights": 2.4796463549137115e-08,
+        "updates": 2.4796463549137115e-08,
+        "exp_avg": 3.0528753995895386e-06,
+        "exp_avg_sq": 2.0704464986920357e-07,
+        "optimizer_step": 0.0
+      }
+    },
+    "unit": {
+      "exit_code": 1,
+      "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
+      "pytest": {
+        "failed": 1,
+        "passed": 149,
+        "skipped": 1
+      },
+      "scope": "Intermediate callback unit failure fixed and rerun in unit-final."
+    },
+    "unit-final": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "pytest": {
+        "failed": 0,
+        "passed": 152,
+        "skipped": 1
+      }
+    },
+    "vocab-million": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "scope": "H100 operator parity against native CE with 1,000,000 vocabulary classes, per-token weights, 1 or 3 heads and softcap 0 or 30; the sequence length is 7."
+    }
+  },
+  "benchmarks": {
+    "s-700b-fsdp2-mtp1-default": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        262.083,
+        264.783,
+        278.323,
+        267.806,
+        265.671,
+        271.761,
+        276.242,
+        268.598,
+        269.414,
+        269.269
+      ],
+      "median_wall_ms": 268.933,
+      "peak_gib": 20.0907,
+      "allocated_gib": 13.3,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 0,
+        "direct_head_dw_calls": 0
+      }
+    },
+    "s-700b-fsdp2-mtp1-optimized": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        250.017,
+        247.69,
+        266.563,
+        253.899,
+        248.786,
+        249.592,
+        261.462,
+        254.653,
+        250.594,
+        251.942
+      ],
+      "median_wall_ms": 251.268,
+      "peak_gib": 16.2821,
+      "allocated_gib": 12.2381,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 8,
+        "direct_head_dw_calls": 0
+      }
+    },
+    "s-700b-fsdp2-mtp10-default": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        1259.557,
+        1251.002,
+        1265.844,
+        1269.791,
+        1259.304,
+        1262.7,
+        1263.425,
+        1264.79,
+        1269.509,
+        1266.14
+      ],
+      "median_wall_ms": 1264.108,
+      "peak_gib": 34.8798,
+      "allocated_gib": 30.8399,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 0,
+        "direct_head_dw_calls": 0
+      }
+    },
+    "s-700b-fsdp2-mtp10-optimized": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        1160.553,
+        1166.078,
+        1165.758,
+        1161.754,
+        1172.437,
+        1165.682,
+        1164.304,
+        1167.7,
+        1165.348,
+        1166.465
+      ],
+      "median_wall_ms": 1165.72,
+      "peak_gib": 22.9052,
+      "allocated_gib": 18.8647,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 8,
+        "direct_head_dw_calls": 0
+      }
+    },
+    "s-700b-gfsdp2-pp-mtp1-default": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        1303.101,
+        1308.514,
+        1318.141,
+        1321.18,
+        1318.489,
+        1311.057,
+        1306.557,
+        1318.478,
+        1321.558,
+        1317.33
+      ],
+      "median_wall_ms": 1317.736,
+      "peak_gib": 21.3563,
+      "allocated_gib": 17.2768,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 0,
+        "direct_head_dw_calls": 0
+      }
+    },
+    "s-700b-gfsdp2-pp-mtp1-optimized": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        887.103,
+        913.801,
+        907.686,
+        911.113,
+        911.088,
+        912.34,
+        908.585,
+        905.799,
+        907.135,
+        906.023
+      ],
+      "median_wall_ms": 908.136,
+      "peak_gib": 15.3798,
+      "allocated_gib": 12.5904,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 32,
+        "direct_head_dw_calls": 32
+      }
+    },
+    "t-100b-tp2-mtp1-default-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 2,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        351.269,
+        351.329,
+        351.304,
+        351.416,
+        351.536,
+        352.045,
+        351.783,
+        351.421,
+        351.573,
+        351.783
+      ],
+      "median_wall_ms": 351.478,
+      "peak_gib": 10.6962,
+      "allocated_gib": 5.7313,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 0,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp2-mtp1-default-r2": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 2,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        350.794,
+        350.95,
+        350.934,
+        351.201,
+        351.091,
+        351.005,
+        351.064,
+        351.557,
+        351.539,
+        351.603
+      ],
+      "median_wall_ms": 351.077,
+      "peak_gib": 10.6962,
+      "allocated_gib": 5.7313,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 0,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp2-mtp1-optimized-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 2,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        221.221,
+        222.999,
+        229.981,
+        238.688,
+        225.121,
+        221.368,
+        225.302,
+        235.792,
+        227.434,
+        224.056
+      ],
+      "median_wall_ms": 225.212,
+      "peak_gib": 9.4657,
+      "allocated_gib": 5.7314,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 32,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp2-mtp1-optimized-r2": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 2,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        221.492,
+        221.435,
+        227.048,
+        237.276,
+        225.685,
+        223.133,
+        224.228,
+        235.615,
+        228.88,
+        223.968
+      ],
+      "median_wall_ms": 224.957,
+      "peak_gib": 9.4657,
+      "allocated_gib": 5.7314,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 32,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp4-mtp1-default-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 4,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        186.557,
+        186.599,
+        186.875,
+        186.657,
+        186.543,
+        186.684,
+        186.685,
+        186.663,
+        186.725,
+        186.707
+      ],
+      "median_wall_ms": 186.673,
+      "peak_gib": 6.868,
+      "allocated_gib": 3.1627,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 0,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp4-mtp1-optimized-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 4,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        121.928,
+        121.092,
+        120.697,
+        120.842,
+        122.293,
+        123.58,
+        133.104,
+        124.675,
+        122.332,
+        122.854
+      ],
+      "median_wall_ms": 122.312,
+      "peak_gib": 6.2626,
+      "allocated_gib": 3.1628,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 32,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp8-mtp1-default-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        106.308,
+        110.185,
+        107.012,
+        107.03,
+        107.041,
+        109.024,
+        110.302,
+        109.306,
+        107.671,
+        108.278
+      ],
+      "median_wall_ms": 107.975,
+      "peak_gib": 5.1844,
+      "allocated_gib": 1.8784,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 0,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-100b-tp8-mtp1-optimized-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        93.471,
+        122.661,
+        94.365,
+        89.719,
+        89.045,
+        89.53,
+        89.306,
+        89.49,
+        89.825,
+        90.745
+      ],
+      "median_wall_ms": 89.772,
+      "peak_gib": 5.0868,
+      "allocated_gib": 1.8785,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 32,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-700b-tp2-mtp1-default-r1": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 2,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        723.857,
+        720.882,
+        721.648,
+        718.658,
+        724.434,
+        729.258,
+        721.269,
+        717.866,
+        718.787,
+        719.99
+      ],
+      "median_wall_ms": 721.075,
+      "peak_gib": 17.1024,
+      "allocated_gib": 10.3865,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 0,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-700b-tp2-mtp1-optimized-r1": {
+      "exit_code": 0,
+      "task_revision": "0574492091f7a45063ccc8f91a1058baee93bc9b",
+      "ranks": 2,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        556.513,
+        532.378,
+        550.323,
+        535.637,
+        548.668,
+        535.67,
+        544.781,
+        536.077,
+        544.521,
+        547.015
+      ],
+      "median_wall_ms": 544.651,
+      "peak_gib": 15.2665,
+      "allocated_gib": 10.3866,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 32,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-700b-tp8-mtp10-default-r1": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        984.086,
+        983.054,
+        984.332,
+        984.942,
+        983.171,
+        984.379,
+        984.463,
+        984.828,
+        985.699,
+        983.84
+      ],
+      "median_wall_ms": 984.356,
+      "peak_gib": 17.8837,
+      "allocated_gib": 12.5389,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 0,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    },
+    "t-700b-tp8-mtp10-optimized-r1": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        749.632,
+        749.768,
+        741.597,
+        747.975,
+        745.555,
+        746.477,
+        745.412,
+        748.371,
+        744.878,
+        746.999
+      ],
+      "median_wall_ms": 746.738,
+      "peak_gib": 13.9364,
+      "allocated_gib": 10.38,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_tp": 32,
+        "gfsdp_direct_writes": 0,
+        "native_head_rs": 0,
+        "native_head_packs": 0,
+        "native_head_reused": 0
+      }
+    }
+  },
+  "torch": "2.15.0.dev20260822+cu130",
+  "torch_revision": "8b353065ce260336c5fdfa74d754e8bd9b91b062",
+  "nccl": [
+    2,
+    30,
+    7
+  ],
+  "cuda": "13.0",
+  "source": {
+    "gift": "1cde790bd3e2a4667a97aea3ac593e21113ee672",
+    "gift_main": "4705dc4209bba37d38ce16b068b5d67d9ad38b3f",
+    "task_gift_snapshot": "0574492091f7a45063ccc8f91a1058baee93bc9b"
+  },
+  "workload": {
+    "vocab": 128256,
+    "sequence_length": 4096,
+    "chunks": 8,
+    "softcap": 30,
+    "100b": {
+      "row_batch": 2,
+      "width": 4096
+    },
+    "700b": {
+      "row_batch": 3,
+      "width": 7168
+    },
+    "inputs": "Recorded data-002 token IDs, positions and targets, deterministic seeded activations and weights. The paired TP/sharding replays use document-aware MTP targets. The two arms use identical inputs.",
+    "timing": "Median of per-sample slowest-rank synchronized wall time after ten warmup calls. Peak memory is the maximum GIFT total peak GiB across all ranks and all ten measured calls. Time-mode TP invokes 4 microbatches without a data-parallel group of size >1 or an AdamW step. FSDP2 TP1 invokes 1 projection on 8 shard ranks. GFSDP2 TP1 uses PP2, DP4, 4 microbatches. Verification uses AdamW independently of head-only timing.",
+    "raw_root": "/workspace-SR008.nfs2/vkropotin/optimization-task/.tmp/lm-ce-rebase-4705/receipts",
+    "launcher": "From the task root, source /etc/profile.d/wm.sh. Use /opt/torchtitan-venv/bin/python -m torch.distributed.run --standalone --nproc-per-node=N and PYTHONPATH=gift:gift/contrib/streaming.",
+    "pure_tp_args": "runs/lm-head-ce-speedup/tp_vocab.py --mode time --backend tp --tp N --mtp-depth D --route {default,optimized} --model {100b,700b} --head-only --warmup 10 --samples 10 --out DIR",
+    "sharded_args": "runs/lm-head-ce-speedup/sharded_head.py --backend {fsdp2,gfsdp2-pp} --route {default,optimized} --model 700b --mtp-depth D --fixtures runs/head-frontier-nov/shape-matrix-1125/inputs --warmup 10 --samples 10 --out DIR",
+    "check_args": "Run 4 ranks with --module pytest -q tests/integration_tests/test_lm_head_sharding_gpu.py. For TP/PP, use tp_vocab.py --mode verify --backend <tp|fsdp2|gfsdp2> --tp N --pp P --mtp-depth D --out DIR and TORCH_FR_BUFFER_SIZE=10000. Use pp_replay.py --pp 8 --wrapper <native|gfsdp2> --fixture runs/head-frontier-nov/shape-matrix-1125/inputs/100b.pt --output DIR on 8 ranks."
+  }
+}
