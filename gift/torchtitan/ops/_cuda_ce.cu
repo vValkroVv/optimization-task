@@ -285,6 +285,8 @@ struct CEChunk {
 
 using OptionalTensor = std::optional<at::Tensor>;
 
+#include "_cuda_ce_selected.cuh"
+
 template <bool observed>
 std::tuple<OptionalTensor, OptionalTensor, OptionalTensor> cuda_ce_consume_impl(
     const at::Tensor& logits, const at::Tensor& labels, const at::Tensor& gradient_scales,
@@ -453,6 +455,11 @@ TORCH_LIBRARY_FRAGMENT(torchtitan, m) {
     m.def("cuda_ce_tp_consume(Tensor(a!) logits, Tensor labels, Tensor gradient_scales, "
           "Tensor maxima, Tensor sumexp, float cap, int vocab_start, int global_vocab, int head=0) -> Tensor");
     m.def("bf16_modelling_stats(Tensor tensor, bool raw_stats=False) -> Tensor");
+    m.def("cuda_selected_logprobs_forward(Tensor logits, Tensor labels, bool compute_entropy, "
+          "bool save_stats) -> (Tensor, Tensor?, Tensor?)");
+    m.def("cuda_selected_logprobs_backward(Tensor logits, Tensor labels, Tensor row_stats, "
+          "Tensor grad_scores) -> Tensor");
+    m.def("cuda_ce_consume_fp32(Tensor(a!) logits, Tensor labels, Tensor gradient_scales) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(torchtitan, CUDA, m) {
@@ -461,4 +468,7 @@ TORCH_LIBRARY_IMPL(torchtitan, CUDA, m) {
     m.impl("cuda_ce_tp_row_stat", &cuda_ce_tp_row_stat);
     m.impl("cuda_ce_tp_consume", &cuda_ce_tp_consume);
     m.impl("bf16_modelling_stats", &bf16_modelling_stats);
+    m.impl("cuda_selected_logprobs_forward", &cuda_selected_logprobs_forward);
+    m.impl("cuda_selected_logprobs_backward", &cuda_selected_logprobs_backward);
+    m.impl("cuda_ce_consume_fp32", &cuda_ce_consume_fp32);
 }

@@ -55,6 +55,87 @@ def _fake_cuda_ce(logits, labels, gradient_scales, cap):
     return logits.new_empty(labels.shape, dtype=torch.float32)
 
 
+def _selected_logprobs_supported(logits, labels, logits_dims, logits_dtypes):
+    return (
+        logits.is_cuda
+        and not isinstance(logits, DTensor)
+        and not isinstance(labels, DTensor)
+        and labels.device == logits.device
+        and labels.dtype == torch.int64
+        and logits.ndim in logits_dims
+        and logits.dtype in logits_dtypes
+        and labels.shape == logits.shape[:-1]
+        and logits.shape[-1] > 0
+        and (logits.ndim == 3 or logits.shape[2] > 0)
+        and labels.numel() <= 2**31 - 1
+        and logits.is_contiguous()
+        and labels.is_contiguous()
+        and torch.cuda.get_device_capability(logits.device)[0] >= 9
+    )
+
+
+def cuda_selected_logprobs_supported(
+    logits: torch.Tensor, labels: torch.Tensor
+) -> bool:
+    """Check that local post-softcap logits can use CUDA selected logprobs."""
+    return _selected_logprobs_supported(
+        logits, labels, (3,), (torch.float32, torch.bfloat16)
+    )
+
+
+def cuda_ce_fp32_supported(
+    logits: torch.Tensor, labels: torch.Tensor, gradient_scales: torch.Tensor
+) -> bool:
+    """Check CUDA FP32 CE metadata before borrowing a logits allocation."""
+    return (
+        _selected_logprobs_supported(logits, labels, (3, 4), (torch.float32,))
+        and not isinstance(gradient_scales, DTensor)
+        and gradient_scales.device == logits.device
+        and gradient_scales.dtype == torch.float32
+        and gradient_scales.shape == labels.shape
+        and gradient_scales.is_contiguous()
+        and not gradient_scales.requires_grad
+    )
+
+
+def _fake_selected_logprobs_forward(logits, labels, compute_entropy, save_stats):
+    return (
+        logits.new_empty(labels.shape, dtype=torch.float32),
+        logits.new_empty(labels.shape, dtype=torch.float32) if compute_entropy else None,
+        logits.new_empty((labels.numel(), 2), dtype=torch.float32) if save_stats else None,
+    )
+
+
+def _fake_selected_logprobs_backward(logits, labels, row_stats, grad_scores):
+    return torch.empty_like(logits)
+
+
+def _selected_logprobs_setup_context(ctx, inputs, output):
+    logits, labels, _, _ = inputs
+    scores, entropy, row_stats = output
+    ctx.set_materialize_grads(False)
+    nondifferentiable = [scores if row_stats is None else row_stats]
+    if entropy is not None:
+        nondifferentiable.append(entropy)
+    ctx.mark_non_differentiable(*nondifferentiable)
+    if row_stats is not None:
+        ctx.save_for_backward(logits, labels, row_stats)
+
+
+def _selected_logprobs_backward(ctx, grad_scores, _grad_entropy, _grad_row_stats):
+    if grad_scores is None:
+        return None, None, None, None
+    logits, labels, row_stats = ctx.saved_tensors
+    grad_logits = torch.ops.torchtitan.cuda_selected_logprobs_backward(
+        logits, labels, row_stats, grad_scores.contiguous()
+    )
+    return grad_logits, None, None, None
+
+
+def _fake_cuda_ce_fp32(logits, labels, gradient_scales):
+    return logits.new_empty(labels.shape, dtype=torch.float32)
+
+
 def _fake_cuda_ce_observed(
     logits,
     labels,
@@ -124,6 +205,21 @@ def prepare_cuda_ce() -> None:
         torch.library.register_fake(
             "torchtitan::bf16_modelling_stats", _fake_bf16_modelling_stats
         )
+        torch.library.register_fake(
+            "torchtitan::cuda_selected_logprobs_forward", _fake_selected_logprobs_forward
+        )
+        torch.library.register_fake(
+            "torchtitan::cuda_selected_logprobs_backward",
+            _fake_selected_logprobs_backward,
+        )
+        torch.library.register_autograd(
+            "torchtitan::cuda_selected_logprobs_forward",
+            _selected_logprobs_backward,
+            setup_context=_selected_logprobs_setup_context,
+        )
+        torch.library.register_fake(
+            "torchtitan::cuda_ce_consume_fp32", _fake_cuda_ce_fp32
+        )
         _loaded = True
 
 
@@ -143,6 +239,34 @@ def cuda_ce(
     """
     prepare_cuda_ce()
     return torch.ops.torchtitan.cuda_ce_consume(logits, labels, gradient_scales, cap)
+
+
+def cuda_selected_logprobs(
+    logits: torch.Tensor, labels: torch.Tensor, *, compute_entropy: bool = False
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Score selected labels from local FP32 or BF16 post-softcap logits.
+
+    Both outputs are FP32. An ignored label produces zero logprob and zero
+    logprob gradient. Entropy is detached and describes the entire vocabulary
+    distribution, including at positions whose labels are ignored.
+    """
+    prepare_cuda_ce()
+    scores, entropy, _row_stats = torch.ops.torchtitan.cuda_selected_logprobs_forward(
+        logits, labels, compute_entropy, torch.is_grad_enabled() and logits.requires_grad
+    )
+    return scores, entropy
+
+
+def cuda_ce_fp32(
+    logits: torch.Tensor, labels: torch.Tensor, gradient_scales: torch.Tensor
+) -> torch.Tensor:
+    """Compute FP32 token CE and overwrite detached logits with scaled dLogits.
+
+    The input is the published FP32 logits, including any caller-applied
+    softcap. Scales match the labels for both [B, S, V] and [B, S, H, V].
+    """
+    prepare_cuda_ce()
+    return torch.ops.torchtitan.cuda_ce_consume_fp32(logits, labels, gradient_scales)
 
 
 def _reduce_tp_rows(
