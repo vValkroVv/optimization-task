@@ -52,6 +52,7 @@ class Unembedding(Linear):
             raise ValueError(f"logit_softcap must be >= 0, got {config.logit_softcap}.")
         super().__init__(config)
         self.logit_softcap = config.logit_softcap
+        self.output_in_fp32 = config.output_in_fp32
 
     # The argument must stay named ``input``: the lm_head ShardingConfig keys its
     # in_src / in_dst placements on that name (decoder_blocks/sharding.py).
@@ -62,5 +63,15 @@ class Unembedding(Linear):
         raw_logits: bool = False,
         direct_head_dw: "DirectHeadDw | None" = None,
     ) -> torch.Tensor:
-        logits = super().forward(input, direct_head_dw=direct_head_dw)
+        if self.output_in_fp32:
+            if direct_head_dw is not None:
+                raise ValueError("Direct LM-head dW requires output_in_fp32=False")
+            with torch.autocast(device_type=input.device.type, enabled=False):
+                logits = torch.nn.functional.linear(
+                    input.float(),
+                    self.weight.float(),
+                    self.bias.float() if self.bias is not None else None,
+                )
+        else:
+            logits = super().forward(input, direct_head_dw=direct_head_dw)
         return logits if raw_logits else apply_softcap(logits, self.logit_softcap)

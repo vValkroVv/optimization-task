@@ -45,6 +45,12 @@ def structural_dump(obj, *, semantic_types: bool = False):
                 del fields["use_cuda_ce"]
             if fields.get("cuda_ce_direct_dw") is True:
                 del fields["cuda_ce_direct_dw"]
+        if (
+            semantic_types
+            and identity == "linear:unembedding"
+            and fields.get("output_in_fp32") is False
+        ):
+            del fields["output_in_fp32"]
         return {
             type_key: identity,
             **fields,

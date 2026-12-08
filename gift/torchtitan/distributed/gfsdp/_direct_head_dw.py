@@ -319,6 +319,7 @@ def select_direct_head_dw(
     if (
         not isinstance(head, GFSDPModule)
         or head_type not in (Linear, Unembedding)
+        or getattr(head, "output_in_fp32", False)
         or getattr(head, "bias", None) is not None
         or head._compiled_call_impl is not None
         or not head.training

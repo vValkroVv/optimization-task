@@ -39,6 +39,8 @@ from torchtitan.distributed.fsdp import (
 )
 from torchtitan.ops.cuda_ce import (
     cuda_ce,
+    cuda_ce_fp32,
+    cuda_ce_fp32_supported,
     cuda_ce_supported,
     cuda_ce_tp,
     prepare_cuda_ce,
@@ -759,6 +761,7 @@ class ChunkedCELoss(CrossEntropyLoss):
         label_chunks = torch.chunk(labels, num_chunks, dim=1)
 
         optimize_head = self._use_cuda_ce and requires_grad and not shape_probe
+        fp32_head = getattr(lm_head, "output_in_fp32", False)
         vocab_parallel = optimize_head and _head_uses_vocab_parallel(lm_head)
         # Disjoint FP32 slices would only widen values that are already BF16.
         buffer_dtype = (
@@ -789,7 +792,8 @@ class ChunkedCELoss(CrossEntropyLoss):
         if (
             optimize_head
             and hidden_states.is_cuda
-            and hidden_states.dtype == torch.bfloat16
+            and (hidden_states.dtype == torch.bfloat16 or fp32_head)
+            and not (fp32_head and vocab_parallel)
             and (vocab_parallel or not isinstance(hidden_states, DTensor))
             and not self._cuda_ce_has_vocab_z_loss
             and type(labels) is torch.Tensor
@@ -814,7 +818,8 @@ class ChunkedCELoss(CrossEntropyLoss):
                     if head_type is wrapper_types.get(stock_type):
                         head_type = stock_type
                         break
-            if head_type is Unembedding:
+            # FP32 CE reads public logits. Autograd owns the softcap derivative.
+            if head_type is Unembedding and not fp32_head:
                 assert isinstance(lm_head, Unembedding)
                 softcap = lm_head.logit_softcap
             fp32 = torch.finfo(torch.float32)
@@ -855,6 +860,9 @@ class ChunkedCELoss(CrossEntropyLoss):
                         )
                     ),
                 )
+                if fp32_head and observation is not None and observation.active:
+                    # The stock observers own these logits until backward.
+                    compatible, observation = False, None
                 if compatible:
                     prepare_cuda_ce()
                     ce_scales = self._ce_gradient_scales(
@@ -1015,7 +1023,7 @@ class ChunkedCELoss(CrossEntropyLoss):
                         if (
                             scale_chunk is not None
                             and logits.requires_grad
-                            and logits._base is None
+                            and (logits._base is None or fp32_head)
                             and logits.shape[-1] == lm_head.out_features
                         ):
                             if vocab_parallel and isinstance(logits, DTensor):
@@ -1025,6 +1033,13 @@ class ChunkedCELoss(CrossEntropyLoss):
                                 if result is not None:
                                     dlogits, token_losses = result
                                     del result
+                            elif fp32_head and cuda_ce_fp32_supported(
+                                logits, label_chunk, scale_chunk
+                            ):
+                                dlogits = logits.detach()
+                                token_losses = cuda_ce_fp32(
+                                    dlogits, label_chunk, scale_chunk
+                                )
                             elif cuda_ce_supported(logits, label_chunk, scale_chunk):
                                 dlogits = logits.detach()
                                 token_losses = consume(

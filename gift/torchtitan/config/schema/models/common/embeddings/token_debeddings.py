@@ -11,8 +11,9 @@ class UnembeddingConfig(LinearConfig):
         "torchtitan.models.common.embeddings.token_debeddings:Unembedding"
     )
 
-    # 0.0 disables the cap (bitwise-identical to a plain Linear).
+    # 0.0 disables the cap.
     logit_softcap: float = 0.0
+    output_in_fp32: bool = False
 
     def __post_init__(self) -> None:
         LinearConfig.__post_init__(self)

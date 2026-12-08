@@ -54,6 +54,9 @@ from torchtitan.experiments.rl.actors.trainer import PolicyTrainer
 from torchtitan.experiments.rl.batcher import Batcher
 from torchtitan.experiments.rl.loss import RLLoss
 from torchtitan.experiments.rl.observability import metrics as m
+from torchtitan.experiments.rl.observability.metrics.actor import (
+    aggregate_forward_backward_metrics,
+)
 from torchtitan.experiments.rl.types import Completion, Episode, Trajectory
 from torchtitan.observability import structured_logger as sl
 
@@ -725,25 +728,19 @@ class RLTrainer(Configurable):
                     packing_metrics,
                 ) = self.batcher.batch(episodes, dp_degree=self.trainer_dp_degree)
 
-            # Aggregate metrics across gradient-accumulation microbatches.
-            # "/mean" and "/frac" metrics are pre-normalized by
-            # num_global_valid_tokens, so summing reconstructs the global
-            # value.  "/max" metrics take the max across microbatches.
-            fwd_bwd_metrics: dict[str, float] = {}
+            microbatch_metrics = []
             for microbatch in microbatches:
                 with sl.log_trace_span("trainer_forward_backward_call"):
-                    mb_metrics = self._get_rank_0_value(
-                        self.trainer.forward_backward.call(
-                            microbatch, num_global_valid_tokens
-                        ).get()
+                    microbatch_metrics.append(
+                        self._get_rank_0_value(
+                            self.trainer.forward_backward.call(
+                                microbatch, num_global_valid_tokens
+                            ).get()
+                        )
                     )
-                    for k, v in mb_metrics.items():
-                        if k not in fwd_bwd_metrics:
-                            fwd_bwd_metrics[k] = v
-                        elif k.endswith("/max"):
-                            fwd_bwd_metrics[k] = max(fwd_bwd_metrics[k], v)
-                        elif k.endswith(("/mean", "/frac")):
-                            fwd_bwd_metrics[k] += v
+            fwd_bwd_metrics = aggregate_forward_backward_metrics(
+                microbatch_metrics, num_global_valid_tokens=num_global_valid_tokens
+            )
             with sl.log_trace_span("trainer_optim_step_call"):
                 optim_output = self._get_rank_0_value(
                     self.trainer.optim_step.call().get()

@@ -417,6 +417,14 @@ linear configuration fields, including `bias` and `param_init`. The default
 initialization role remains `lm_head`. GIFT4 requires an explicit unembedding
 head with a positive `logit_softcap` and plain (not zero-centered) norms.
 
+Set `output_in_fp32: true` on an unembedding head to cast the materialized
+hidden states, weight, and optional bias to FP32 before projection. The logits
+and optional softcap output stay in FP32. The option defaults to `false`.
+For Qwen3 experiments that use the default linear head, select it with
+`model.config.lm_head: {type: unembedding, output_in_fp32: true}`. This keeps
+weight tying and the checkpoint parameter names. The head uses the configured
+PyTorch FP32 matmul precision.
+
 **Component settings.** A block's fields are its sublayers' component configs
 (`attention:` a `GQAttentionConfig`, `MLAConfig`, `GatedDeltaNetConfig`, ...,
 `moe:` a `MoEConfig`), written without the widths the owner supplies (`dim`,

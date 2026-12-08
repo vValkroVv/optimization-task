@@ -330,6 +330,22 @@ def test_plain_unembedding_projects_raw_logits_through_module_call():
     assert select_direct_head_dw(head, [inputs]) is None
 
 
+def test_fp32_head_cannot_select_direct_dw(monkeypatch):
+    config = Unembedding.Config(in_features=2, out_features=3, output_in_fp32=True)
+
+    class ShardedHead(GFSDPModule, Unembedding):
+        _gfsdp_orig_cls = Unembedding
+
+        def _get_fsdp_state(self):
+            pytest.fail("The FP32 head must skip GFSDP direct dW before reading state")
+
+    head = config.build()
+    head.__class__ = ShardedHead
+    inputs = torch.ones((1, 1, 2), dtype=torch.bfloat16, requires_grad=True)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    assert select_direct_head_dw(head, [inputs]) is None
+
+
 def test_direct_projection_rejects_replacing_pre_hooks():
     head = Unembedding(Unembedding.Config(in_features=2, out_features=3))
     state = GFSDPState()

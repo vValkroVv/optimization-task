@@ -101,8 +101,12 @@ def cuda_ce_fp32_supported(
 def _fake_selected_logprobs_forward(logits, labels, compute_entropy, save_stats):
     return (
         logits.new_empty(labels.shape, dtype=torch.float32),
-        logits.new_empty(labels.shape, dtype=torch.float32) if compute_entropy else None,
-        logits.new_empty((labels.numel(), 2), dtype=torch.float32) if save_stats else None,
+        logits.new_empty(labels.shape, dtype=torch.float32)
+        if compute_entropy
+        else None,
+        logits.new_empty((labels.numel(), 2), dtype=torch.float32)
+        if save_stats
+        else None,
     )
 
 
@@ -206,7 +210,8 @@ def prepare_cuda_ce() -> None:
             "torchtitan::bf16_modelling_stats", _fake_bf16_modelling_stats
         )
         torch.library.register_fake(
-            "torchtitan::cuda_selected_logprobs_forward", _fake_selected_logprobs_forward
+            "torchtitan::cuda_selected_logprobs_forward",
+            _fake_selected_logprobs_forward,
         )
         torch.library.register_fake(
             "torchtitan::cuda_selected_logprobs_backward",
@@ -252,7 +257,10 @@ def cuda_selected_logprobs(
     """
     prepare_cuda_ce()
     scores, entropy, _row_stats = torch.ops.torchtitan.cuda_selected_logprobs_forward(
-        logits, labels, compute_entropy, torch.is_grad_enabled() and logits.requires_grad
+        logits,
+        labels,
+        compute_entropy,
+        torch.is_grad_enabled() and logits.requires_grad,
     )
     return scores, entropy
 

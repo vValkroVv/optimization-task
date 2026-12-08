@@ -35,6 +35,8 @@ class PolicyTrainerConfig(Configurable.Config):
     comm: CommConfig = field(default_factory=CommConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
     loss: RLLossConfig
+    compute_entropy: bool = False
+    """Log the mean policy entropy over response tokens as actor/entropy."""
     ac_config: ActivationCheckpointConfig = field(
         default_factory=lambda: ActivationCheckpointConfig(mode="none")
     )

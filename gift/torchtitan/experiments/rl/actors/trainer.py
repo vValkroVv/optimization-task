@@ -12,12 +12,10 @@ from typing import Any, TypeAlias
 import torch
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.distributed_c10d as c10d
-import torch.nn.functional as F
 import torchstore as ts
 from monarch.actor import Actor, current_rank, endpoint
 from torchtitan.config.schema.experiments.rl.actors.trainer import PolicyTrainerConfig
 from torchtitan.distributed.backends import build_sharding_backend
-from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config import (
     CompileConfig,
     Configurable,
@@ -25,6 +23,11 @@ from torchtitan.config import (
 from torchtitan.tools.utils import TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelDims, utils as dist_utils
 from torchtitan.distributed.utils import set_batch_invariance
+from torchtitan.experiments.rl.observability.metrics.actor import (
+    ACTOR_ENTROPY_METRIC,
+    sum_response_entropy,
+)
+from torchtitan.experiments.rl.scoring import compute_token_scores
 from torchtitan.experiments.rl.types import OptimStepOutput, TrainingBatch
 from torchtitan.models.common.attention import create_varlen_metadata_for_document
 from torchtitan.components.batch import row_loss_weights
@@ -38,28 +41,11 @@ from torchtitan.protocols.batch import BatchMetadata, HiddenZWeights
 logger = logging.getLogger(__name__)
 
 
-@sl.log_trace_span("compute_logprobs")
 def compute_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Compute per-position logprobs from logits and pre-shifted labels.
-
-    ``labels`` is pre-shifted per episode in the batcher
-    (``labels[i] = raw_token_ids[i+1]``), matching the pre-training
-    dataloader convention.  No internal shift is needed.
-    Output shape matches input: ``[batch, seq_len]``.
-    """
-    from torch.distributed.tensor import DTensor
-
-    if isinstance(logits, DTensor):
-        # TODO: pass `grad_placements=[Replicate(), ...]` to make the autograd
-        # contract explicit (see .claude/rules/distributed.md).
-        logits = logits.to_local()
-    B, S, V = logits.shape
-    return -F.cross_entropy(
-        logits.float().reshape(B * S, V),
-        labels.reshape(B * S),
-        reduction="none",
-        ignore_index=IGNORE_INDEX,
-    ).reshape(B, S)
+    """Compute selected logprobs from logits and pre-shifted labels."""
+    with sl.log_trace_span("compute_logprobs"):
+        logprobs, _ = compute_token_scores(logits, labels)
+    return logprobs
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,9 +304,9 @@ class PolicyTrainer(Actor, Configurable):
         """Reduce forward/backward metrics across the loss mesh.
 
         Args:
-            sum_reduced_metrics: Per-rank shares to be SUM-reduced. Each
-                value must be pre-normalized so that summing across ranks
-                reconstructs the global metric.
+            sum_reduced_metrics: Per-rank shares to be SUM-reduced. The
+                entropy numerator is normalized by the controller after
+                aggregation across microbatches.
             max_reduced_metrics: Per-rank values to be MAX-reduced.
 
         Returns:
@@ -413,7 +399,10 @@ class PolicyTrainer(Actor, Configurable):
                 attention_masks=attention_masks,
                 batch_metadata=metadata,
             )
-        policy_logprobs = compute_logprobs(logits, labels)
+        with sl.log_trace_span("compute_logprobs"):
+            policy_logprobs, entropy = compute_token_scores(
+                logits, labels, compute_entropy=self.config.compute_entropy
+            )
 
         with sl.log_trace_span("loss_fn"):
             loss, loss_metrics = self.loss_fn(
@@ -436,12 +425,16 @@ class PolicyTrainer(Actor, Configurable):
             num_global_valid_tokens=num_global_valid_tokens,
         )
 
-        # Per-rank pre-normalized metrics, so SUM-reducing reconstructs the global.
+        # Loss and drift shares already use the global token denominator.
         sum_reduced_metrics = {
             **loss_metrics,
             "bit_wise/logprob_diff/mean": verification.logprob_diff_mean,
             "bit_wise/ratio_tokens_different/mean": verification.ratio_tokens_different,
         }
+        if entropy is not None:
+            sum_reduced_metrics[ACTOR_ENTROPY_METRIC] = sum_response_entropy(
+                entropy, loss_mask
+            )
         max_reduced_metrics = {
             "bit_wise/logprob_diff/max": verification.logprob_diff_max,
         }

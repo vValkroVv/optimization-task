@@ -41,6 +41,36 @@ def test_default_linear_projection_decodes_without_type():
     assert type(config) is LinearConfig
 
 
+def test_qwen3_rl_can_select_fp32_unembedding_with_tied_weights():
+    import torch
+
+    from torchtitan.config.build import build_model_spec
+    from torchtitan.models.common.embeddings.token_debeddings import Unembedding
+    from torchtitan.models.common.nn_modules import Linear
+
+    experiment = "configs/experiments/rl_grpo_qwen3_0_6b.yaml"
+    default, _ = load_document(experiment)
+    fp32, _ = load_document(
+        experiment,
+        [("model.config.lm_head", "{type: unembedding, output_in_fp32: true}")],
+    )
+    with torch.device("meta"):
+        default_model = build_model_spec(
+            decode(ModelSection, default.data["model"])
+        ).model.build()
+        fp32_model = build_model_spec(
+            decode(ModelSection, fp32.data["model"])
+        ).model.build()
+
+    assert type(default_model.lm_head) is Linear
+    assert isinstance(fp32_model.lm_head, Unembedding)
+    assert fp32_model.lm_head.output_in_fp32
+    assert fp32_model.lm_head.logit_softcap == 0.0
+    assert fp32_model.lm_head.weight is fp32_model.tok_embeddings.weight
+    assert fp32_model.state_dict().keys() == default_model.state_dict().keys()
+    fp32_model.load_state_dict(default_model.state_dict(), strict=True)
+
+
 @pytest.mark.parametrize("field", ["in_features", "out_features"])
 def test_explicit_head_width_conflict_is_rejected(field):
     data = model_data()
