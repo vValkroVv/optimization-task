@@ -16,7 +16,7 @@ import torch.distributed as dist
 from torch import nn
 
 import benchmark as bench
-from torchtitan.callbacks.base import CallbackHandler, Event
+from torchtitan.callbacks.base import CallbackHandler, Event, PreparedTokens
 from torchtitan.callbacks.builtin.monitoring import MonitoringCallback
 from torchtitan.callbacks.sources.trainer_source import TrainerSource
 from torchtitan.config import load_document
@@ -68,7 +68,7 @@ class Capture:
             expert_parallel_degree=1,
             tensor_parallel_degree=1,
             pipeline_parallel_degree=1,
-            context_parallel_degree=1,
+            context_parallel=replace(config.parallelism.context_parallel, degree=1),
         )
         dims = ParallelDims.from_config(parallel, dist.get_world_size())
         dims.build_mesh()
@@ -116,6 +116,11 @@ class Capture:
             handler.emit(
                 Event.after_dataloader, trainer, input_dict={}, labels=self.labels
             )
+            handler.emit(
+                Event.batch_prepared,
+                trainer,
+                prepared_tokens=(PreparedTokens(self.labels, None),),
+            )
             handler.emit(Event.microbatch_start, trainer, microbatch_idx=0)
             value = call(reset=reset)
             handler.emit(
@@ -136,7 +141,7 @@ class Capture:
 
 
 def run(args, device, stack):
-    record, _, fixture = bench.fixture(args, device)
+    record, _, fixture = bench.fixture(args, device, sft_mode=False)
     capture = Capture(args, device, record["labels"], stack)
     head, call, output = bench.create_head_call(
         args,
@@ -171,7 +176,7 @@ def run(args, device, stack):
             def read_ids(labels):
                 nonlocal top20
                 ids = stitch(labels)
-                top20 = tensor_receipt(ids[: args.batch])
+                top20 = tensor_receipt(ids)
                 return ids
 
             profile_hooks.enter_context(
@@ -184,7 +189,8 @@ def run(args, device, stack):
         for name, event in profile["relevant_events"].items()
         if name.startswith("torchtitan::cuda_ce_consume")
     }
-    if sum(ops.values()) != (0 if args.arm == "native" else args.chunks):
+    num_chunks = len(record["labels"].chunk(args.chunks, dim=1))
+    if sum(ops.values()) != (0 if args.arm == "native" else num_chunks):
         raise RuntimeError(f"Unexpected CUDA CE calls for {args.arm}: {ops}")
     tensors = (
         output()

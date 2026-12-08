@@ -240,15 +240,20 @@ def synthetic_fixture(args):
     return record, valid
 
 
-def replay_metadata(labels, counts, positions, depth):
+def replay_metadata(labels, counts, positions, depth, *, sft_mode=True):
     from tests.utils import make_loss_metadata
     from torchtitan.components.batch import shift_mtp_labels
 
-    targets = tuple(shift_mtp_labels(labels, h, positions) for h in range(1, depth + 1))
-    return make_loss_metadata(labels, counts=counts, mtp_targets=targets)._replace(positions=positions)
+    target_positions = positions if sft_mode else None
+    targets = tuple(
+        shift_mtp_labels(labels, head, target_positions) for head in range(1, depth + 1)
+    )
+    return make_loss_metadata(labels, counts=counts, mtp_targets=targets)._replace(
+        positions=positions
+    )
 
 
-def fixture(args, device):
+def fixture(args, device, *, sft_mode=True):
     path = args.fixtures / f"{args.model}.pt" if args.fixtures else None
     if path:
         sys.path[1:1] = [str(MATRIX), str(MATRIX / "length-grid")]
@@ -259,25 +264,34 @@ def fixture(args, device):
         record, valid = resize_inputs(record, args.batch, args.seq, device)
     else:
         record, valid = synthetic_fixture(args)
-    from torchtitan.components.batch import shift_mtp_labels
-
     main = record["labels"].to(device)
     pos = record["positions"].to(device)
-    shifted = shift_mtp_labels(main, 1, pos)
-    y = torch.cat((main, shifted))
+    main_counts = record.get("pre_shift_target_counts")
+    if main_counts is None:
+        # The real-data matrix fixture has complete, unpadded input rows.
+        main_counts = (
+            main.ne(IGNORE).sum(dim=-1)
+            if sft_mode
+            else torch.full_like(main[:, 0], main.size(1))
+        )
+    main_counts = main_counts.to(device)
+    metadata = replay_metadata(main, main_counts, pos, 1, sft_mode=sft_mode)
+    assert metadata.mtp_loss is not None
+    shifted = metadata.mtp_loss.targets[..., 1]
     valid_mtp = int(shifted.ne(IGNORE).sum())
     record["labels"], record["positions"] = main, pos
-    main_counts = record.get("pre_shift_target_counts", main.ne(IGNORE).sum(dim=-1)).to(
-        device
-    )
     record["pre_shift_target_counts"] = main_counts
     counts = torch.cat((main_counts, shifted.ne(IGNORE).sum(dim=-1)))
     record["valid_target_counts"] = counts
+    record["batch_metadata"] = metadata
+    # Keep the original folded targets for the legacy sharding receipt.
+    y = torch.cat((main, shifted))
     receipt = {
         "batch": args.batch,
         "seq": args.seq,
         "chunks_requested": args.chunks,
         "head_weights": record["head_weights"],
+        "target_policy": "packed SFT" if sft_mode else "pretrain",
         "valid_target_counts": counts.tolist(),
         "physical_tokens": main.numel(),
         "valid_main": valid,
@@ -293,6 +307,8 @@ def fixture(args, device):
 
 
 def ce_inputs(args, device):
+    from torchtitan.components.batch import row_loss_weights
+
     if args.model == "odd":
         generator = torch.Generator().manual_seed(2048)
         logits = torch.randn((4, 7, 128253), generator=generator, dtype=torch.float32)
@@ -301,19 +317,35 @@ def ce_inputs(args, device):
         labels[:, -1] = IGNORE
         labels[1, :-2] = IGNORE
         labels[3] = IGNORE
+        labels = labels.to(device)
+        counts = torch.tensor([7, 3, 6, 0], device=device)
+        # The seeded fixture stores heads before batch rows.
+        logits = logits.unflatten(0, (2, args.batch)).movedim(0, 2).contiguous()
+        targets = labels.unflatten(0, (2, args.batch)).movedim(0, 2).contiguous()
+        ce_weights = torch.stack(
+            [
+                row_loss_weights(head.ne(IGNORE), head_counts)
+                for head, head_counts in zip(
+                    labels.chunk(2), counts.chunk(2), strict=True
+                )
+            ],
+            dim=-1,
+        )
         return (
             logits,
-            labels.to(device),
+            targets,
             (1.0, 0.3),
-            torch.tensor([7, 3, 6, 0], device=device),
+            ce_weights,
             {
                 "fixture_provenance": {"seed": 2048, "kind": "odd-vocabulary smoke"},
+                "valid_target_counts": counts.tolist(),
             },
         )
-    record, labels, receipt = fixture(args, device)
-    hidden = record["hidden"].to(device).flatten(0, 1)
+    record, _, receipt = fixture(args, device, sft_mode=args.fixtures is None)
+    prepared = record["batch_metadata"].mtp_loss
+    assert prepared is not None
+    hidden = record["hidden"].to(device).movedim(0, 2)
     h_chunks = hidden.chunk(args.chunks, dim=1)
-    label_chunks = labels.chunk(args.chunks, dim=1)
     part = 0 if args.part == "first" else len(h_chunks) - 1
     with torch.no_grad():
         logits = F.linear(
@@ -327,9 +359,9 @@ def ce_inputs(args, device):
     )
     return (
         logits,
-        label_chunks[part].contiguous(),
+        prepared.targets.chunk(args.chunks, dim=1)[part].contiguous(),
         record["head_weights"],
-        record["valid_target_counts"],
+        prepared.ce_weights.chunk(args.chunks, dim=1)[part].contiguous(),
         receipt,
     )
 
@@ -348,44 +380,41 @@ def compiled_baseline_ce():
     return torch.compile(cross_entropy_loss, backend="inductor", fullgraph=True)
 
 
-def kindulov_ce(donor, logits, targets, counts, cap):
+def kindulov_ce(donor, logits, targets, ce_weights, cap):
     row_sums = torch.stack(
         [
             donor(row, labels, cap)
             for row, labels in zip(logits.unbind(), targets.unbind(), strict=True)
         ]
     )
-    return (row_sums / counts.clamp_min(1)).sum()
+    # The donor returns row sums. Every eligible token in a given row
+    # shares the prepared coefficient, which is zero for an ignored row.
+    return (row_sums * ce_weights.amax(dim=1)).sum()
 
 
-def ce_route(arm, targets, weights, counts, cap):
-    batches = targets.size(0) // len(weights)
-    scale = 1.0 / batches
-    target_heads = targets.chunk(len(weights))
-    count_heads = counts.chunk(len(weights))
+def ce_route(arm, targets, weights, ce_weights, cap):
+    target_heads = targets.unbind(-1)
+    weight_heads = ce_weights.unbind(-1)
 
-    def normalize(terms):
-        main, mtp = terms
-        return main * scale + (mtp * scale) * weights[1]
+    def weighted_sum(terms):
+        return sum(term * weight for term, weight in zip(terms, weights, strict=True))
 
     if arm == "cuda":
+        from torchtitan.components.loss import _ce_gradient_scales
         from torchtitan.ops.cuda_ce import cuda_ce
 
-        scales = torch.cat([
-            torch.full_like(k, scale * w, dtype=torch.float32) / k.clamp_min(1)
-            for k, w in zip(count_heads, weights, strict=True)
-        ])
+        scales = _ce_gradient_scales(ce_weights, 1.0, tuple(weights[1:]))
 
         def consume(logits):
             consumed = logits.detach()
             row_losses = cuda_ce(consumed, targets, scales, cap)
             terms = [
-                (head_losses.sum(dim=-1) / head_counts.clamp_min(1)).sum()
-                for head_losses, head_counts in zip(
-                    row_losses.chunk(len(weights)), count_heads, strict=True
+                (head_losses * head_ce_weights).sum()
+                for head_losses, head_ce_weights in zip(
+                    row_losses.unbind(-1), weight_heads, strict=True
                 )
             ]
-            return torch.stack(terms), consumed, row_losses, normalize(terms)
+            return torch.stack(terms), consumed, row_losses, weighted_sum(terms)
 
         return consume
 
@@ -398,19 +427,19 @@ def ce_route(arm, targets, weights, counts, cap):
         if arm == "baseline":
             values = logits if cap == 0 else softcap(logits, cap)
             terms = [
-                ce(x, y, weights=y.ne(IGNORE).float() / k.clamp_min(1).unsqueeze(-1))
-                for x, y, k in zip(
-                    values.chunk(len(weights)), target_heads, count_heads, strict=True
+                ce(x, y, weights=ce_weight)
+                for x, y, ce_weight in zip(
+                    values.unbind(-2), target_heads, weight_heads, strict=True
                 )
             ]
         else:
             terms = [
-                kindulov_ce(donor, x, y, k, cap)
-                for x, y, k in zip(
-                    logits.chunk(len(weights)), target_heads, count_heads, strict=True
+                kindulov_ce(donor, x, y, ce_weight, cap)
+                for x, y, ce_weight in zip(
+                    logits.unbind(-2), target_heads, weight_heads, strict=True
                 )
             ]
-        weighted = normalize(terms)
+        weighted = weighted_sum(terms)
         (grad,) = torch.autograd.grad(weighted, logits)
         return torch.stack(terms).detach(), grad.detach(), None, weighted.detach()
 
@@ -418,9 +447,9 @@ def ce_route(arm, targets, weights, counts, cap):
 
 
 def run_ce(args, device, memory_usage):
-    logits, targets, weights, counts, info = ce_inputs(args, device)
+    logits, targets, weights, ce_weights, info = ce_inputs(args, device)
     working = torch.empty_like(logits, requires_grad=True)
-    route = ce_route(args.arm, targets, weights, counts, args.cap)
+    route = ce_route(args.arm, targets, weights, ce_weights, args.cap)
 
     def restore():
         with torch.no_grad():
@@ -437,7 +466,7 @@ def run_ce(args, device, memory_usage):
     expected = int(args.arm == "cuda")
     if profile["cuda_ce_calls"] != expected:
         raise RuntimeError(f"Expected {expected} CUDA CE calls, got {profile}")
-    expected_donor = targets.size(0) if args.arm == "kindulov" else 0
+    expected_donor = args.batch * len(weights) if args.arm == "kindulov" else 0
     if profile["kindulov_ce_calls"] != expected_donor:
         raise RuntimeError(f"Expected {expected_donor} donor CE calls, got {profile}")
     restore()
@@ -456,17 +485,17 @@ def run_ce(args, device, memory_usage):
         "shape": list(logits.shape),
         "grad_aliases_input": grad_aliases_input,
         "ignored_gradient_nonzero": ignored_nonzero,
-        "head_row_normalized_sums": sums.tolist(),
+        "head_row_normalized_sums": (sums * args.batch).tolist(),
         "head_weights": list(weights),
         "weighted_loss": float(weighted),
         "input_sha256_sample": sampled_digest(logits),
         "target_sha256_sample": sampled_digest(targets),
         "gradient_sha256_sample": sampled_digest(grad),
         "valid_rows_by_head": [
-            int(head.ne(IGNORE).sum()) for head in targets.chunk(len(weights))
+            int(head.ne(IGNORE).sum()) for head in targets.unbind(-1)
         ],
-        "valid_target_counts": counts.tolist(),
-        "normalization_sha256_sample": sampled_digest(counts),
+        "valid_target_counts": info["valid_target_counts"],
+        "normalization_sha256_sample": sampled_digest(ce_weights),
         "fixture": info,
     }
     if (
@@ -478,7 +507,7 @@ def run_ce(args, device, memory_usage):
     if args.arm != "baseline":
         restore()
         ref_sums, ref_grad, _, ref_weighted = ce_route(
-            "baseline", targets, weights, counts, args.cap
+            "baseline", targets, weights, ce_weights, args.cap
         )(working)
         parity = {
             "loss": tensor_comparison(sums, ref_sums),
@@ -489,7 +518,7 @@ def run_ce(args, device, memory_usage):
             from torchtitan.models.common.regularization import apply_softcap
 
             ref_rows = F.cross_entropy(
-                apply_softcap(logits, args.cap).flatten(0, 1).float(),
+                apply_softcap(logits, args.cap).flatten(0, -2).float(),
                 targets.flatten(),
                 ignore_index=IGNORE,
                 reduction="none",
@@ -572,7 +601,7 @@ def create_head_call(
     if z is not None:
         z = z.to(device).detach().requires_grad_()
     with torch.no_grad():
-        head(h[0, :, :1].contiguous())
+        head(h[:, :, :1].movedim(0, 2).contiguous())
     dist.barrier()
     loss = loss_module.MTPLoss(
         loss_module.MTPLoss.Config(
@@ -589,17 +618,19 @@ def create_head_call(
         donor = load_kindulov()
 
         def donor_ce(logits, labels, *, weights):
-            terms = [donor(row, target, args.cap) * w.amax()
-                     for row, target, w in zip(logits, labels, weights, strict=True)]
-            return torch.stack(terms).sum()
+            return kindulov_ce(donor, logits, labels, weights, args.cap)
 
         loss.fn = donor_ce
 
     if batch_metadata is None:
-        batch_metadata = replay_metadata(
-            record["labels"], record["pre_shift_target_counts"], record["positions"],
-            len(record["head_weights"]) - 1,
-        )
+        batch_metadata = record.get("batch_metadata")
+        if batch_metadata is None:
+            batch_metadata = replay_metadata(
+                record["labels"],
+                record["pre_shift_target_counts"],
+                record["positions"],
+                len(record["head_weights"]) - 1,
+            )
 
     def call(reset=False):
         h.grad = None
@@ -609,9 +640,7 @@ def create_head_call(
         if z is not None:
             z.grad = None
             z_value = hidden_z_loss(z, coef=1.0e-7)
-        value = loss(
-            h, record["labels"], batch_metadata=batch_metadata
-        )
+        value = loss(h, record["labels"], batch_metadata=batch_metadata)
         if z is not None:
             torch.autograd.backward((value, z_value))
         else:
@@ -674,8 +703,11 @@ def head_activation(call, vocab, width, world):
 
 
 def run_head(args, device, memory_usage, world):
-    record, _, info = fixture(args, device)
+    record, _, info = fixture(args, device, sft_mode=args.fixtures is None)
     vocab, width = record["weight"].shape
+    num_heads = len(record["head_weights"])
+    prepared = record["batch_metadata"].mtp_loss
+    assert prepared is not None
     physical_chunk_widths = [
         x.size(1) for x in record["labels"].chunk(args.chunks, dim=1)
     ]
@@ -690,14 +722,16 @@ def run_head(args, device, memory_usage, world):
     if profile["cuda_ce_calls"] != expected_ce_calls:
         raise RuntimeError(f"Expected {expected_ce_calls} CUDA CE calls, got {profile}")
     expected_donor_calls = (
-        2 * args.batch * len(physical_chunk_widths) if args.arm == "kindulov" else 0
+        args.batch * num_heads * len(physical_chunk_widths)
+        if args.arm == "kindulov"
+        else 0
     )
     if profile["kindulov_ce_calls"] != expected_donor_calls:
         raise RuntimeError(
             f"Expected {expected_donor_calls} donor CE calls, got {profile}"
         )
     expected_shapes = [
-        [2 * args.batch, tokens, width] for tokens in physical_chunk_widths
+        [args.batch, tokens, num_heads, width] for tokens in physical_chunk_widths
     ]
     if profile["linear_input_shapes"] != expected_shapes:
         raise RuntimeError(f"Unexpected physical LM head chunk shapes: {profile}")
@@ -716,7 +750,8 @@ def run_head(args, device, memory_usage, world):
         },
         "input_sha256_sample": info["hidden_sample_sha256"],
         "weight_sha256_sample": info["weight_sample_sha256"],
-        "normalization_sha256_sample": info["normalization_sample_sha256"],
+        "normalization_sha256_sample": sampled_digest(prepared.ce_weights),
+        "target_sha256_sample": sampled_digest(prepared.targets),
         "accumulation_microbatches_for_parity": 2,
         "gradient_sha256_sample": {
             key: sampled_digest(values[key]) for key in ("dhidden", "dw_shard")

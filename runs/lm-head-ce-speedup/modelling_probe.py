@@ -52,11 +52,15 @@ def monitored_config():
 def metric_reference(value):
     config = monitored_config().sources["modelling"]
     reducer = ParallelReducer(SimpleNamespace())
-    axes = AxisSpec(names=tuple(config.axes))
-    values = {
-        spec.name: MetricPipeline(spec, reducer).compute_stats(value, axes)[0]
-        for spec in config.metrics
-    }
+    names = tuple(config.axes)
+    if value.ndim == 4:
+        names = (*names[:-1], "mtp_head", names[-1])
+    axes = AxisSpec(names=names)
+    values = {}
+    for spec in config.metrics:
+        stats = MetricPipeline(spec, reducer).compute_stats(value, axes)
+        assert stats is not None
+        values[spec.name] = stats.value.reshape(())
     assert set(values) == set(METRICS)
     return torch.stack([values[name] for name in METRICS])
 
@@ -69,11 +73,13 @@ def compare_stats(actual, expected):
     return differences
 
 
-def native_gradients(raw, target, counts, cap, loss):
+def native_gradients(raw, target, ce_weights, cap, loss):
     raw = raw.detach().requires_grad_()
     public = apply_softcap(raw, cap)
     loss.reset_components()
-    value = loss._chunk_loss(public, target, num_heads=2, valid_target_counts=counts)
+    loss._begin_call()
+    value = loss._chunk_loss(public, target, ce_weights=ce_weights)
+    value = loss._finish_call(value)
     dy, dz = torch.autograd.grad(value, (public, raw))
     return public.detach(), dy, dz
 
@@ -129,7 +135,7 @@ def explain_gradients(args, device):
     torch._inductor.config.triton.cudagraphs = False
     if hasattr(torch._inductor.config.triton, "mix_order_reduction_non_strict_mode"):
         torch._inductor.config.triton.mix_order_reduction_non_strict_mode = True
-    raw, target, weights, counts, fixture = bench.ce_inputs(args, device)
+    raw, target, weights, ce_weights, fixture = bench.ce_inputs(args, device)
     payload = torch.load(
         fixture["fixture"], map_location="cpu", weights_only=True, mmap=True
     )
@@ -143,11 +149,13 @@ def explain_gradients(args, device):
         ),
     )
     scales = loss._ce_gradient_scales(
-        counts, loss.execution_scale / args.batch, tuple(weights[1:])
+        ce_weights, loss.execution_scale, tuple(weights[1:])
     )
     evidence = {"fixture": fixture, "shape": list(raw.shape), "caps": {}}
     for cap in (0.0, 30.0):
-        public, native_dy, native_dz = native_gradients(raw, target, counts, cap, loss)
+        public, native_dy, native_dz = native_gradients(
+            raw, target, ce_weights, cap, loss
+        )
         dz = raw.clone()
         observed = ops.cuda_ce_observed(
             dz, target, scales, cap, main_rows=args.batch, topk=20, stats=True
@@ -213,7 +221,7 @@ def directions(raw, target, scales, cap, main_rows):
     assert torch.equal(loss.view(torch.int32), reference_loss.view(torch.int32))
     assert torch.equal(z.view(torch.int16), reference_gradient.view(torch.int16))
     if main_rows:
-        assert torch.equal(ids, y.topk(20, dim=-1).indices[:main_rows])
+        assert torch.equal(ids, y.select(-2, 0).topk(20, dim=-1).indices[:main_rows])
     else:
         assert ids is None
     return {
@@ -226,24 +234,29 @@ def directions(raw, target, scales, cap, main_rows):
 
 def edge_cases(device):
     g = torch.Generator(device=device).manual_seed(9201)
-    raw = torch.randn((4, 17, 128256), device=device, generator=g, dtype=torch.bfloat16)
-    labels = torch.randint(raw.shape[-1], raw.shape[:2], device=device, generator=g)
-    labels[::2, -3:] = -100
-    scales = torch.tensor([1.0, 0.03, 0.0, 0.33], device=device)
+    raw = torch.randn(
+        (2, 17, 2, 128256), device=device, generator=g, dtype=torch.bfloat16
+    )
+    labels = torch.randint(raw.shape[-1], raw.shape[:-1], device=device, generator=g)
+    labels[:, -3:, 0] = -100
+    scales = torch.tensor([[[1.0, 0.0]], [[0.03, 0.33]]], device=device)
+    scales = scales.expand_as(labels).contiguous()
     raw[0, :2].zero_()
-    raw[2, 0, :5] = torch.tensor([1000.0, 1024.0, -2048.0, -0.0, 30.0], device=device)
+    raw[0, 2, 1, :5] = torch.tensor(
+        [1000.0, 1024.0, -2048.0, -0.0, 30.0], device=device
+    )
     result = {}
     for cap, rows in ((0.0, 0), (0.0, 2), (30.0, 0), (30.0, 2)):
         result[f"cap{cap:g}_main{rows}"] = directions(raw, labels, scales, cap, rows)
     # NaN/Inf and ignored rows still belong to modelling's population.
-    raw[0, -1, :3] = torch.tensor(
+    raw[0, -1, 0, :3] = torch.tensor(
         [float("nan"), float("inf"), -float("inf")], device=device
     )
     result["nonfinite"] = directions(raw, labels, scales, 30.0, 2)
     for name, value in {
-        "mixed": raw[:, :, :259].contiguous(),
-        "zeros": torch.zeros_like(raw[:, :, :259]),
-        "constant": torch.full_like(raw[:, :, :259], 3.0),
+        "mixed": raw[..., :259].contiguous(),
+        "zeros": torch.zeros_like(raw[..., :259]),
+        "constant": torch.full_like(raw[..., :259], 3.0),
     }.items():
         result[name] = compare_stats(
             ops.bf16_modelling_stats(value), metric_reference(value)
@@ -255,8 +268,8 @@ def compare_chunk(args, device):
     args.chunks, args.part = 8, "last"
     args.batch = 2 if args.model == "100b" else 3
     args.seq = 4096
-    raw, target, weights, counts, fixture = bench.ce_inputs(args, device)
-    scales = _ce_gradient_scales(counts, 1.0 / args.batch, tuple(weights[1:]))
+    raw, target, weights, ce_weights, fixture = bench.ce_inputs(args, device)
+    scales = _ce_gradient_scales(ce_weights, 1.0, tuple(weights[1:]))
     cap = 30.0
     check = directions(raw, target, scales, cap, args.batch)
     softcap_cache = {}
