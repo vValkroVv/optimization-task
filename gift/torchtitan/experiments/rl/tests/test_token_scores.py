@@ -113,7 +113,18 @@ def test_training_score_route_is_independent_of_entropy(monkeypatch):
     reason="requires SM90 or newer",
 )
 @pytest.mark.parametrize("fp32_head", [False, True])
-def test_cuda_entropy_toggle_preserves_policy_scores_and_gradients(fp32_head):
+def test_cuda_entropy_toggle_preserves_policy_scores_and_gradients(
+    fp32_head, monkeypatch
+):
+    calls = []
+    selected_logprobs = scoring.cuda_selected_logprobs
+
+    def selected(logits, labels, *, compute_entropy):
+        calls.append((compute_entropy, logits.requires_grad))
+        return selected_logprobs(logits, labels, compute_entropy=compute_entropy)
+
+    monkeypatch.setattr(scoring, "is_in_batch_invariant_mode", lambda: False)
+    monkeypatch.setattr(scoring, "cuda_selected_logprobs", selected)
     generator = torch.Generator(device="cuda").manual_seed(74)
     dtype = torch.float32 if fp32_head else torch.bfloat16
     logits = torch.randn(
@@ -131,6 +142,8 @@ def test_cuda_entropy_toggle_preserves_policy_scores_and_gradients(fp32_head):
     )
     assert entropy is not None and not entropy.requires_grad
     assert no_entropy is None
+    expected_calls = [(True, True), (False, True)] if fp32_head else [(True, False)]
+    assert calls == expected_calls
     assert torch.equal(
         scores.view(torch.int32), scores_without_entropy.view(torch.int32)
     )
