@@ -1,0 +1,209 @@
+{
+  "gift_head": "726abdf69966525e40444f6034363149d1e8c235",
+  "gift_parent": "1cde790bd3e2a4667a97aea3ac593e21113ee672",
+  "task_source": "de7505289",
+  "host": "sr008-gpu",
+  "runtime": "PyTorch 2.15.0.dev20260822+cu130, H100 SXM 80 GiB",
+  "unit_suite": {
+    "passed": 48,
+    "skipped": 2,
+    "skip_reason": "Monarch actor endpoint tests require optional RL runtime",
+    "rerun_of_strengthened_cuda_dispatch_assertions": {
+      "passed": 2
+    }
+  },
+  "model": {
+    "model": "Qwen3-0.6B",
+    "tokens": 32,
+    "response_tokens": 20,
+    "parameters": 596049920,
+    "fp32_logits": true,
+    "tied_weight": true,
+    "entropy_nats": 11.443429565429687,
+    "selected_dz_dh_toggle_bitwise": true,
+    "full_decoder_backward_adamw": true
+  },
+  "distributed": [
+    "PASS tp rank 0: FP32 logits, selected logp, entropy, dH, dW, AdamW",
+    "PASS tp rank 1: FP32 logits, selected logp, entropy, dH, dW, AdamW",
+    "PASS fsdp2 rank 1: FP32 logits, selected logp, entropy, dH, dW, AdamW",
+    "PASS fsdp2 rank 0: FP32 logits, selected logp, entropy, dH, dW, AdamW",
+    "PASS gfsdp2 rank 0: FP32 logits, selected logp, entropy, dH, dW, AdamW",
+    "PASS gfsdp2 rank 1: FP32 logits, selected logp, entropy, dH, dW, AdamW"
+  ],
+  "performance": {
+    "shape": [
+      1,
+      128,
+      4096,
+      128256
+    ],
+    "steps": 10,
+    "warmup": 3,
+    "cap": 30,
+    "torch": "2.15.0.dev20260822+cu130",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "metrics": {
+      "bf16_native_logp": {
+        "median_wall_ms": 2.0371880382299423,
+        "peak_allocated_gib": 2.0826449394226074
+      },
+      "fp32_dense_entropy": {
+        "median_wall_ms": 12.253412045538425,
+        "peak_allocated_gib": 5.143436431884766
+      },
+      "fp32_cuda_entropy": {
+        "median_wall_ms": 12.181777507066727,
+        "peak_allocated_gib": 5.082279205322266
+      },
+      "fp32_cuda_logp": {
+        "median_wall_ms": 12.151660630479455,
+        "peak_allocated_gib": 5.082278728485107
+      },
+      "bf16_native_entropy": {
+        "median_wall_ms": 2.1074977703392506,
+        "peak_allocated_gib": 2.0826454162597656
+      }
+    },
+    "samples": {
+      "bf16_native_logp": {
+        "wall_ms": [
+          2.0318208262324333,
+          2.0351428538560867,
+          2.0447690039873123,
+          2.033793833106756,
+          2.035984769463539,
+          2.0383913069963455,
+          2.0316638983786106,
+          2.0417580381035805,
+          2.0394851453602314,
+          2.0399196073412895
+        ],
+        "peak_allocated_gib": [
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074,
+          2.0826449394226074
+        ]
+      },
+      "fp32_dense_entropy": {
+        "wall_ms": [
+          12.252201326191425,
+          12.252809014171362,
+          12.253886088728905,
+          12.260270770639181,
+          12.252938002347946,
+          12.25056778639555,
+          12.249292805790901,
+          12.254474684596062,
+          12.257411144673824,
+          12.256778310984373
+        ],
+        "peak_allocated_gib": [
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766,
+          5.143436431884766
+        ]
+      },
+      "fp32_cuda_entropy": {
+        "wall_ms": [
+          12.183592654764652,
+          12.182122096419334,
+          12.173691298812628,
+          12.20902195200324,
+          12.181432917714119,
+          12.17856165021658,
+          12.178465723991394,
+          12.186597101390362,
+          12.185865081846714,
+          12.181354220956564
+        ],
+        "peak_allocated_gib": [
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266,
+          5.082279205322266
+        ]
+      },
+      "fp32_cuda_logp": {
+        "wall_ms": [
+          12.083889916539192,
+          12.150368187576532,
+          12.151535134762526,
+          12.154493946582079,
+          12.15493306517601,
+          12.151786126196384,
+          12.150138150900602,
+          12.149216141551733,
+          12.159573379904032,
+          12.156581971794367
+        ],
+        "peak_allocated_gib": [
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107,
+          5.082278728485107
+        ]
+      },
+      "bf16_native_entropy": {
+        "wall_ms": [
+          2.1104151383042336,
+          2.1173646673560143,
+          2.1035470999777317,
+          2.1293340250849724,
+          2.102804835885763,
+          2.113638911396265,
+          2.1036919206380844,
+          2.10784375667572,
+          2.107151784002781,
+          2.1069590002298355
+        ],
+        "peak_allocated_gib": [
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656,
+          2.0826454162597656
+        ]
+      }
+    }
+  },
+  "scope": "Synthetic inputs and random model weights. Decoder backward and AdamW; no environment rollouts. Monarch, TorchStore, vLLM and batch_invariant_ops were not installed on this host. See the input programs for exact comparison tolerances.",
+  "commands_from_gift": [
+    "python -m pytest -q tests/unit_tests/test_cuda_selected_logprobs.py tests/unit_tests/test_fp32_head_chunked_ce.py tests/unit_tests/test_gfsdp_direct_head_dw.py tests/unit_tests/test_fp32_unembedding.py torchtitan/experiments/rl/tests/test_token_scores.py tests/unit_tests/test_config_lm_head.py",
+    "python -m pytest -q torchtitan/experiments/rl/tests/test_token_scores.py -k cuda_entropy_toggle",
+    "python ../runs/lm-head-ce-speedup/evidence/rl-fp32-head/qwen.py",
+    "python -m torch.distributed.run --standalone --nproc-per-node=2 ../runs/lm-head-ce-speedup/evidence/rl-fp32-head/distributed.py",
+    "python ../runs/lm-head-ce-speedup/evidence/rl-fp32-head/bench.py"
+  ]
+}
