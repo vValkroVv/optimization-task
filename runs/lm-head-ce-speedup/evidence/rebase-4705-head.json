@@ -24,6 +24,17 @@
         "skipped": 0
       }
     },
+    "packed-sft-native": {
+      "exit_code": 1,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "scope": "First opt-in run stopped in fixture setup because site-packages FLA was loaded instead of the required repository pin."
+    },
+    "packed-sft-pinned-fla": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "scope": "The time-limited rerun with the repository FLA pin ended without pytest output before the deadline. The wrapper status does not establish a pass.",
+      "outcome": "inconclusive"
+    },
     "pp2-fsdp": {
       "exit_code": 0,
       "task_revision": "05d2639d4c72739b87019a55e0c2e1a9d76d570e",
@@ -197,6 +208,10 @@
       "exit_code": 0,
       "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
       "scope": "H100 operator parity against native CE with 1,000,000 vocabulary classes, per-token weights, 1 or 3 heads and softcap 0 or 30; the sequence length is 7."
+    },
+    "optional-modelling-helper-canaries": {
+      "outcome": "not run",
+      "scope": "Stopped while waiting for the GPU lock at the owner\u2019s deadline. The production monitored Trainer ran on both backends."
     }
   },
   "benchmarks": {
@@ -355,6 +370,60 @@
       "median_wall_ms": 908.136,
       "peak_gib": 15.3798,
       "allocated_gib": 12.5904,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 32,
+        "direct_head_dw_calls": 32
+      }
+    },
+    "s-700b-gfsdp2-pp-mtp10-default": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        6660.105,
+        6660.749,
+        6672.12,
+        6646.079,
+        6650.49,
+        6645.723,
+        6648.074,
+        6672.63,
+        6660.487,
+        6657.095
+      ],
+      "median_wall_ms": 6658.6,
+      "peak_gib": 53.4501,
+      "allocated_gib": 46.4865,
+      "max_allocator_retries": 0,
+      "warmup": 10,
+      "activation": {
+        "cuda_ce_calls": 0,
+        "direct_head_dw_calls": 0
+      }
+    },
+    "s-700b-gfsdp2-pp-mtp10-optimized": {
+      "exit_code": 0,
+      "task_revision": "31bcc96fe505b3fe64846aaec418a5c7b2685334",
+      "ranks": 8,
+      "measured_steps": 10,
+      "max_rank_wall_ms": [
+        4564.54,
+        4588.481,
+        4584.074,
+        4579.756,
+        4592.288,
+        4580.093,
+        4576.423,
+        4583.535,
+        4593.303,
+        4585.441
+      ],
+      "median_wall_ms": 4583.805,
+      "peak_gib": 23.7802,
+      "allocated_gib": 20.6936,
       "max_allocator_retries": 0,
       "warmup": 10,
       "activation": {

@@ -18,6 +18,7 @@ The isolated-head results below use ten warmup calls and ten measured calls per 
 | 700B, TP1, FSDP2, MTP1 | 268.9 | 251.3 | 6.6% | 20.09 | 16.28 |
 | 700B, TP1, PP2/GFSDP2, MTP1 | 1317.7 | 908.1 | 31.1% | 21.36 | 15.38 |
 | 700B, TP1, FSDP2, MTP10 | 1264.1 | 1165.7 | 7.8% | 34.88 | 22.91 |
+| 700B, TP1, PP2/GFSDP2, MTP10 | 6658.6 | 4583.8 | 31.2% | 53.45 | 23.78 |
 
 Full Trainer checks used the cropped 100B preset with monitoring on every update and a smaller pipeline model. All eight monitored ranks emitted the expected top-20 IDs and modelling payload. Top-1/5/20, loss and all 52 main-head metric tags were checked against stock CE. The cold all-rank peaks were 52.04 → 50.89 GiB for FSDP2 and 63.57 → 63.57 GiB for GFSDP2. Full Trainer timings from the one-update runs include compilation. The paired warmed Trainer campaign was stopped at the owner’s time limit. The FSDP2 PP8 and GFSDP2 PP4/DP2 full Trainer pairs each completed an optimizer step. Stock GFSDP2 PP8/DP1 failed during DTensor RNG setup before reaching the loss.
 
