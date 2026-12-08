@@ -401,7 +401,12 @@ class PolicyTrainer(Actor, Configurable):
             )
         with sl.log_trace_span("compute_logprobs"):
             policy_logprobs, entropy = compute_token_scores(
-                logits, labels, compute_entropy=self.config.compute_entropy
+                logits,
+                labels,
+                compute_entropy=self.config.compute_entropy,
+                fp32_head=getattr(
+                    getattr(model, "lm_head", None), "output_in_fp32", False
+                ),
             )
 
         with sl.log_trace_span("loss_fn"):

@@ -251,9 +251,10 @@ def cuda_selected_logprobs(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Score selected labels from local FP32 or BF16 post-softcap logits.
 
-    Both outputs are FP32. An ignored label produces zero logprob and zero
-    logprob gradient. Entropy is detached and describes the entire vocabulary
-    distribution, including at positions whose labels are ignored.
+    Both outputs are FP32. An ignored label produces zero logprob. Its gradient
+    follows native cross-entropy, including NaNs when softmax is undefined.
+    Entropy is detached and describes the entire vocabulary distribution,
+    including at positions whose labels are ignored.
     """
     prepare_cuda_ce()
     scores, entropy, _row_stats = torch.ops.torchtitan.cuda_selected_logprobs_forward(

@@ -51,6 +51,13 @@ def structural_dump(obj, *, semantic_types: bool = False):
             and fields.get("output_in_fp32") is False
         ):
             del fields["output_in_fp32"]
+        if (
+            semantic_types
+            and identity
+            == "torchtitan.config.schema.experiments.rl.actors.trainer.PolicyTrainerConfig"
+            and fields.get("compute_entropy") is False
+        ):
+            del fields["compute_entropy"]
         return {
             type_key: identity,
             **fields,

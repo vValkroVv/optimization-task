@@ -26,7 +26,9 @@ def _entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
     for batch_logits, batch_entropy in zip(logits, entropy, strict=True):
         for start in range(0, batch_logits.shape[0], rows_per_chunk):
             stop = start + rows_per_chunk
-            logprobs = F.log_softmax(batch_logits[start:stop], dim=-1, dtype=torch.float32)
+            logprobs = F.log_softmax(
+                batch_logits[start:stop], dim=-1, dtype=torch.float32
+            )
             probabilities = logprobs.exp()
             # A class with probability zero contributes zero, even when log p is -inf.
             logprobs.clamp_min_(torch.finfo(torch.float32).min)
@@ -35,20 +37,29 @@ def _entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
 
 
 def compute_token_scores(
-    logits: torch.Tensor, labels: torch.Tensor, *, compute_entropy: bool = False
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    compute_entropy: bool = False,
+    fp32_head: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Return FP32 selected logprobs and optional detached FP32 entropy.
 
     Logits are [B, S, V] and labels are pre-shifted [B, S] local to this
     rank's batch and sequence slice. Outputs have shape [B, S]. An ignored
-    label has zero logprob and gradient. Entropy is defined by the whole
-    vocabulary distribution and includes ignored positions.
+    label has zero logprob. Its gradient is zero for a defined softmax and
+    NaN for an undefined distribution, as in native cross-entropy. Entropy
+    covers the whole vocabulary, including at ignored positions.
+
+    The actor sets ``fp32_head`` from its unembedding configuration. This
+    selects the fused policy scorer when supported, independently of entropy.
     """
     if isinstance(logits, DTensor):
         placements = tuple(
             Replicate()
             if placement.is_partial()
-            or isinstance(placement, Shard) and placement.dim % logits.ndim == logits.ndim - 1
+            or isinstance(placement, Shard)
+            and placement.dim % logits.ndim == logits.ndim - 1
             else placement
             for placement in logits.placements
         )
@@ -60,18 +71,30 @@ def compute_token_scores(
 
     batch_size, seq_len, vocab_size = logits.shape
     if labels.shape != (batch_size, seq_len) or vocab_size == 0:
-        raise ValueError(f"Expected nonempty vocabulary and labels matching logits: {logits.shape=}, {labels.shape=}")
+        raise ValueError(
+            f"Expected nonempty vocabulary and labels matching logits: {logits.shape=}, {labels.shape=}"
+        )
 
-    if (
-        compute_entropy
-        and not is_in_batch_invariant_mode()
-        and cuda_selected_logprobs_supported(logits, labels)
+    fused_logprobs = (
+        fp32_head and logits.dtype == torch.float32 and not is_in_batch_invariant_mode()
+    )
+    entropy = None
+    if (fused_logprobs or compute_entropy) and cuda_selected_logprobs_supported(
+        logits, labels
     ):
-        return cuda_selected_logprobs(logits, labels, compute_entropy=True)
+        if fused_logprobs:
+            return cuda_selected_logprobs(
+                logits, labels, compute_entropy=compute_entropy
+            )
+        # Native CE supplies the policy gradient. The fused kernel reads the
+        # same logits for the diagnostic only.
+        _, entropy = cuda_selected_logprobs(
+            logits.detach(), labels, compute_entropy=True
+        )
+    elif compute_entropy:
+        entropy = _entropy_from_logits(logits)
 
-    # Keep native CE for the default and batch-invariant paths. Compute the
-    # fallback entropy before CE so its scratch does not overlap saved CE tensors.
-    entropy = _entropy_from_logits(logits) if compute_entropy else None
+    # Compute entropy before CE so fallback scratch does not overlap saved CE tensors.
     logprobs = -F.cross_entropy(
         logits.float().reshape(batch_size * seq_len, vocab_size),
         labels.reshape(batch_size * seq_len),

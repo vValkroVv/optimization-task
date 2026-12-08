@@ -62,7 +62,6 @@ def test_cuda_selected_logprobs_match_post_softcap_reference(dtype, vocab):
     ).view_as(labels)
     ref_entropy = torch.special.entr(ref_logits.detach().softmax(dim=-1)).sum(dim=-1)
     (ref_grad,) = torch.autograd.grad(ref_scores, ref_logits, upstream)
-    ref_grad[labels == -100] = 0
     (actual_grad,) = torch.autograd.grad(scores, logits, upstream)
     torch.testing.assert_close(scores, ref_scores, rtol=3e-6, atol=3e-6)
     torch.testing.assert_close(
@@ -73,7 +72,38 @@ def test_cuda_selected_logprobs_match_post_softcap_reference(dtype, vocab):
         ref_grad.to(dtype),
         rtol=8e-3 if dtype == torch.bfloat16 else 1e-5,
         atol=1e-6,
+        equal_nan=True,
     )
+
+
+@requires_sm90
+@pytest.mark.parametrize("compute_entropy", [False, True])
+def test_cuda_selected_logprobs_ignored_nonfinite_matches_native(compute_entropy):
+    logits = torch.tensor(
+        [
+            [
+                [0.0, -torch.inf],
+                [torch.nan, 0.0],
+                [-torch.inf, -torch.inf],
+                [0.0, torch.inf],
+            ]
+        ],
+        device="cuda",
+        requires_grad=True,
+    )
+    labels = torch.full((1, 4), -100, device="cuda")
+    upstream = torch.tensor([[-2.0, 0.0, 1.0, -0.5]], device="cuda")
+    ref_scores = -F.cross_entropy(
+        logits.flatten(0, 1), labels.flatten(), reduction="none"
+    ).view_as(labels)
+    (ref_grad,) = torch.autograd.grad(ref_scores, logits, upstream)
+    scores, entropy = cuda_selected_logprobs(
+        logits, labels, compute_entropy=compute_entropy
+    )
+    (grad,) = torch.autograd.grad(scores, logits, upstream)
+    assert (entropy is not None) == compute_entropy
+    torch.testing.assert_close(scores, ref_scores)
+    torch.testing.assert_close(grad, ref_grad, equal_nan=True)
 
 
 @requires_sm90

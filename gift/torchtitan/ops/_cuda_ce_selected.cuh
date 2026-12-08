@@ -17,7 +17,10 @@ __device__ __forceinline__ void write_selected_gradient(
 }
 
 template <typename scalar_t>
-__device__ __forceinline__ void fill_row(scalar_t* output, int64_t vocab, float value) {
+__device__ __forceinline__ void write_ignored_gradient(scalar_t* output, int64_t vocab, float maximum) {
+    // Native CE backpropagates zero through log-softmax on ignored rows.
+    // An undefined softmax still produces NaNs in that backward.
+    const float value = isfinite(maximum) ? 0.0f : CUDART_NAN_F;
     for (int64_t col = threadIdx.x; col < vocab; col += threads) {
         output[col] = static_cast<scalar_t>(value);
     }
@@ -34,7 +37,7 @@ __global__ __launch_bounds__(threads) void selected_logprobs_forward_kernel(
     const int64_t label = labels[row];
     const bool ignored = label == ignore_index;
     if constexpr (!consume_ce && !compute_entropy) {
-        if (ignored) {
+        if (ignored && row_stats == nullptr) {
             if (threadIdx.x == 0) scores[row] = 0.0f;
             return;
         }
@@ -48,12 +51,16 @@ __global__ __launch_bounds__(threads) void selected_logprobs_forward_kernel(
         maximum = reduce_pair<true, true>(maximum, static_cast<float>(row_logits[col]));
     }
     maximum = block_reduce<true, true>(maximum, warp_values);
-    if constexpr (consume_ce) {
+    if constexpr (consume_ce || !compute_entropy) {
         if (ignored) {
             if (threadIdx.x == 0) scores[row] = 0.0f;
-            // Native CE backpropagates zero through log-softmax on ignored rows.
-            // An undefined softmax still produces NaNs in that backward.
-            fill_row(output_grad + row * vocab, vocab, isfinite(maximum) ? 0.0f : CUDART_NAN_F);
+            if constexpr (consume_ce) {
+                write_ignored_gradient(output_grad + row * vocab, vocab, maximum);
+            } else if (threadIdx.x == 0) {
+                // Backward needs only the maximum for an ignored row.
+                row_stats[2 * row] = maximum;
+                row_stats[2 * row + 1] = 0.0f;
+            }
             return;
         }
     }
@@ -103,7 +110,7 @@ __global__ __launch_bounds__(threads) void selected_logprobs_backward_kernel(
     const int64_t label = labels[row];
     auto* row_grad = grad_logits + row * vocab;
     if (label == ignore_index) {
-        fill_row(row_grad, vocab, 0.0f);
+        write_ignored_gradient(row_grad, vocab, row_stats[2 * row]);
         return;
     }
     write_selected_gradient<false>(

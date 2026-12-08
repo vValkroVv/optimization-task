@@ -11,9 +11,11 @@ import torch
 ACTOR_ENTROPY_METRIC = "actor/entropy"
 
 
-def sum_response_entropy(entropy: torch.Tensor, loss_mask: torch.Tensor) -> torch.Tensor:
+def sum_response_entropy(
+    entropy: torch.Tensor, loss_mask: torch.Tensor
+) -> torch.Tensor:
     """Return this rank's response-token entropy numerator."""
-    return entropy.masked_fill(~loss_mask, 0).sum()
+    return torch.where(loss_mask, entropy, 0.0).sum()
 
 
 def aggregate_forward_backward_metrics(

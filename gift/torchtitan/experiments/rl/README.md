@@ -85,6 +85,25 @@ python torchtitan/experiments/rl/grpo.py configs/experiments/rl_grpo_qwen3_0_6b.
 
 **Metrics:** W&B is on by default — run `wandb login` first, or pass `--metrics.enable_wandb false` to disable. TensorBoard is also supported via `--metrics.enable_tensorboard true`.
 
+Enable policy entropy reporting with this YAML override.
+
+```yaml
+policy_trainer:
+  compute_entropy: true
+```
+
+The default is `false`. The `actor/entropy` diagnostic reports mean policy
+entropy in nats over response tokens across the optimizer step, using the
+same logits as the training loss. Metric backends receive it automatically.
+Add `actor/entropy` to `metrics.console_log_keys_train` to include it in console output.
+
+On SM90 and newer GPUs, configured FP32 heads use fused CUDA policy scoring
+for supported layouts with either entropy setting. Default heads and
+batch-invariant mode use native cross-entropy for policy logprobs and use the
+CUDA scorer on detached logits for entropy when supported. Other layouts or
+devices compute entropy in FP32 chunks. The CUDA extension is built on first
+use and needs NVCC from the CUDA toolkit and a compatible C++ toolchain.
+
 We use a unified model definition from torchtitan for the trainer and generator, ensuring bitwise-identical models to address a class of subtle correctness bugs in RL for LLMs.
 
 ## Reproducibility
